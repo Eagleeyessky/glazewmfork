@@ -962,13 +962,13 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
           let mut drop_spin = false;
           let ambient_only =
             engine.tracks.is_empty() && engine.drag_preview.is_none();
+          let effective_interval = if ambient_only {
+            engine.min_frame_time.max(AMBIENT_BORDER_FRAME_TIME)
+          } else {
+            engine.min_frame_time
+          };
           if let Some(spin) = &mut engine.border_spin {
             if spin.epoch_counter.load(Ordering::Acquire) == spin.epoch {
-              let effective_interval = if ambient_only {
-                engine.min_frame_time.max(AMBIENT_BORDER_FRAME_TIME)
-              } else {
-                engine.min_frame_time
-              };
               if now.saturating_duration_since(spin.last_emit_at)
                 >= effective_interval
               {
