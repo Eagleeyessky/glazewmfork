@@ -294,7 +294,7 @@ fn eval_ambient_border(
     // configured `glow_intensity` (starts at peak `1.0` at `t = 0`).
     let hz = pulse_speed_hz.clamp(0.01, 5.0);
     let wave =
-      0.5 * (1.0 + (elapsed_s * hz * std::f32::consts::TAU).cos());
+      f32::midpoint(1.0, (elapsed_s * hz * std::f32::consts::TAU).cos());
     (base_glow_intensity * (0.68 + 0.32 * wave)).clamp(0.0, 1.0)
   } else {
     base_glow_intensity

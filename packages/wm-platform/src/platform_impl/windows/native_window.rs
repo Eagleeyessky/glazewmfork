@@ -37,8 +37,7 @@ use windows::{
         SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT,
       },
       Shell::{
-        SHQueryUserNotificationState, QUNS_BUSY,
-        QUNS_RUNNING_D3D_FULL_SCREEN,
+        SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN,
       },
       WindowsAndMessaging::{
         BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos,
@@ -72,14 +71,15 @@ use crate::{
 /// Implements [`crate::is_user_notification_fullscreen`].
 ///
 /// Queries Windows `SHQueryUserNotificationState` to detect exclusive
-/// Direct3D/Vulkan fullscreen games and presentation mode.
+/// Direct3D/Vulkan fullscreen games (`QUNS_RUNNING_D3D_FULL_SCREEN`).
+/// Intentionally excludes `QUNS_BUSY` so normal maximized/borderless apps
+/// (IDEs, browsers, video players) never accidentally engage Game Mode.
 pub(crate) fn is_user_notification_fullscreen() -> bool {
   // SAFETY: `SHQueryUserNotificationState` writes into a stack-allocated
   // `QUERY_USER_NOTIFICATION_STATE` enum inside the `windows` wrapper.
   unsafe {
-    SHQueryUserNotificationState().is_ok_and(|state| {
-      state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY
-    })
+    SHQueryUserNotificationState()
+      .is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
   }
 }
 

@@ -855,13 +855,12 @@ impl WmState {
         .and_then(|w| w.process_name().ok())
         .is_some_and(|name| gm.matches_process(&name));
 
+      // Only auto-engage Game Mode on true OS exclusive Direct3D/Vulkan
+      // fullscreen (`QUNS_RUNNING_D3D_FULL_SCREEN`), never on regular
+      // managed `WindowState::Fullscreen` apps (like browsers or IDEs),
+      // so WM hotkeys (`alt+f`, `alt+t`, workspace switches) keep working.
       let fullscreen_matched = gm.auto_pause_on_fullscreen
-        && (wm_platform::is_user_notification_fullscreen()
-          || focused_native
-            .and_then(|w| self.window_from_native(w))
-            .is_some_and(|w| {
-              matches!(w.state(), wm_common::WindowState::Fullscreen(_))
-            }));
+        && wm_platform::is_user_notification_fullscreen();
 
       process_matched || fullscreen_matched
     };

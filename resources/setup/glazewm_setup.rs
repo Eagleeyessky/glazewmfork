@@ -24,7 +24,7 @@ const SMTO_ABORTIFHUNG: u32 = 0x0002;
 
 const VERSION: &str = match option_env!("GLAZEWM_SETUP_VERSION") {
   Some(v) => v,
-  None => "3.14.0",
+  None => "3.14.1",
 };
 
 const GLAZEWM_EXE: &[u8] = include_bytes!(env!("GLAZEWM_BIN_PATH"));
