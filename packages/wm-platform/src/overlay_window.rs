@@ -261,6 +261,10 @@ fn shade_bgra_pixel(
   }
 }
 
+/// Maximum straight-edge strip width (`glow <= 64`, `bw <= 32`, `+2`).
+#[cfg(any(target_os = "windows", test))]
+const MAX_STRIP_W: usize = 100;
+
 /// Rasterizes an anti-aliased rounded rectangle (solid or 2-stop linear
 /// gradient border, dual-layer outer bloom, optional 1 px inner specular
 /// rim, and optional translucent fill) into a strided 32-bit premultiplied
@@ -588,7 +592,6 @@ pub(crate) fn rasterize_overlay_bgra(
     // Precomputed 1D coverage + solid-row templates for left/right
     // vertical strips so every pixel write is 100% row-major sequential
     // (eliminating cache-line striding across 4K rows).
-    const MAX_STRIP_W: usize = 100;
     let mut left_cov = [(0.0f32, 0.0f32, 0.0f32); MAX_STRIP_W];
     let mut left_solid = [[0u8; 4]; MAX_STRIP_W];
     let left_len = s_l.min(MAX_STRIP_W);

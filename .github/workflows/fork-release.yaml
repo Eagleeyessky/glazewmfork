@@ -1,0 +1,102 @@
+name: Fork Release (Windows x64)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version_number:
+        type: string
+        required: true
+        description: Version number to release (e.g. `3.14.0`).
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version and tag
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $ver = "${{ inputs.version_number }}".TrimStart('v')
+          } else {
+            $ver = "${{ github.ref_name }}".TrimStart('v')
+          }
+          $tag = "v$ver"
+          "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "Building release $tag (version $ver)"
+
+      - uses: dtolnay/rust-toolchain@21dc36fb71dd22e3317045c0c31a3f4249868b17
+        with:
+          targets: x86_64-pc-windows-msvc
+          toolchain: nightly
+
+      - uses: swatinem/rust-cache@f0deed1e0edfc6a9be95417288c0e1099b1eeec3
+        with:
+          shared-key: x86_64-pc-windows-msvc-${{ hashFiles('Cargo.lock') }}
+
+      - name: Build Windows x64 release binaries
+        shell: pwsh
+        env:
+          VERSION_NUMBER: ${{ env.VERSION }}
+        run: cargo build --locked --release --workspace --target x86_64-pc-windows-msvc
+
+      - name: Build standalone Windows setup installer
+        shell: pwsh
+        run: |
+          ./resources/scripts/build-setup.ps1 `
+            -VersionNumber "$env:VERSION" `
+            -BinDir "target/x86_64-pc-windows-msvc/release" `
+            -OutPath "out/glazewm-$($env:TAG)-setup.exe"
+
+      - name: Package portable Windows x64 zip
+        shell: pwsh
+        run: |
+          $binDir = "target/x86_64-pc-windows-msvc/release"
+          $stage = "out/zip-stage"
+          New-Item -ItemType Directory -Force -Path "$stage/presets" | Out-Null
+          Copy-Item "$binDir/glazewm.exe" "$stage/"
+          Copy-Item "$binDir/glazewm-cli.exe" "$stage/"
+          Copy-Item "$binDir/glazewm-watcher.exe" "$stage/"
+          Copy-Item "resources/assets/icon.ico" "$stage/"
+          Copy-Item "resources/assets/sample-config.yaml" "$stage/"
+          Copy-Item "resources/scripts/setup.ps1" "$stage/"
+          Copy-Item "resources/presets/*.yaml" "$stage/presets/"
+          Compress-Archive -Path "$stage/*" -DestinationPath "out/glazewm-$($env:TAG)-windows-x64.zip" -Force
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $binDir = "target/x86_64-pc-windows-msvc/release"
+          $assets = @(
+            "out/glazewm-$($env:TAG)-setup.exe",
+            "out/glazewm-$($env:TAG)-windows-x64.zip",
+            "$binDir/glazewm.exe",
+            "$binDir/glazewm-cli.exe",
+            "$binDir/glazewm-watcher.exe"
+          )
+
+          gh release view "$env:TAG" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "$env:TAG" @assets --clobber
+          } else {
+            gh release create "$env:TAG" @assets `
+              --title "GlazeWM $($env:TAG) — Windows x64 Release" `
+              --generate-notes `
+              --latest
+          }

@@ -419,7 +419,7 @@ pub(crate) fn rasterize_tab_bar_bgra(
       && !items[idx + 1].is_active
       && hovered_index != Some(idx + 1)
     {
-      let sep_x = ((slot.x1 + slots[idx + 1].x0) / 2) as usize;
+      let sep_x = u32::midpoint(slot.x1, slots[idx + 1].x0) as usize;
       if sep_x < w {
         let sep_pad = ((sy1 - sy0) / 4).max(4);
         let sep_y0 = (sy0 + sep_pad).min(sy1);
