@@ -204,7 +204,6 @@ impl UserConfig {
       match_proc("KeePassXC"),
       match_proc("Proton Pass"),
       // Compact utilities, archivers, screenshot & hardware monitors.
-      match_proc("Everything"),
       match_proc("7zFM"),
       match_proc("WinRAR"),
       match_proc("TeraCopy"),
@@ -390,11 +389,12 @@ impl UserConfig {
       } else {
         Vec::new()
       };
-    let all_window_rules = config_value
-      .window_rules
+    // Apply built-in defaults first, then external `include_rules` packs,
+    // then user-defined `window_rules` last so user rules always win.
+    let all_window_rules = default_window_rules
       .iter()
       .chain(included_rules.iter())
-      .chain(default_window_rules.iter());
+      .chain(config_value.window_rules.iter());
 
     for window_rule in all_window_rules {
       for event_type in &window_rule.on {

@@ -69,7 +69,7 @@ window_behavior:
 
   state_defaults:
     floating:
-      centered: true
+      centered: false
       shown_on_top: false
     fullscreen:
       maximized: false
