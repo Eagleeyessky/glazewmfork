@@ -371,23 +371,29 @@ fn window_state_to_create(
     return Ok(WindowState::Minimized);
   }
 
-  let nearest_workspace = nearest_monitor
-    .displayed_workspace()
-    .context("No workspace.")?;
-
-  // Only initialize as fullscreen if the window *exceeds* the workspace
-  // bounds (due to the 1px inset).
-  //
-  // For example, with 0px outer gaps and a window that covers the entire
-  // workspace, it would still not be initialized as fullscreen. The window
-  // needs to be within the workspace's outer gaps by at least 1px on each
-  // side.
-  if !native_properties.is_maximized
+  // On Windows, a true OS fullscreen window covers the entire monitor
+  // (including the taskbar). Checking against `max_workspace_rect()`
+  // would shrink by `outer_gap` + taskbar and falsely classify large
+  // non-maximized File Explorer or browser windows as fullscreen.
+  #[cfg(target_os = "windows")]
+  let is_native_fullscreen = !native_properties.is_maximized
     && native_properties
       .frame
-      .inset(1)
-      .contains_rect(&nearest_workspace.max_workspace_rect()?)
-  {
+      .contains_rect(&nearest_monitor.to_rect()?.inset(2));
+
+  #[cfg(not(target_os = "windows"))]
+  let is_native_fullscreen = {
+    let nearest_workspace = nearest_monitor
+      .displayed_workspace()
+      .context("No workspace.")?;
+    !native_properties.is_maximized
+      && native_properties
+        .frame
+        .inset(1)
+        .contains_rect(&nearest_workspace.max_workspace_rect()?)
+  };
+
+  if is_native_fullscreen {
     return Ok(WindowState::Fullscreen(
       config
         .value

@@ -131,7 +131,7 @@ keybindings:
   - commands: ['toggle-sticky']
     bindings: ['alt+s']
   - commands: ['toggle-scratchpad --name terminal']
-    bindings: ['alt+grave']
+    bindings: ['alt+oem_tilde']
   - commands: ['wm-toggle-game-mode']
     bindings: ['alt+shift+g']
   - commands: ['wm-toggle-pause']

@@ -386,15 +386,23 @@ pub fn handle_window_moved_or_resized(
     };
 
     // Handle a window being maximized or entering fullscreen.
-    if is_maximized || should_fullscreen {
-      let is_same_state = is_maximized
-        && matches!(
-          window.state(),
-          WindowState::Fullscreen(FullscreenStateConfig {
-            maximized: true,
-            ..
-          })
-        )
+    // Guard with `!old_is_maximized` (unless already in maximized
+    // fullscreen) so newly-managed maximized windows (e.g. Windows 11
+    // File Explorer `CabinetWClass`) that emit a startup geometry shift
+    // before `restore()` settles are not kicked out of `Tiling`.
+    let already_maximized_state = matches!(
+      window.state(),
+      WindowState::Fullscreen(FullscreenStateConfig {
+        maximized: true,
+        ..
+      })
+    );
+    let entered_or_kept_maximized =
+      is_maximized && (!old_is_maximized || already_maximized_state);
+
+    if entered_or_kept_maximized || should_fullscreen {
+      let is_same_state = entered_or_kept_maximized
+        && already_maximized_state
         || should_fullscreen
           && matches!(
             window.state(),

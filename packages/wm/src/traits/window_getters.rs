@@ -1,9 +1,13 @@
 use std::cell::Ref;
 
 use ambassador::delegatable_trait;
+#[cfg(target_os = "windows")]
+use anyhow::Context;
 use wm_common::{ActiveDrag, DisplayState, WindowRuleConfig, WindowState};
 use wm_platform::{LengthValue, NativeWindow, Rect, RectDelta};
 
+#[cfg(target_os = "windows")]
+use crate::traits::PositionGetters;
 use crate::{
   models::{NativeWindowProperties, Workspace},
   traits::CommonGetters,
@@ -95,30 +99,42 @@ pub trait WindowGetters: CommonGetters {
 
   /// Gets whether the window should be fullscreen for the given workspace.
   ///
-  /// A window is considered fullscreen if its frame covers or exceeds the
-  /// workspace bounds, meaning all sides extend into the outer gaps.
+  /// On Windows, true OS fullscreen windows cover the full monitor bounds
+  /// (including the taskbar), avoiding false positives on large normal
+  /// windows when `outer_gap > 0`.
   ///
-  /// NOTE: The OS can be off by up to 1px when positioning windows.
+  /// NOTE: The OS can be off by up to 1–2 px when positioning windows.
   fn should_fullscreen(
     &self,
     workspace: &Workspace,
   ) -> anyhow::Result<bool> {
-    let workspace_rect = workspace.max_workspace_rect()?;
     let frame = self
       .native_properties()
       .frame
       .apply_delta(&self.border_delta().inverse(), None);
 
-    let should_fullscreen = match self.state() {
-      // Keep as fullscreen if the frame covers the workspace bounds.
-      WindowState::Fullscreen(fullscreen) if !fullscreen.maximized => {
-        frame.contains_rect(&workspace_rect.inset(1))
-      }
+    #[cfg(target_os = "windows")]
+    let should_fullscreen = {
+      let monitor_rect =
+        workspace.monitor().context("No monitor.")?.to_rect()?;
+      frame.contains_rect(&monitor_rect.inset(2))
+    };
 
-      // Change to fullscreen if the frame *exceeds* the workspace bounds.
-      // NOTE: This is never possible with 0px outer gaps; the window has
-      // to be made fullscreen via the `set-fullscreen` command.
-      _ => frame.inset(1).contains_rect(&workspace_rect),
+    #[cfg(not(target_os = "windows"))]
+    let should_fullscreen = {
+      let workspace_rect = workspace.max_workspace_rect()?;
+      match self.state() {
+        // Keep as fullscreen if the frame covers the workspace bounds.
+        WindowState::Fullscreen(fullscreen) if !fullscreen.maximized => {
+          frame.contains_rect(&workspace_rect.inset(1))
+        }
+
+        // Change to fullscreen if the frame *exceeds* the workspace
+        // bounds. NOTE: This is never possible with 0px outer gaps; the
+        // window has to be made fullscreen via the `set-fullscreen`
+        // command.
+        _ => frame.inset(1).contains_rect(&workspace_rect),
+      }
     };
 
     Ok(should_fullscreen)

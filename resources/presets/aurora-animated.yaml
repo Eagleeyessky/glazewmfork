@@ -244,7 +244,7 @@ keybindings:
   - commands: ['toggle-sticky']
     bindings: ['alt+s']
   - commands: ['toggle-scratchpad --name terminal']
-    bindings: ['alt+grave']
+    bindings: ['alt+oem_tilde']
   - commands: ['wm-enable-binding-mode --name resize']
     bindings: ['alt+r']
   - commands: ['close']
