@@ -152,18 +152,18 @@ pub(crate) fn blend_premul_bgra(
   let inv = 1.0 - src_a;
 
   let out_a = (src_a + dst_a * inv).clamp(0.0, 1.0);
-  let out_a_u8 = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
-  let out_b = ((f32::from(color.b) * src_a + dst_b * inv)
-    .round()
-    .clamp(0.0, 255.0) as u8)
+  let out_a_u8 = ((out_a * 255.0).clamp(0.0, 255.0) + 0.5) as u8;
+  let out_b = (((f32::from(color.b) * src_a + dst_b * inv)
+    .clamp(0.0, 255.0)
+    + 0.5) as u8)
     .min(out_a_u8);
-  let out_g = ((f32::from(color.g) * src_a + dst_g * inv)
-    .round()
-    .clamp(0.0, 255.0) as u8)
+  let out_g = (((f32::from(color.g) * src_a + dst_g * inv)
+    .clamp(0.0, 255.0)
+    + 0.5) as u8)
     .min(out_a_u8);
-  let out_r = ((f32::from(color.r) * src_a + dst_r * inv)
-    .round()
-    .clamp(0.0, 255.0) as u8)
+  let out_r = (((f32::from(color.r) * src_a + dst_r * inv)
+    .clamp(0.0, 255.0)
+    + 0.5) as u8)
     .min(out_a_u8);
 
   dst[0] = out_b;

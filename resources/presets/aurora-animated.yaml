@@ -57,7 +57,7 @@ gaps:
 
 animations:
   enabled: true
-  duration_ms: 175
+  duration_ms: 130
   easing: 'spring'
   max_fps: 0
 
@@ -85,16 +85,17 @@ window_effects:
       gradient_mid_color: '#bb9af7'
       gradient_color: '#7dcfff'
       gradient_angle_deg: 45
-      gradient_rotation_speed_deg_per_sec: 42
+      gradient_rotation_speed_deg_per_sec: 30
       # Distinct state-aware accent colors
       floating_color: '#e0af68'
       monocle_color: '#9ece6a'
       sticky_color: '#f7768e'
       width_px: 3
       corner_radius_px: 10
-      glow_radius_px: 12
-      glow_intensity: 0.52
-      glow_pulse_speed_hz: 0.35
+      glow_radius_px: 8
+      glow_intensity: 0.45
+      # Optional subtle breathing glow (e.g. 0.25 Hz); 0 keeps GPU usage minimal
+      glow_pulse_speed_hz: 0.0
       hide_on_single_window: false
       track_native_frame: true
     corner_style:
@@ -105,23 +106,21 @@ window_effects:
       dark: true
 
   other_windows:
+    # Use zero-overhead native Win11 DWM border on unfocused windows (keeps
+    # DWM compositing fast on integrated GPUs while focused window gets the
+    # full 3-stop Aurora glowing overlay border).
     border:
       enabled: true
-      use_overlay: true
-      color: '#292e42'
-      gradient_color: '#3b4261'
-      gradient_angle_deg: 135
-      width_px: 2
-      corner_radius_px: 10
-      glow_radius_px: 0
-      glow_intensity: 0.0
-      track_native_frame: true
+      use_overlay: false
+      color: '#3b4261'
     corner_style:
       enabled: true
       style: 'rounded'
+    # Disabled by default: WS_EX_LAYERED opacity on unfocused Chromium/Electron
+    # apps disables DirectComposition overlays and causes resize/scroll lag.
     transparency:
-      enabled: true
-      opacity: '93%'
+      enabled: false
+      opacity: '95%'
 
   tab_bar:
     enabled: true

@@ -2,15 +2,15 @@ use std::time::Duration;
 
 use wm_platform::Rect;
 
-/// Default damping ratio for tactile, lightly-underdamped spring motion
-/// (~2.5% smooth settle overshoot, zero harsh bounce).
-const SPRING_ZETA: f64 = 0.76;
+/// Default damping ratio for crisp, responsive spring motion (~0.5%
+/// smooth settle overshoot, zero sluggish tail wobble).
+const SPRING_ZETA: f64 = 0.86;
 
 /// Settling threshold in pixels for position convergence.
-const POS_EPSILON_PX: f64 = 0.45;
+const POS_EPSILON_PX: f64 = 0.75;
 
 /// Settling threshold in pixels/sec for velocity convergence.
-const VEL_EPSILON_PX_S: f64 = 12.0;
+const VEL_EPSILON_PX_S: f64 = 18.0;
 
 /// Exact analytical 1D damped harmonic oscillator
 /// (`x'' + 2*zeta*omega*x' + omega^2*(x - target) = 0`) preserving

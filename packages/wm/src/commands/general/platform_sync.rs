@@ -263,11 +263,19 @@ fn apply_overlay_delta_and_clip(
   clip_overlay_rect_with_insets(&unclipped, glow_radius, clip_bounds)
 }
 
-/// Minimum interval (~60 FPS) for idle ambient border animations
+/// Minimum interval (~30 FPS) for idle ambient border animations
 /// (gradient rotation / breathing glow) when no window geometry or focus
-/// glide is moving, preventing 240–360 Hz DWM surface upload waste.
+/// glide is moving, cutting integrated-GPU DWM upload bandwidth in half
+/// while keeping slow gradient rotation visually smooth.
 #[cfg(target_os = "windows")]
-const AMBIENT_BORDER_FRAME_TIME: Duration = Duration::from_millis(16);
+const AMBIENT_BORDER_FRAME_TIME: Duration = Duration::from_millis(33);
+
+/// Minimum interval (~60 Hz) between intermediate asynchronous window
+/// `DeferWindowPos` resize commits during tiling animations so heavy
+/// Chromium/Electron apps never choke on 100–240 Hz resize storms while
+/// border overlays still glide at full native VSync.
+#[cfg(target_os = "windows")]
+const MID_ANIM_COMMIT_INTERVAL: Duration = Duration::from_millis(16);
 
 /// Evaluates the instantaneous `(gradient_angle_deg, glow_intensity)` for
 /// continuous focused-border ambient animations.
@@ -628,10 +636,11 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
     let mut last_commit = Instant::now()
       .checked_sub(Duration::from_secs(1))
       .unwrap_or_else(Instant::now);
+    let mut last_mid_window_commit = last_commit;
 
     // Reusable loop-local scratch buffers (zero heap allocations per
     // tick).
-    let mut commit_entries: Vec<(wm_platform::NativeWindow, Rect)> =
+    let mut commit_entries: Vec<(wm_platform::NativeWindow, Rect, bool)> =
       Vec::with_capacity(16);
     let mut finished_tracks: Vec<(WindowId, Rect)> =
       Vec::with_capacity(16);
@@ -767,7 +776,11 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
           let rect_changed = next_rect != track.current;
           if rect_changed || is_final {
             track.current = next_rect.clone();
-            commit_entries.push((track.native.clone(), next_rect.clone()));
+            commit_entries.push((
+              track.native.clone(),
+              next_rect.clone(),
+              is_final,
+            ));
             updated_tracks.insert(id, (next_rect.clone(), is_final));
           }
 
@@ -1085,35 +1098,43 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
       }
 
       if !commit_entries.is_empty() {
-        // Use synchronous batched `DeferWindowPos` with `SWP_NOZORDER` for
-        // responsive windows (zero resize backlog, preserves overlay
-        // z-order), while routing any hung window (`IsHungAppWindow`)
-        // through `SWP_ASYNCWINDOWPOS` so a single frozen app can never
-        // stall animations or border glides across all monitors.
-        let anim_flags = SWP_NOACTIVATE
+        // Intermediate animation frames use `SWP_ASYNCWINDOWPOS` capped at
+        // ~60 Hz so heavy Chromium/Electron apps never block the VSync
+        // animation worker or drown in 100–240 Hz resize storms, while
+        // final frames commit synchronously (with `IsHungAppWindow` guard)
+        // for exact settling.
+        let sync_flags = SWP_NOACTIVATE
           | SWP_NOCOPYBITS
           | SWP_NOSENDCHANGING
           | SWP_NOZORDER;
-        let hung_flags = anim_flags | wm_platform::SWP_ASYNCWINDOWPOS;
+        let async_flags = sync_flags | wm_platform::SWP_ASYNCWINDOWPOS;
         let z_order = WindowZOrder::Normal;
-        let mut responsive_batch =
-          Vec::with_capacity(commit_entries.len());
-        let mut hung_batch = Vec::new();
-        for (native, rect) in &commit_entries {
-          if native.is_hung() {
-            hung_batch.push((native, &z_order, rect, hung_flags));
-          } else {
-            responsive_batch.push((native, &z_order, rect, anim_flags));
+        let allow_mid_commit = now
+          .saturating_duration_since(last_mid_window_commit)
+          >= MID_ANIM_COMMIT_INTERVAL;
+        let mut sync_batch = Vec::with_capacity(commit_entries.len());
+        let mut async_batch = Vec::with_capacity(commit_entries.len());
+        for (native, rect, is_final) in &commit_entries {
+          if *is_final {
+            if native.is_hung() {
+              async_batch.push((native, &z_order, rect, async_flags));
+            } else {
+              sync_batch.push((native, &z_order, rect, sync_flags));
+            }
+          } else if allow_mid_commit {
+            async_batch.push((native, &z_order, rect, async_flags));
           }
         }
 
-        if !responsive_batch.is_empty() {
-          let _ = defer_window_positions(&responsive_batch);
+        if !sync_batch.is_empty() {
+          let _ = defer_window_positions(&sync_batch);
+          last_commit = now;
         }
-        if !hung_batch.is_empty() {
-          let _ = defer_window_positions(&hung_batch);
+        if !async_batch.is_empty() {
+          let _ = defer_window_positions(&async_batch);
+          last_mid_window_commit = now;
+          last_commit = now;
         }
-        last_commit = now;
       } else if !border_updates.is_empty() || drag_update.is_some() {
         last_commit = now;
       }

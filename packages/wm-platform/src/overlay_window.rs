@@ -251,13 +251,16 @@ fn shade_bgra_pixel(
     }
   }
 
+  // Use inline `(val + 0.5) as u8` instead of `f32::round()` to avoid
+  // millions of C-library `roundf()` calls per second on animated frames.
   #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
   {
-    let a = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
-    let b = (out_b.round().clamp(0.0, 255.0) as u8).min(a);
-    let g = (out_g.round().clamp(0.0, 255.0) as u8).min(a);
-    let r = (out_r.round().clamp(0.0, 255.0) as u8).min(a);
-    [b, g, r, a]
+    let a = (out_a * 255.0).clamp(0.0, 255.0) + 0.5;
+    let a_u8 = a as u8;
+    let b = ((out_b.clamp(0.0, 255.0) + 0.5) as u8).min(a_u8);
+    let g = ((out_g.clamp(0.0, 255.0) + 0.5) as u8).min(a_u8);
+    let r = ((out_r.clamp(0.0, 255.0) + 0.5) as u8).min(a_u8);
+    [b, g, r, a_u8]
   }
 }
 
@@ -509,13 +512,13 @@ pub(crate) fn rasterize_overlay_bgra(
     let alpha = fill.a;
     let af = f32::from(alpha) / 255.0;
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let blue = ((f32::from(fill.b) * af).round().clamp(0.0, 255.0) as u8)
+    let blue = (((f32::from(fill.b) * af).clamp(0.0, 255.0) + 0.5) as u8)
       .min(alpha);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let green = ((f32::from(fill.g) * af).round().clamp(0.0, 255.0) as u8)
+    let green = (((f32::from(fill.g) * af).clamp(0.0, 255.0) + 0.5) as u8)
       .min(alpha);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let red = ((f32::from(fill.r) * af).round().clamp(0.0, 255.0) as u8)
+    let red = (((f32::from(fill.r) * af).clamp(0.0, 255.0) + 0.5) as u8)
       .min(alpha);
     [blue, green, red, alpha]
   });

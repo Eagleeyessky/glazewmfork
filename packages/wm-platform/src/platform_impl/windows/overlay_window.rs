@@ -319,6 +319,7 @@ struct WorkerLocalState {
   hwnd: isize,
   always_topmost: bool,
   current_topmost: bool,
+  last_pos: Option<(i32, i32)>,
   last_size: (u32, u32),
   last_style: Option<OverlayStyle>,
   prev_paint: PrevDibPaint,
@@ -392,6 +393,7 @@ impl OverlayWindow {
           hwnd: 0,
           always_topmost: topmost,
           current_topmost: topmost,
+          last_pos: None,
           last_size: (0, 0),
           last_style: None,
           prev_paint: PrevDibPaint::Unknown,
@@ -697,6 +699,7 @@ fn apply_overlay_op(
       if let Some(dib) = wk.cached_dib.take() {
         dib.release();
       }
+      wk.last_pos = None;
       wk.last_size = (0, 0);
       wk.last_style = None;
       wk.prev_paint = PrevDibPaint::Unknown;
@@ -723,8 +726,10 @@ fn apply_overlay_op(
       }
 
       let hwnd = HWND(wk.hwnd);
+      let pos = (rect.x(), rect.y());
       #[allow(clippy::cast_sign_loss)]
       let size = (rect.width() as u32, rect.height() as u32);
+      let same_pos = wk.visible && wk.last_pos == Some(pos);
       let same_size = wk.last_size == size;
       let needs_redraw =
         !same_size || wk.last_style.as_ref() != Some(&style);
@@ -751,8 +756,10 @@ fn apply_overlay_op(
           &style,
           wk.prev_paint,
           can_skip_clear,
+          same_pos && same_size,
           &mut wk.cached_dib,
         ) {
+          wk.last_pos = Some(pos);
           wk.last_size = size;
           wk.prev_paint = if style.fill_color.is_none() {
             PrevDibPaint::HollowRing {
@@ -799,8 +806,10 @@ fn apply_overlay_op(
             &style,
             PrevDibPaint::Unknown,
             false,
+            false,
             &mut wk.cached_dib,
           ) {
+            wk.last_pos = Some(pos);
             wk.last_size = size;
             wk.prev_paint = if style.fill_color.is_none() {
               PrevDibPaint::HollowRing {
@@ -819,7 +828,16 @@ fn apply_overlay_op(
             wk.prev_paint = PrevDibPaint::Unknown;
             return false;
           }
+        } else {
+          wk.last_pos = Some(pos);
         }
+      }
+
+      // Skip redundant `GetWindow`/`SetWindowPos` z-order work on pure
+      // in-place content updates (e.g. ambient spin frames) when the
+      // overlay is already visible at the same position & size.
+      if wk.visible && same_pos && same_size && can_skip_clear {
+        return true;
       }
 
       let show_window = !wk.visible;
@@ -926,6 +944,7 @@ fn update_layered_surface(
   style: &OverlayStyle,
   prev_paint: PrevDibPaint,
   can_skip_clear: bool,
+  content_only: bool,
   cached_dib: &mut Option<CachedDib>,
 ) -> bool {
   let width = rect.width();
@@ -1040,12 +1059,15 @@ fn update_layered_surface(
       AlphaFormat: AC_SRC_ALPHA as u8,
     };
 
+    let dst_opt = (!content_only).then_some(&raw const dst_pt);
+    let size_opt = (!content_only).then_some(&raw const size);
+
     return unsafe {
       UpdateLayeredWindow(
         hwnd,
         None,
-        Some(&raw const dst_pt),
-        Some(&raw const size),
+        dst_opt,
+        size_opt,
         HDC(dib.mem_dc),
         Some(&raw const src_pt),
         None,
