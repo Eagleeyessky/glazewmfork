@@ -1,0 +1,297 @@
+# yaml-language-server: $schema=../schema/glazewm.schema.json
+# ============================================================================
+# GlazeWM Fork — Aurora Animated Showcase Config (`config.yaml`)
+# ============================================================================
+# Copy to `%USERPROFILE%\.glzr\glazewm\config.yaml` and press `Alt+Shift+R`
+# (or let `auto_reload_config` reload automatically).
+#
+# Visual & Performance Highlights:
+#   • 3-stop Aurora gradient border (`#7aa2f7` -> `#bb9af7` -> `#7dcfff`)
+#     rotating continuously at 42 deg/s (smart 60 FPS idle pacing)
+#   • Gentle breathing neon outer bloom (`glow_pulse_speed_hz: 0.35`)
+#   • Framerate-independent Spring physics (60–360+ Hz DWM VSync)
+#   • Smooth focus-border glide & color cross-fade between panes
+#   • Glassmorphic native tab bar with luminous active accent & separators
+#   • Liquid-glass drag drop-zone preview with soft glow
+#   • Auto Game Mode + 110+ built-in Windows app rules + Hyprland Alt+Drag
+# ============================================================================
+
+general:
+  focus_follows_cursor: false
+  toggle_workspace_on_refocus: true
+  hide_method: 'cloak'
+  show_all_in_taskbar: false
+  disable_window_transitions: true
+  use_default_window_rules: true
+  auto_reload_config: true
+
+  cursor_jump:
+    enabled: true
+    trigger: 'monitor_focus'
+
+  mouse_controls:
+    enabled: true
+    modifier: 'alt'
+
+  game_mode:
+    enabled: true
+    auto_pause_on_fullscreen: true
+    suppress_overlays: true
+    suppress_focus_follows_cursor: true
+    suppress_mouse_controls: true
+    passthrough_processes:
+      - 'mstsc'
+      - 'moonlight'
+      - 'parsecd'
+      - 'vmware'
+      - 'VirtualBoxVM'
+
+gaps:
+  scale_with_dpi: true
+  inner_gap: '12px'
+  outer_gap:
+    top: '12px'
+    right: '12px'
+    bottom: '12px'
+    left: '12px'
+
+animations:
+  enabled: true
+  duration_ms: 175
+  easing: 'spring'
+  max_fps: 0
+
+window_behavior:
+  initial_state: 'tiling'
+  layout: 'dwindle'
+  master_ratio: 0.56
+  scrolling_column_width: 0.52
+
+  state_defaults:
+    floating:
+      centered: true
+      shown_on_top: false
+    fullscreen:
+      maximized: false
+      shown_on_top: false
+
+window_effects:
+  focused_window:
+    border:
+      enabled: true
+      use_overlay: true
+      # 3-stop Aurora gradient: Tokyo-Night Sapphire -> Mauve -> Ice Cyan
+      color: '#7aa2f7'
+      gradient_mid_color: '#bb9af7'
+      gradient_color: '#7dcfff'
+      gradient_angle_deg: 45
+      gradient_rotation_speed_deg_per_sec: 42
+      # Distinct state-aware accent colors
+      floating_color: '#e0af68'
+      monocle_color: '#9ece6a'
+      sticky_color: '#f7768e'
+      width_px: 3
+      corner_radius_px: 10
+      glow_radius_px: 12
+      glow_intensity: 0.52
+      glow_pulse_speed_hz: 0.35
+      hide_on_single_window: false
+      track_native_frame: true
+    corner_style:
+      enabled: true
+      style: 'rounded'
+    dark_mode:
+      enabled: true
+      dark: true
+
+  other_windows:
+    border:
+      enabled: true
+      use_overlay: true
+      color: '#292e42'
+      gradient_color: '#3b4261'
+      gradient_angle_deg: 135
+      width_px: 2
+      corner_radius_px: 10
+      glow_radius_px: 0
+      glow_intensity: 0.0
+      track_native_frame: true
+    corner_style:
+      enabled: true
+      style: 'rounded'
+    transparency:
+      enabled: true
+      opacity: '93%'
+
+  tab_bar:
+    enabled: true
+    height_px: 32
+    gap_px: 8
+    corner_radius_px: 10
+    background_color: '#16161ee6'
+    active_tab_color: '#292e42f2'
+    inactive_tab_color: '#1a1b2699'
+    hover_tab_color: '#24283bd9'
+    active_text_color: '#c0caf5'
+    inactive_text_color: '#7aa2f7aa'
+    accent_color: '#bb9af7'
+    font_family: 'Segoe UI Variable'
+    font_size_px: 13
+
+  drag_preview:
+    enabled: true
+    fill_color: '#7aa2f72e'
+    border_color: '#7aa2f7e6'
+    gradient_color: '#bb9af7e6'
+    border_width: 2
+    corner_radius: 10
+    glow_radius: 10
+
+scratchpads:
+  - name: 'terminal'
+    match:
+      - window_process: { equals: 'WindowsTerminal' }
+    command: 'wt'
+    width: '74%'
+    height: '64%'
+    centered: true
+    shown_on_top: true
+
+workspaces:
+  - name: '1'
+    display_name: '1: Code'
+  - name: '2'
+    display_name: '2: Web'
+  - name: '3'
+    display_name: '3: Chat'
+  - name: '4'
+    display_name: '4: Docs'
+  - name: '5'
+    display_name: '5: Media'
+  - name: '6'
+  - name: '7'
+  - name: '8'
+  - name: '9'
+
+binding_modes:
+  - name: 'resize'
+    display_name: 'RESIZE'
+    border_color: '#f7768e'
+    keybindings:
+      - commands: ['resize --width -3%']
+        bindings: ['h', 'left']
+      - commands: ['resize --width +3%']
+        bindings: ['l', 'right']
+      - commands: ['resize --height +3%']
+        bindings: ['k', 'up']
+      - commands: ['resize --height -3%']
+        bindings: ['j', 'down']
+      - commands: ['wm-disable-binding-mode --name resize']
+        bindings: ['escape', 'enter']
+
+keybindings:
+  # Focus movement (2D geometric across all 9 layouts)
+  - commands: ['focus --direction left']
+    bindings: ['alt+h', 'alt+left']
+  - commands: ['focus --direction right']
+    bindings: ['alt+l', 'alt+right']
+  - commands: ['focus --direction up']
+    bindings: ['alt+k', 'alt+up']
+  - commands: ['focus --direction down']
+    bindings: ['alt+j', 'alt+down']
+
+  # Swap / move windows
+  - commands: ['swap-window --direction left']
+    bindings: ['alt+shift+h', 'alt+shift+left']
+  - commands: ['swap-window --direction right']
+    bindings: ['alt+shift+l', 'alt+shift+right']
+  - commands: ['swap-window --direction up']
+    bindings: ['alt+shift+k', 'alt+shift+up']
+  - commands: ['swap-window --direction down']
+    bindings: ['alt+shift+j', 'alt+shift+down']
+
+  # Layouts (Dwindle, MasterStack, CenteredMaster, Grid, Scrolling, Tabbed, Monocle)
+  - commands: ['cycle-layout']
+    bindings: ['alt+space']
+  - commands: ['set-layout --layout dwindle']
+    bindings: ['alt+ctrl+1']
+  - commands: ['set-layout --layout master_stack']
+    bindings: ['alt+ctrl+2']
+  - commands: ['set-layout --layout centered_master']
+    bindings: ['alt+ctrl+3']
+  - commands: ['set-layout --layout grid']
+    bindings: ['alt+ctrl+4']
+  - commands: ['set-layout --layout scrolling']
+    bindings: ['alt+ctrl+5']
+  - commands: ['toggle-tabbed']
+    bindings: ['alt+t']
+  - commands: ['toggle-monocle']
+    bindings: ['alt+m']
+  - commands: ['promote-master']
+    bindings: ['alt+return']
+  - commands: ['balance-sizes']
+    bindings: ['alt+b']
+
+  # Window states & modes
+  - commands: ['toggle-floating --centered']
+    bindings: ['alt+shift+space']
+  - commands: ['toggle-fullscreen']
+    bindings: ['alt+f']
+  - commands: ['toggle-sticky']
+    bindings: ['alt+s']
+  - commands: ['toggle-scratchpad --name terminal']
+    bindings: ['alt+grave']
+  - commands: ['wm-enable-binding-mode --name resize']
+    bindings: ['alt+r']
+  - commands: ['close']
+    bindings: ['alt+shift+q']
+
+  # WM controls
+  - commands: ['wm-toggle-game-mode']
+    bindings: ['alt+shift+g']
+  - commands: ['wm-toggle-pause']
+    bindings: ['alt+shift+p']
+  - commands: ['wm-reload-config']
+    bindings: ['alt+shift+r']
+  - commands: ['wm-redraw']
+    bindings: ['alt+shift+w']
+
+  # Workspaces 1–9
+  - commands: ['focus --workspace 1']
+    bindings: ['alt+1']
+  - commands: ['focus --workspace 2']
+    bindings: ['alt+2']
+  - commands: ['focus --workspace 3']
+    bindings: ['alt+3']
+  - commands: ['focus --workspace 4']
+    bindings: ['alt+4']
+  - commands: ['focus --workspace 5']
+    bindings: ['alt+5']
+  - commands: ['focus --workspace 6']
+    bindings: ['alt+6']
+  - commands: ['focus --workspace 7']
+    bindings: ['alt+7']
+  - commands: ['focus --workspace 8']
+    bindings: ['alt+8']
+  - commands: ['focus --workspace 9']
+    bindings: ['alt+9']
+
+  # Move focused window to workspace 1–9 and follow
+  - commands: ['move --workspace 1', 'focus --workspace 1']
+    bindings: ['alt+shift+1']
+  - commands: ['move --workspace 2', 'focus --workspace 2']
+    bindings: ['alt+shift+2']
+  - commands: ['move --workspace 3', 'focus --workspace 3']
+    bindings: ['alt+shift+3']
+  - commands: ['move --workspace 4', 'focus --workspace 4']
+    bindings: ['alt+shift+4']
+  - commands: ['move --workspace 5', 'focus --workspace 5']
+    bindings: ['alt+shift+5']
+  - commands: ['move --workspace 6', 'focus --workspace 6']
+    bindings: ['alt+shift+6']
+  - commands: ['move --workspace 7', 'focus --workspace 7']
+    bindings: ['alt+shift+7']
+  - commands: ['move --workspace 8', 'focus --workspace 8']
+    bindings: ['alt+shift+8']
+  - commands: ['move --workspace 9', 'focus --workspace 9']
+    bindings: ['alt+shift+9']

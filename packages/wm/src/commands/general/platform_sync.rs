@@ -184,6 +184,7 @@ fn scale_style_alpha(
     fill_color: style.fill_color.as_ref().map(scale_c),
     border_color: scale_c(&style.border_color),
     gradient_color: style.gradient_color.as_ref().map(scale_c),
+    gradient_mid_color: style.gradient_mid_color.as_ref().map(scale_c),
     glow_intensity: style.glow_intensity * s,
     ..style.clone()
   }
@@ -262,8 +263,48 @@ fn apply_overlay_delta_and_clip(
   clip_overlay_rect_with_insets(&unclipped, glow_radius, clip_bounds)
 }
 
-/// Continuous gradient-angle rotation state for the focused border overlay
-/// when `gradient_rotation_speed_deg_per_sec` is non-zero.
+/// Minimum interval (~60 FPS) for idle ambient border animations
+/// (gradient rotation / breathing glow) when no window geometry or focus
+/// glide is moving, preventing 240–360 Hz DWM surface upload waste.
+#[cfg(target_os = "windows")]
+const AMBIENT_BORDER_FRAME_TIME: Duration = Duration::from_millis(16);
+
+/// Evaluates the instantaneous `(gradient_angle_deg, glow_intensity)` for
+/// continuous focused-border ambient animations.
+#[cfg(any(target_os = "windows", test))]
+fn eval_ambient_border(
+  base_angle_deg: f32,
+  speed_deg_per_sec: f32,
+  base_glow_intensity: f32,
+  pulse_speed_hz: f32,
+  elapsed_s: f32,
+) -> (f32, f32) {
+  let angle =
+    if speed_deg_per_sec.is_finite() && speed_deg_per_sec.abs() > 0.01 {
+      (base_angle_deg + elapsed_s * speed_deg_per_sec).rem_euclid(360.0)
+    } else {
+      base_angle_deg
+    };
+
+  let glow = if pulse_speed_hz.is_finite()
+    && pulse_speed_hz > 0.01
+    && base_glow_intensity > 0.0
+  {
+    // Smooth breathing wave oscillating gently between 68% and 100% of
+    // configured `glow_intensity` (starts at peak `1.0` at `t = 0`).
+    let hz = pulse_speed_hz.clamp(0.01, 5.0);
+    let wave =
+      0.5 * (1.0 + (elapsed_s * hz * std::f32::consts::TAU).cos());
+    (base_glow_intensity * (0.68 + 0.32 * wave)).clamp(0.0, 1.0)
+  } else {
+    base_glow_intensity
+  };
+
+  (angle, glow)
+}
+
+/// Continuous ambient animation state for the focused border overlay
+/// (gradient angle rotation and/or sinusoidal outer-glow breathing).
 #[cfg(target_os = "windows")]
 struct BorderGradientSpin {
   target_id: WindowId,
@@ -272,7 +313,12 @@ struct BorderGradientSpin {
   style: OverlayStyle,
   base_angle_deg: f32,
   speed_deg_per_sec: f32,
+  base_glow_intensity: f32,
+  pulse_speed_hz: f32,
   started: Instant,
+  last_emitted_angle: f32,
+  last_emitted_glow: f32,
+  last_emit_at: Instant,
   epoch_counter: Arc<AtomicU64>,
   epoch: u64,
 }
@@ -571,6 +617,7 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
   if guard.worker_running
     || (guard.tracks.is_empty()
       && guard.border_glide.is_none()
+      && guard.border_spin.is_none()
       && guard.drag_preview.is_none())
   {
     return;
@@ -864,6 +911,25 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
                 )),
                 (None, None) => None,
               };
+              style.gradient_mid_color = match (
+                &glide.from_style.gradient_mid_color,
+                &glide.to_style.gradient_mid_color,
+              ) {
+                (Some(a), Some(b)) => {
+                  Some(interpolate_color(a, b, color_factor))
+                }
+                (None, Some(b)) => Some(interpolate_color(
+                  &glide.from_style.border_color,
+                  b,
+                  color_factor,
+                )),
+                (Some(a), None) => Some(interpolate_color(
+                  a,
+                  &glide.to_style.border_color,
+                  color_factor,
+                )),
+                (None, None) => None,
+              };
             }
             style.edge_insets = edge_insets;
             glide.current_rect = unclipped.clone();
@@ -889,26 +955,56 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
           }
         }
 
-        // Step continuous focused-border gradient rotation when no
-        // higher-priority follower or glide owns the focused border.
+        // Step continuous focused-border ambient animations (gradient
+        // rotation and/or breathing glow) when no higher-priority follower
+        // or glide owns the focused border.
         if !focused_follower_active && engine.border_glide.is_none() {
           let mut drop_spin = false;
-          if let Some(spin) = &engine.border_spin {
+          let ambient_only =
+            engine.tracks.is_empty() && engine.drag_preview.is_none();
+          if let Some(spin) = &mut engine.border_spin {
             if spin.epoch_counter.load(Ordering::Acquire) == spin.epoch {
-              let elapsed_s =
-                now.saturating_duration_since(spin.started).as_secs_f32();
-              let mut next_style = spin.style.clone();
-              next_style.gradient_angle_deg = (spin.base_angle_deg
-                + elapsed_s * spin.speed_deg_per_sec)
-                .rem_euclid(360.0);
-              border_updates.push((
-                spin.overlay.clone(),
-                spin.rect.clone(),
-                next_style,
-                spin.target_id,
-                Arc::clone(&spin.epoch_counter),
-                spin.epoch,
-              ));
+              let effective_interval = if ambient_only {
+                engine.min_frame_time.max(AMBIENT_BORDER_FRAME_TIME)
+              } else {
+                engine.min_frame_time
+              };
+              if now.saturating_duration_since(spin.last_emit_at)
+                >= effective_interval
+              {
+                let elapsed_s = now
+                  .saturating_duration_since(spin.started)
+                  .as_secs_f32();
+                let (next_angle, next_glow) = eval_ambient_border(
+                  spin.base_angle_deg,
+                  spin.speed_deg_per_sec,
+                  spin.base_glow_intensity,
+                  spin.pulse_speed_hz,
+                  elapsed_s,
+                );
+                let angle_delta = {
+                  let d = (next_angle - spin.last_emitted_angle).abs();
+                  d.min(360.0 - d)
+                };
+                let glow_delta =
+                  (next_glow - spin.last_emitted_glow).abs();
+                if angle_delta >= 0.35 || glow_delta >= 0.004 {
+                  let mut next_style = spin.style.clone();
+                  next_style.gradient_angle_deg = next_angle;
+                  next_style.glow_intensity = next_glow;
+                  spin.last_emitted_angle = next_angle;
+                  spin.last_emitted_glow = next_glow;
+                  spin.last_emit_at = now;
+                  border_updates.push((
+                    spin.overlay.clone(),
+                    spin.rect.clone(),
+                    next_style,
+                    spin.target_id,
+                    Arc::clone(&spin.epoch_counter),
+                    spin.epoch,
+                  ));
+                }
+              }
             } else {
               drop_spin = true;
             }
@@ -2684,6 +2780,11 @@ fn sync_border_overlay(
     } else {
       border_cfg.gradient_color.clone()
     },
+    gradient_mid_color: if is_state_colored {
+      None
+    } else {
+      border_cfg.gradient_mid_color.clone()
+    },
     gradient_angle_deg: border_cfg.gradient_angle_deg,
     border_width: scale_u32_px(border_cfg.width_px, scale_factor).max(1),
     corner_radius: scale_u32_px(base_corner_radius, scale_factor),
@@ -2782,6 +2883,7 @@ fn sync_border_overlay(
         && g.to_rect == unclipped_overlay_rect
         && g.to_style.border_color == style.border_color
         && g.to_style.gradient_color == style.gradient_color
+        && g.to_style.gradient_mid_color == style.gradient_mid_color
         && (g.to_style.gradient_angle_deg - style.gradient_angle_deg).abs()
           < f32::EPSILON
         && (g.to_style.glow_intensity - style.glow_intensity).abs()
@@ -2804,7 +2906,8 @@ fn sync_border_overlay(
           *prev_bounds == clip_bounds
             && (*prev_rect != unclipped_overlay_rect
               || prev_style.border_color != style.border_color
-              || prev_style.gradient_color != style.gradient_color)
+              || prev_style.gradient_color != style.gradient_color
+              || prev_style.gradient_mid_color != style.gradient_mid_color)
         },
       );
 
@@ -2873,10 +2976,16 @@ fn sync_border_overlay(
         let epoch_counter = Arc::clone(focused_overlay_epoch());
         let epoch = epoch_counter.fetch_add(1, Ordering::AcqRel) + 1;
         let spin_speed = border_cfg.gradient_rotation_speed_deg_per_sec;
-        let should_spin = spin_speed.is_finite()
+        let pulse_hz = border_cfg.glow_pulse_speed_hz;
+        let has_spin = spin_speed.is_finite()
           && spin_speed.abs() > 0.01
           && style.gradient_color.is_some();
-        let spin_style = if should_spin {
+        let has_pulse = pulse_hz.is_finite()
+          && pulse_hz > 0.01
+          && style.glow_radius > 0
+          && style.glow_intensity > 0.0;
+        let should_ambient = has_spin || has_pulse;
+        let spin_style = if should_ambient {
           let mut s = style.clone();
           s.edge_insets = edge_insets;
           Some(s)
@@ -2906,8 +3015,13 @@ fn sync_border_overlay(
           overlay: state.border_overlay.clone(),
           rect: overlay_rect,
           base_angle_deg: s.gradient_angle_deg,
+          base_glow_intensity: s.glow_intensity,
+          last_emitted_angle: s.gradient_angle_deg,
+          last_emitted_glow: s.glow_intensity,
+          last_emit_at: now,
           style: s,
-          speed_deg_per_sec: spin_speed,
+          speed_deg_per_sec: if has_spin { spin_speed } else { 0.0 },
+          pulse_speed_hz: if has_pulse { pulse_hz } else { 0.0 },
           started: now,
           epoch_counter,
           epoch,
@@ -2923,17 +3037,26 @@ fn sync_border_overlay(
     }
 
     let spin_speed = border_cfg.gradient_rotation_speed_deg_per_sec;
-    let should_spin = spin_speed.is_finite()
+    let pulse_hz = border_cfg.glow_pulse_speed_hz;
+    let has_spin = spin_speed.is_finite()
       && spin_speed.abs() > 0.01
       && style.gradient_color.is_some();
+    let has_pulse = pulse_hz.is_finite()
+      && pulse_hz > 0.01
+      && style.glow_radius > 0
+      && style.glow_intensity > 0.0;
+    let eff_spin = if has_spin { spin_speed } else { 0.0 };
+    let eff_pulse = if has_pulse { pulse_hz } else { 0.0 };
+    let should_ambient = has_spin || has_pulse;
 
-    let preserved_started = if should_spin {
+    let preserved_started = if should_ambient {
       engine
         .border_spin
         .as_ref()
         .filter(|s| {
           s.target_id == target_id
-            && (s.speed_deg_per_sec - spin_speed).abs() < 0.01
+            && (s.speed_deg_per_sec - eff_spin).abs() < 0.01
+            && (s.pulse_speed_hz - eff_pulse).abs() < 0.005
         })
         .map(|s| s.started)
     } else {
@@ -2950,13 +3073,21 @@ fn sync_border_overlay(
 
     // Paint frame 0 *before* publishing `border_spin` to the worker.
     style.edge_insets = edge_insets;
-    let initial_started = preserved_started.unwrap_or_else(Instant::now);
+    let now = Instant::now();
+    let initial_started = preserved_started.unwrap_or(now);
     let mut frame0_style = style.clone();
-    if should_spin {
-      let elapsed_s = initial_started.elapsed().as_secs_f32();
-      frame0_style.gradient_angle_deg = (style.gradient_angle_deg
-        + elapsed_s * spin_speed)
-        .rem_euclid(360.0);
+    if should_ambient {
+      let elapsed_s =
+        now.saturating_duration_since(initial_started).as_secs_f32();
+      let (angle, glow) = eval_ambient_border(
+        style.gradient_angle_deg,
+        eff_spin,
+        style.glow_intensity,
+        eff_pulse,
+        elapsed_s,
+      );
+      frame0_style.gradient_angle_deg = angle;
+      frame0_style.glow_intensity = glow;
     }
     state.border_overlay.show(
       &overlay_rect,
@@ -2964,14 +3095,19 @@ fn sync_border_overlay(
       OverlayZOrder::Above(target_id),
     );
 
-    if should_spin {
+    if should_ambient {
       engine.border_spin = Some(BorderGradientSpin {
         target_id,
         overlay: state.border_overlay.clone(),
         rect: overlay_rect,
         base_angle_deg: style.gradient_angle_deg,
+        base_glow_intensity: style.glow_intensity,
+        last_emitted_angle: frame0_style.gradient_angle_deg,
+        last_emitted_glow: frame0_style.glow_intensity,
+        last_emit_at: now,
         style,
-        speed_deg_per_sec: spin_speed,
+        speed_deg_per_sec: eff_spin,
+        pulse_speed_hz: eff_pulse,
         started: initial_started,
         epoch_counter,
         epoch,
@@ -3166,6 +3302,11 @@ fn sync_unfocused_border_overlays(
         None
       } else {
         border_cfg.gradient_color.clone()
+      },
+      gradient_mid_color: if is_state_colored {
+        None
+      } else {
+        border_cfg.gradient_mid_color.clone()
       },
       gradient_angle_deg: border_cfg.gradient_angle_deg,
       border_width: scale_u32_px(border_cfg.width_px, scale_factor).max(1),
@@ -3736,5 +3877,23 @@ mod tests {
     assert!(!is_matching_finished_anim_echo(id, &max_clamped));
 
     cancel_window_animation(id);
+  }
+
+  #[test]
+  fn eval_ambient_border_rotates_and_breathes_within_bounds() {
+    let (a0, g0) = eval_ambient_border(45.0, 90.0, 0.5, 0.5, 0.0);
+    assert!((a0 - 45.0).abs() < 1e-4);
+    assert!((g0 - 0.5).abs() < 1e-4);
+
+    // At half a breathing period (`t = 1.0` for `0.5 Hz`), cos(pi) = -1 so
+    // glow reaches its smooth 68% trough (`0.34`) and angle wraps cleanly.
+    let (a1, g1) = eval_ambient_border(45.0, 90.0, 0.5, 0.5, 1.0);
+    assert!((a1 - 135.0).abs() < 1e-4);
+    assert!((g1 - 0.34).abs() < 1e-4);
+
+    // Negative speed wraps cleanly into `[0, 360)`.
+    let (a2, g2) = eval_ambient_border(10.0, -40.0, 0.6, 0.0, 1.0);
+    assert!((a2 - 330.0).abs() < 1e-4);
+    assert!((g2 - 0.6).abs() < 1e-4);
   }
 }

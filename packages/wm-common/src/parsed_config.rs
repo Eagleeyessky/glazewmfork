@@ -709,11 +709,17 @@ pub struct DragPreviewConfig {
   /// Outline border color of the preview zone.
   pub border_color: Color,
 
+  /// Optional secondary gradient border color for the preview zone.
+  pub gradient_color: Option<Color>,
+
   /// Outline border width in pixels.
   pub border_width: u32,
 
   /// Corner radius in pixels.
   pub corner_radius: u32,
+
+  /// Soft outer bloom radius in pixels (`0` disables glow).
+  pub glow_radius: u32,
 }
 
 impl Default for DragPreviewConfig {
@@ -732,8 +738,10 @@ impl Default for DragPreviewConfig {
         b: 255,
         a: 220,
       },
+      gradient_color: None,
       border_width: 2,
       corner_radius: 10,
+      glow_radius: 8,
     }
   }
 }
@@ -808,9 +816,15 @@ pub struct BorderEffectConfig {
   /// negative insets) when `use_overlay` is enabled.
   pub offset_px: i32,
 
-  /// Optional secondary color for a smooth 2-stop linear gradient border
-  /// when `use_overlay` is enabled.
+  /// Optional secondary color for a smooth 2-stop (or 3-stop with
+  /// `gradient_mid_color`) linear gradient border when `use_overlay` is
+  /// enabled.
   pub gradient_color: Option<Color>,
+
+  /// Optional middle color stop for a rich 3-stop aurora/prismatic
+  /// gradient (`color -> gradient_mid_color -> gradient_color`) when
+  /// `use_overlay` and `gradient_color` are set.
+  pub gradient_mid_color: Option<Color>,
 
   /// Gradient angle in degrees when `gradient_color` is set.
   pub gradient_angle_deg: f32,
@@ -825,6 +839,10 @@ pub struct BorderEffectConfig {
 
   /// Peak opacity multiplier (`0.0..=1.0`) for the soft outer glow halo.
   pub glow_intensity: f32,
+
+  /// Optional gentle sinusoidal glow breathing frequency in Hz (`0.0`
+  /// disables pulsing; e.g. `0.35` breathes smoothly every ~2.8 s).
+  pub glow_pulse_speed_hz: f32,
 
   /// When `use_overlay` is enabled, track each window's real OS DWM frame
   /// (`DWMWA_EXTENDED_FRAME_BOUNDS`) so apps with minimum-size
@@ -851,10 +869,12 @@ impl Default for BorderEffectConfig {
       corner_radius_px: 10,
       offset_px: 0,
       gradient_color: None,
+      gradient_mid_color: None,
       gradient_angle_deg: 45.0,
       gradient_rotation_speed_deg_per_sec: 0.0,
       glow_radius_px: 0,
       glow_intensity: 0.45,
+      glow_pulse_speed_hz: 0.0,
       track_native_frame: true,
     }
   }
@@ -1603,5 +1623,39 @@ mod tests {
     assert!(warnings
       .iter()
       .any(|w| w.contains("gradient_rotation_speed_deg_per_sec")));
+  }
+
+  #[test]
+  fn bundled_presets_parse_with_zero_warnings() {
+    for (name, yaml) in [
+      (
+        "aurora-animated",
+        include_str!("../../../resources/presets/aurora-animated.yaml"),
+      ),
+      (
+        "hyprland-preset",
+        include_str!("../../../resources/presets/hyprland-preset.yaml"),
+      ),
+      (
+        "ultrawide-preset",
+        include_str!("../../../resources/presets/ultrawide-preset.yaml"),
+      ),
+      (
+        "minimal-fast-preset",
+        include_str!(
+          "../../../resources/presets/minimal-fast-preset.yaml"
+        ),
+      ),
+    ] {
+      let parsed: ParsedConfig = serde_yaml::from_str(yaml)
+        .unwrap_or_else(|err| {
+          panic!("preset {name} failed to parse: {err}")
+        });
+      let warnings = validate_parsed_config(&parsed, None);
+      assert!(
+        warnings.is_empty(),
+        "preset {name} produced validation warnings: {warnings:?}"
+      );
+    }
   }
 }

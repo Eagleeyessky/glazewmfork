@@ -725,6 +725,24 @@ pub(crate) fn update_drag_state(
           Some((rect, scale))
         })
       {
+        let auto_grad =
+          preview_cfg.gradient_color.clone().unwrap_or_else(|| {
+            wm_platform::Color {
+              r: preview_cfg.border_color.r.saturating_add(48),
+              g: preview_cfg.border_color.g.saturating_add(28),
+              b: preview_cfg.border_color.b.saturating_add(64),
+              a: preview_cfg.border_color.a,
+            }
+          });
+        #[allow(
+          clippy::cast_possible_truncation,
+          clippy::cast_precision_loss,
+          clippy::cast_sign_loss
+        )]
+        let preview_glow = ((preview_cfg.glow_radius.min(32) as f32)
+          * scale_factor)
+          .round()
+          .clamp(0.0, 32.0) as u32;
         #[allow(
           clippy::cast_possible_truncation,
           clippy::cast_precision_loss,
@@ -733,8 +751,9 @@ pub(crate) fn update_drag_state(
         let style = OverlayStyle {
           fill_color: Some(preview_cfg.fill_color.clone()),
           border_color: preview_cfg.border_color.clone(),
-          gradient_color: None,
-          gradient_angle_deg: 0.0,
+          gradient_color: Some(auto_grad),
+          gradient_mid_color: None,
+          gradient_angle_deg: 45.0,
           border_width: ((preview_cfg.border_width as f32) * scale_factor)
             .round()
             .max(1.0) as u32,
@@ -742,8 +761,8 @@ pub(crate) fn update_drag_state(
             * scale_factor)
             .round()
             .max(0.0) as u32,
-          glow_radius: 0,
-          glow_intensity: 0.0,
+          glow_radius: preview_glow,
+          glow_intensity: if preview_glow > 0 { 0.35 } else { 0.0 },
           edge_insets: None,
           inner_highlight: true,
         };

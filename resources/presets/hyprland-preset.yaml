@@ -57,7 +57,8 @@ window_effects:
       enabled: true
       use_overlay: true
       color: '#89b4fa'
-      gradient_color: '#cba6f7'
+      gradient_mid_color: '#cba6f7'
+      gradient_color: '#89dceb'
       gradient_angle_deg: 45
       gradient_rotation_speed_deg_per_sec: 45
       floating_color: '#f9e2af'
@@ -65,8 +66,9 @@ window_effects:
       sticky_color: '#f38ba8'
       width_px: 3
       corner_radius_px: 10
-      glow_radius_px: 10
-      glow_intensity: 0.45
+      glow_radius_px: 12
+      glow_intensity: 0.48
+      glow_pulse_speed_hz: 0.35
       track_native_frame: true
     corner_style:
       enabled: true

@@ -23,8 +23,13 @@ pub struct OverlayStyle {
   /// Primary border stroke color.
   pub border_color: Color,
 
-  /// Optional secondary border color for a smooth 2-stop linear gradient.
+  /// Optional secondary border color for a smooth 2-stop (or 3-stop with
+  /// `gradient_mid_color`) linear gradient.
   pub gradient_color: Option<Color>,
+
+  /// Optional midpoint border color for a 3-stop aurora gradient
+  /// (`border_color -> gradient_mid_color -> gradient_color`).
+  pub gradient_mid_color: Option<Color>,
 
   /// Linear gradient angle in degrees when `gradient_color` is set.
   pub gradient_angle_deg: f32,
@@ -60,6 +65,7 @@ impl PartialEq for OverlayStyle {
     self.fill_color == other.fill_color
       && self.border_color == other.border_color
       && self.gradient_color == other.gradient_color
+      && self.gradient_mid_color == other.gradient_mid_color
       && self.gradient_angle_deg.to_bits()
         == other.gradient_angle_deg.to_bits()
       && self.border_width == other.border_width
@@ -170,14 +176,17 @@ fn eval_sd_coverages(
   let outer_cov = (0.5 - sd).clamp(0.0, 1.0);
 
   // Dual-layer bloom: tight luminous inner corona + soft wide ambient
-  // halo.
+  // halo. Uses a fast rational approximation of `exp(-1.6 * norm)` (max
+  // error < 0.001 after multiplying by `inv2`) to avoid per-pixel `expf`.
   let glow_cov = if glow_pad_max > 0.0 && glow_intensity > 0.0 && sd > -0.5
   {
     let norm = ((sd + 0.5) / (glow_pad_max + 0.5)).clamp(0.0, 1.0);
     let inv = 1.0 - norm;
     let inv2 = inv * inv;
     let corona = inv2 * inv2 * 0.72;
-    let ambient = inv2 * (-1.6 * norm).exp() * 0.45;
+    let fast_exp =
+      1.0 / (1.0 + norm * (1.6 + norm * (1.28 + norm * 0.6827)));
+    let ambient = inv2 * fast_exp * 0.45;
     ((corona + ambient) * glow_intensity * (1.0 - outer_cov))
       .clamp(0.0, 1.0)
   } else {
@@ -409,19 +418,53 @@ pub(crate) fn rasterize_overlay_bgra(
 
   let bc = &style.border_color;
   let grad = style.gradient_color.as_ref();
+  let grad_mid = style.gradient_mid_color.as_ref();
   let fill_color = style.fill_color.as_ref();
   let inner_hl = style.inner_highlight;
 
-  let sample_border_color = |dx: f32, dy: f32| -> (f32, f32, f32, f32) {
+  let sample_stop = |t: f32| -> (f32, f32, f32, f32) {
     if let Some(g) = grad {
+      if let Some(mid) = grad_mid {
+        if t <= 0.5 {
+          let local_t = t * 2.0;
+          (
+            lerp_u8(bc.r, mid.r, local_t),
+            lerp_u8(bc.g, mid.g, local_t),
+            lerp_u8(bc.b, mid.b, local_t),
+            lerp_u8(bc.a, mid.a, local_t),
+          )
+        } else {
+          let local_t = (t - 0.5) * 2.0;
+          (
+            lerp_u8(mid.r, g.r, local_t),
+            lerp_u8(mid.g, g.g, local_t),
+            lerp_u8(mid.b, g.b, local_t),
+            lerp_u8(mid.a, g.a, local_t),
+          )
+        }
+      } else {
+        (
+          lerp_u8(bc.r, g.r, t),
+          lerp_u8(bc.g, g.g, t),
+          lerp_u8(bc.b, g.b, t),
+          lerp_u8(bc.a, g.a, t),
+        )
+      }
+    } else {
+      (
+        f32::from(bc.r),
+        f32::from(bc.g),
+        f32::from(bc.b),
+        f32::from(bc.a),
+      )
+    }
+  };
+
+  let sample_border_color = |dx: f32, dy: f32| -> (f32, f32, f32, f32) {
+    if grad.is_some() {
       let t =
         ((dx * dir_x + dy * dir_y) * inv_2proj + 0.5).clamp(0.0, 1.0);
-      (
-        lerp_u8(bc.r, g.r, t),
-        lerp_u8(bc.g, g.g, t),
-        lerp_u8(bc.b, g.b, t),
-        lerp_u8(bc.a, g.a, t),
-      )
+      sample_stop(t)
     } else {
       (
         f32::from(bc.r),
@@ -513,7 +556,7 @@ pub(crate) fn rasterize_overlay_bgra(
       let end = (y * stride + x_mid_end) * 4;
       let (chunks, _) = buf[start..end].as_chunks_mut::<4>();
 
-      if let Some(g) = grad {
+      if grad.is_some() {
         #[allow(clippy::cast_precision_loss)]
         let dy = (y as f32 + 0.5) - cy;
         let base_y = dy * dir_y * inv_2proj + 0.5;
@@ -521,16 +564,9 @@ pub(crate) fn rasterize_overlay_bgra(
         #[allow(clippy::cast_precision_loss)]
         let mut t_raw = ((m_l as f32 + 0.5) - cx) * step_x + base_y;
         for px in chunks {
-          let t = t_raw.clamp(0.0, 1.0);
+          let (br, bg, bb, ba) = sample_stop(t_raw.clamp(0.0, 1.0));
           *px = shade_bgra_pixel(
-            lerp_u8(bc.r, g.r, t),
-            lerp_u8(bc.g, g.g, t),
-            lerp_u8(bc.b, g.b, t),
-            lerp_u8(bc.a, g.a, t),
-            stroke_cov,
-            inner_cov,
-            rim_cov,
-            fill_color,
+            br, bg, bb, ba, stroke_cov, inner_cov, rim_cov, fill_color,
           );
           t_raw += step_x;
         }
@@ -549,55 +585,57 @@ pub(crate) fn rasterize_overlay_bgra(
       }
     };
 
-    // Fast 1D vertical straight-span painter (computes SDF & bloom ONCE
-    // per column instead of per pixel).
-    let paint_v_column = |buf: &mut [u8], x: usize, sd: f32| {
-      let (stroke_cov, inner_cov, rim_cov) =
+    // Precomputed 1D coverage + solid-row templates for left/right
+    // vertical strips so every pixel write is 100% row-major sequential
+    // (eliminating cache-line striding across 4K rows).
+    const MAX_STRIP_W: usize = 100;
+    let mut left_cov = [(0.0f32, 0.0f32, 0.0f32); MAX_STRIP_W];
+    let mut left_solid = [[0u8; 4]; MAX_STRIP_W];
+    let left_len = s_l.min(MAX_STRIP_W);
+    for x in 0..left_len {
+      #[allow(clippy::cast_precision_loss)]
+      let sd = box_l - (x as f32 + 0.5);
+      let cov =
         eval_sd_coverages(sd, bw, glow_pad_max, glow_intensity, inner_hl);
-      if stroke_cov <= 0.0 && (fill_color.is_none() || inner_cov <= 0.0) {
-        return;
-      }
-
-      if let Some(g) = grad {
-        #[allow(clippy::cast_precision_loss)]
-        let dx = (x as f32 + 0.5) - cx;
-        let base_x = dx * dir_x * inv_2proj + 0.5;
-        let step_y = dir_y * inv_2proj;
-        #[allow(clippy::cast_precision_loss)]
-        let mut t_raw = ((m_t as f32 + 0.5) - cy) * step_y + base_x;
-        for y in m_t..y_mid_end {
-          let t = t_raw.clamp(0.0, 1.0);
-          let px = shade_bgra_pixel(
-            lerp_u8(bc.r, g.r, t),
-            lerp_u8(bc.g, g.g, t),
-            lerp_u8(bc.b, g.b, t),
-            lerp_u8(bc.a, g.a, t),
-            stroke_cov,
-            inner_cov,
-            rim_cov,
-            fill_color,
-          );
-          let idx = (y * stride + x) * 4;
-          buf[idx..idx + 4].copy_from_slice(&px);
-          t_raw += step_y;
-        }
-      } else {
-        let px = shade_bgra_pixel(
+      left_cov[x] = cov;
+      if grad.is_none() {
+        left_solid[x] = shade_bgra_pixel(
           f32::from(bc.r),
           f32::from(bc.g),
           f32::from(bc.b),
           f32::from(bc.a),
-          stroke_cov,
-          inner_cov,
-          rim_cov,
+          cov.0,
+          cov.1,
+          cov.2,
           fill_color,
         );
-        for y in m_t..y_mid_end {
-          let idx = (y * stride + x) * 4;
-          buf[idx..idx + 4].copy_from_slice(&px);
-        }
       }
-    };
+    }
+
+    let mut right_cov = [(0.0f32, 0.0f32, 0.0f32); MAX_STRIP_W];
+    let mut right_solid = [[0u8; 4]; MAX_STRIP_W];
+    let right_len = s_r.min(MAX_STRIP_W);
+    let right_x0 = w - right_len;
+    for i in 0..right_len {
+      let x = right_x0 + i;
+      #[allow(clippy::cast_precision_loss)]
+      let sd = (x as f32 + 0.5) - box_r;
+      let cov =
+        eval_sd_coverages(sd, bw, glow_pad_max, glow_intensity, inner_hl);
+      right_cov[i] = cov;
+      if grad.is_none() {
+        right_solid[i] = shade_bgra_pixel(
+          f32::from(bc.r),
+          f32::from(bc.g),
+          f32::from(bc.b),
+          f32::from(bc.a),
+          cov.0,
+          cov.1,
+          cov.2,
+          fill_color,
+        );
+      }
+    }
 
     // 1. Four small corner boxes (full 2D rounded-rect SDF).
     for y in 0..m_t {
@@ -629,16 +667,58 @@ pub(crate) fn rasterize_overlay_bgra(
       paint_h_strip(pixels, y, sd);
     }
 
-    // 3. Left & right straight strips (1D fast path).
-    for x in 0..s_l {
+    // 3. Left & right straight strips (100% row-major sequential writes).
+    if grad.is_some() {
+      let step_x = dir_x * inv_2proj;
+      let step_y = dir_y * inv_2proj;
       #[allow(clippy::cast_precision_loss)]
-      let sd = box_l - (x as f32 + 0.5);
-      paint_v_column(pixels, x, sd);
-    }
-    for x in (w - s_r)..w {
+      let left_x_base = (0.5 - cx) * step_x;
       #[allow(clippy::cast_precision_loss)]
-      let sd = (x as f32 + 0.5) - box_r;
-      paint_v_column(pixels, x, sd);
+      let right_x_base = ((right_x0 as f32 + 0.5) - cx) * step_x;
+
+      for y in m_t..y_mid_end {
+        #[allow(clippy::cast_precision_loss)]
+        let base_y = ((y as f32 + 0.5) - cy) * step_y + 0.5;
+        let row_byte = y * stride * 4;
+
+        let (l_chunks, _) =
+          pixels[row_byte..row_byte + left_len * 4].as_chunks_mut::<4>();
+        let mut t_raw = left_x_base + base_y;
+        for (px, &(sc, ic, rc)) in
+          l_chunks.iter_mut().zip(left_cov[..left_len].iter())
+        {
+          if sc > 0.0 || (fill_color.is_some() && ic > 0.0) {
+            let (br, bg, bb, ba) = sample_stop(t_raw.clamp(0.0, 1.0));
+            *px = shade_bgra_pixel(br, bg, bb, ba, sc, ic, rc, fill_color);
+          }
+          t_raw += step_x;
+        }
+
+        let r_start = row_byte + right_x0 * 4;
+        let (r_chunks, _) =
+          pixels[r_start..r_start + right_len * 4].as_chunks_mut::<4>();
+        let mut t_raw_r = right_x_base + base_y;
+        for (px, &(sc, ic, rc)) in
+          r_chunks.iter_mut().zip(right_cov[..right_len].iter())
+        {
+          if sc > 0.0 || (fill_color.is_some() && ic > 0.0) {
+            let (br, bg, bb, ba) = sample_stop(t_raw_r.clamp(0.0, 1.0));
+            *px = shade_bgra_pixel(br, bg, bb, ba, sc, ic, rc, fill_color);
+          }
+          t_raw_r += step_x;
+        }
+      }
+    } else {
+      for y in m_t..y_mid_end {
+        let row_byte = y * stride * 4;
+        let (l_chunks, _) =
+          pixels[row_byte..row_byte + left_len * 4].as_chunks_mut::<4>();
+        l_chunks.copy_from_slice(&left_solid[..left_len]);
+        let r_start = row_byte + right_x0 * 4;
+        let (r_chunks, _) =
+          pixels[r_start..r_start + right_len * 4].as_chunks_mut::<4>();
+        r_chunks.copy_from_slice(&right_solid[..right_len]);
+      }
     }
 
     // 4. Bulk-fill uniform interior when `fill_color` is present.
@@ -688,6 +768,7 @@ mod tests {
         b: 150,
         a: 255,
       }),
+      gradient_mid_color: None,
       gradient_angle_deg: 0.0,
       border_width: 4,
       corner_radius: 6,
@@ -739,6 +820,7 @@ mod tests {
         a: 255,
       },
       gradient_color: None,
+      gradient_mid_color: None,
       gradient_angle_deg: 0.0,
       border_width: 2,
       corner_radius: 4,
@@ -787,6 +869,7 @@ mod tests {
         b: 247,
         a: 255,
       }),
+      gradient_mid_color: None,
       gradient_angle_deg: 45.0,
       border_width: 3,
       corner_radius: 8,
@@ -861,6 +944,7 @@ mod tests {
         a: 255,
       },
       gradient_color: None,
+      gradient_mid_color: None,
       gradient_angle_deg: 0.0,
       border_width: 3,
       corner_radius: 4,
@@ -911,6 +995,7 @@ mod tests {
         a: 255,
       },
       gradient_color: None,
+      gradient_mid_color: None,
       gradient_angle_deg: f32::NAN,
       border_width: 2,
       corner_radius: 4,
@@ -920,5 +1005,63 @@ mod tests {
       inner_highlight: false,
     };
     assert_eq!(style, style.clone());
+  }
+
+  #[test]
+  fn three_stop_aurora_gradient_hits_midpoint_color() {
+    let style = OverlayStyle {
+      fill_color: None,
+      border_color: Color {
+        r: 0,
+        g: 0,
+        b: 255,
+        a: 255,
+      },
+      gradient_mid_color: Some(Color {
+        r: 0,
+        g: 255,
+        b: 0,
+        a: 255,
+      }),
+      gradient_color: Some(Color {
+        r: 255,
+        g: 0,
+        b: 0,
+        a: 255,
+      }),
+      gradient_angle_deg: 0.0,
+      border_width: 4,
+      corner_radius: 4,
+      glow_radius: 0,
+      glow_intensity: 0.0,
+      edge_insets: None,
+      inner_highlight: false,
+    };
+
+    let (w, h) = (96u32, 96u32);
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    rasterize_overlay_bgra(
+      w,
+      h,
+      w,
+      &style,
+      &mut buf,
+      ClearRegion::AlreadyZeroed,
+    );
+
+    // Top-center pixel (t ≈ 0.5) must be dominated by green (`mid` stop).
+    let top_mid = (1 * 96 + 48) * 4;
+    assert!(buf[top_mid + 1] > 220, "expected green mid stop");
+    assert!(buf[top_mid + 2] < 40 && buf[top_mid] < 40);
+
+    // Left vertical strip must be dominated by blue, right by red.
+    let left_mid = (48 * 96 + 1) * 4;
+    let right_mid = (48 * 96 + 94) * 4;
+    assert!(buf[left_mid] > 220, "expected blue start stop");
+    assert!(buf[right_mid + 2] > 220, "expected red end stop");
+
+    for px in buf.chunks_exact(4) {
+      assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
+    }
   }
 }

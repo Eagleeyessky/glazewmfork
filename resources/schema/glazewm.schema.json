@@ -281,10 +281,12 @@
             "corner_radius_px": { "type": "integer", "minimum": 0 },
             "offset_px": { "type": "integer" },
             "gradient_color": { "type": "string" },
+            "gradient_mid_color": { "type": "string" },
             "gradient_angle_deg": { "type": "number" },
             "gradient_rotation_speed_deg_per_sec": { "type": "number" },
             "glow_radius_px": { "type": "integer", "minimum": 0 },
             "glow_intensity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+            "glow_pulse_speed_hz": { "type": "number", "minimum": 0.0, "maximum": 5.0 },
             "track_native_frame": { "type": "boolean" }
           }
         },

@@ -729,12 +729,28 @@ fn apply_overlay_op(
       let needs_redraw =
         !same_size || wk.last_style.as_ref() != Some(&style);
 
+      // When only border color/gradient/glow-intensity changed on an
+      // identical-geometry hollow frame (e.g. continuous gradient spin or
+      // breathing glow), every previously painted pixel is overwritten
+      // in-place, eliminating the entire per-frame ring-clear pass!
+      let can_skip_clear = same_size
+        && wk.last_style.as_ref().is_some_and(|prev| {
+          prev.fill_color.is_none()
+            && style.fill_color.is_none()
+            && prev.border_width == style.border_width
+            && prev.corner_radius == style.corner_radius
+            && prev.glow_radius == style.glow_radius
+            && prev.edge_insets == style.edge_insets
+            && (prev.glow_intensity > 0.0) == (style.glow_intensity > 0.0)
+        });
+
       if needs_redraw {
         if update_layered_surface(
           hwnd,
           &rect,
           &style,
           wk.prev_paint,
+          can_skip_clear,
           &mut wk.cached_dib,
         ) {
           wk.last_size = size;
@@ -782,6 +798,7 @@ fn apply_overlay_op(
             &rect,
             &style,
             PrevDibPaint::Unknown,
+            false,
             &mut wk.cached_dib,
           ) {
             wk.last_size = size;
@@ -908,6 +925,7 @@ fn update_layered_surface(
   rect: &Rect,
   style: &OverlayStyle,
   prev_paint: PrevDibPaint,
+  can_skip_clear: bool,
   cached_dib: &mut Option<CachedDib>,
 ) -> bool {
   let width = rect.width();
@@ -952,7 +970,7 @@ fn update_layered_surface(
       std::slice::from_raw_parts_mut(dib.bits as *mut u8, byte_len)
     };
 
-    let clear_region = if freshly_allocated {
+    let clear_region = if freshly_allocated || can_skip_clear {
       ClearRegion::AlreadyZeroed
     } else {
       match (prev_paint, style.fill_color.is_some()) {

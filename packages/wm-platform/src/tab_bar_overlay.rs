@@ -347,13 +347,31 @@ pub(crate) fn rasterize_tab_bar_bgra(
     }
 
     if item.is_active && pill_w >= 14.0 {
+      // Crisp 1px top specular glass edge along the active tab pill.
+      let top_y = sy0;
+      if top_y < h {
+        let top_row = top_y * stride * 4;
+        let hl_x0 = (sx0 + pill_r_ceil.min(4)).min(sx1);
+        let hl_x1 = sx1.saturating_sub(pill_r_ceil.min(4)).max(hl_x0);
+        for x in hl_x0..hl_x1 {
+          let px_idx = top_row + x * 4;
+          blend_premul_bgra(
+            &mut pixels[px_idx..px_idx + 4],
+            &rim_color,
+            0.9,
+          );
+        }
+      }
+
       let inset_x = (pill_w * 0.14).clamp(4.0, (hf * 0.8).max(16.0));
       let ax0 = x0 + inset_x;
       let ax1 = (x1 - inset_x).max(ax0 + 4.0);
       let ay1 = (y1 - 1.0).max(y0 + accent_h);
       let ay0 = (ay1 - accent_h).max(y0);
       let accent_r = accent_h * 0.5;
-      let start_y = (ay0.floor() as usize).min(h);
+      let glow_h = (accent_h * 1.8).clamp(3.0, 8.0);
+      let glow_y0 = (ay0 - glow_h).max(y0);
+      let start_y = (glow_y0.floor() as usize).min(h);
       let end_y = (ay1.ceil() as usize + 1).min(h);
       let start_x = (ax0.floor() as usize).min(w);
       let end_x = (ax1.ceil() as usize + 1).min(w);
@@ -361,6 +379,22 @@ pub(crate) fn rasterize_tab_bar_bgra(
       for y in start_y..end_y {
         let py = y as f32 + 0.5;
         let row = y * stride * 4;
+        // Soft upward accent glow above the bottom indicator bar.
+        if py < ay0 {
+          let t = ((py - glow_y0) / glow_h.max(1.0)).clamp(0.0, 1.0);
+          let glow_cov = t * t * 0.20;
+          if glow_cov > 0.005 {
+            for x in start_x..end_x {
+              let px_idx = row + x * 4;
+              blend_premul_bgra(
+                &mut pixels[px_idx..px_idx + 4],
+                &style.accent_color,
+                glow_cov,
+              );
+            }
+          }
+          continue;
+        }
         for x in start_x..end_x {
           let px = x as f32 + 0.5;
           let d = rounded_box_sdf(px, py, ax0, ay0, ax1, ay1, accent_r);
@@ -373,6 +407,30 @@ pub(crate) fn rasterize_tab_bar_bgra(
               cov,
             );
           }
+        }
+      }
+    }
+
+    // Subtle 1px vertical separator hairline between adjacent inactive
+    // tabs (auto-hidden next to the active or hovered tab).
+    if idx + 1 < slots.len()
+      && !item.is_active
+      && hovered_index != Some(idx)
+      && !items[idx + 1].is_active
+      && hovered_index != Some(idx + 1)
+    {
+      let sep_x = ((slot.x1 + slots[idx + 1].x0) / 2) as usize;
+      if sep_x < w {
+        let sep_pad = ((sy1 - sy0) / 4).max(4);
+        let sep_y0 = (sy0 + sep_pad).min(sy1);
+        let sep_y1 = sy1.saturating_sub(sep_pad).max(sep_y0);
+        for y in sep_y0..sep_y1 {
+          let px_idx = (y * stride + sep_x) * 4;
+          blend_premul_bgra(
+            &mut pixels[px_idx..px_idx + 4],
+            &rim_color,
+            0.75,
+          );
         }
       }
     }
