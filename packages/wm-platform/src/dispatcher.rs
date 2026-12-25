@@ -25,7 +25,7 @@ use objc2_foundation::NSString;
 use windows::{
   core::PCWSTR,
   Win32::{
-    Foundation::POINT,
+    Foundation::{CloseHandle, POINT},
     System::Environment::ExpandEnvironmentStringsW,
     UI::{
       Input::KeyboardAndMouse::{
@@ -261,15 +261,21 @@ impl DispatcherExtWindows for Dispatcher {
     }
 
     let mut buffer = vec![0u16; size as usize];
-    let size = unsafe {
+    let written = unsafe {
       ExpandEnvironmentStringsW(
         PCWSTR(wide_input.as_ptr()),
         Some(&mut buffer),
       )
     };
 
+    if written == 0 || (written as usize) > buffer.len() {
+      return Err(crate::Error::Platform(format!(
+        "Failed to expand environment strings in '{input}'.",
+      )));
+    }
+
     // The size includes the null terminator, so subtract one.
-    Ok(String::from_utf16_lossy(&buffer[..(size - 1) as usize]))
+    Ok(String::from_utf16_lossy(&buffer[..(written - 1) as usize]))
   }
 
   fn shell_execute_ex(
@@ -299,8 +305,14 @@ impl DispatcherExtWindows for Dispatcher {
       ..Default::default()
     };
 
-    unsafe { ShellExecuteExW(&raw mut exec_info) }
-      .map_err(crate::Error::from)
+    let result = unsafe { ShellExecuteExW(&raw mut exec_info) }
+      .map_err(crate::Error::from);
+
+    if !exec_info.hProcess.is_invalid() {
+      let _ = unsafe { CloseHandle(exec_info.hProcess) };
+    }
+
+    result
   }
 }
 

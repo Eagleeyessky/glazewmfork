@@ -2,7 +2,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 pub struct Color {
   pub r: u8,
   pub g: u8,
@@ -11,12 +11,10 @@ pub struct Color {
 }
 
 impl Color {
+  /// Converts the RGB channels to a Win32 `COLORREF` (`0x00BBGGRR`).
   #[must_use]
-  #[allow(clippy::missing_panics_doc)]
-  pub fn to_bgr(&self) -> u32 {
-    let bgr = format!("{:02x}{:02x}{:02x}", self.b, self.g, self.r);
-    // SAFETY: An invalid hex value is unrepresentable.
-    u32::from_str_radix(&bgr, 16).unwrap()
+  pub const fn to_bgr(&self) -> u32 {
+    (self.b as u32) << 16 | (self.g as u32) << 8 | (self.r as u32)
   }
 }
 
@@ -24,9 +22,12 @@ impl FromStr for Color {
   type Err = crate::ParseError;
 
   fn from_str(unparsed: &str) -> Result<Self, crate::ParseError> {
-    let mut chars = unparsed.chars();
+    let bytes = unparsed.as_bytes();
+    if bytes.first() != Some(&b'#') || !unparsed.is_ascii() {
+      return Err(crate::ParseError::Color(unparsed.to_string()));
+    }
 
-    if chars.next() != Some('#') {
+    if bytes.len() != 7 && bytes.len() != 9 {
       return Err(crate::ParseError::Color(unparsed.to_string()));
     }
 
@@ -38,11 +39,10 @@ impl FromStr for Color {
     let r = parse_hex(&unparsed[1..3])?;
     let g = parse_hex(&unparsed[3..5])?;
     let b = parse_hex(&unparsed[5..7])?;
-
-    let a = match unparsed.len() {
-      9 => parse_hex(&unparsed[7..9])?,
-      7 => 255,
-      _ => return Err(crate::ParseError::Color(unparsed.to_string())),
+    let a = if bytes.len() == 9 {
+      parse_hex(&unparsed[7..9])?
+    } else {
+      255
     };
 
     Ok(Self { r, g, b, a })
@@ -67,6 +67,59 @@ impl<'de> Deserialize<'de> for Color {
       ColorDe::String(str) => {
         Self::from_str(&str).map_err(serde::de::Error::custom)
       }
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::str::FromStr;
+
+  use super::Color;
+
+  #[test]
+  fn parses_valid_hex_colors_and_converts_to_bgr() {
+    let rgb = Color::from_str("#1a2b3c").unwrap();
+    assert_eq!(
+      rgb,
+      Color {
+        r: 0x1a,
+        g: 0x2b,
+        b: 0x3c,
+        a: 0xff
+      }
+    );
+    assert_eq!(rgb.to_bgr(), 0x003c_2b1a);
+
+    let rgba = Color::from_str("#11223344").unwrap();
+    assert_eq!(
+      rgba,
+      Color {
+        r: 0x11,
+        g: 0x22,
+        b: 0x33,
+        a: 0x44
+      }
+    );
+    assert_eq!(rgba.to_bgr(), 0x0033_2211);
+  }
+
+  #[test]
+  fn rejects_invalid_and_utf8_colors_without_panicking() {
+    for invalid in [
+      "",
+      "#",
+      "#fff",
+      "#12345",
+      "#123456789",
+      "#🔥",
+      "123456",
+      "#zzzzzz",
+    ] {
+      assert!(
+        Color::from_str(invalid).is_err(),
+        "expected error for {invalid:?}"
+      );
     }
   }
 }

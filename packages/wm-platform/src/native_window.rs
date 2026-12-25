@@ -14,7 +14,9 @@ use crate::{platform_impl, Rect};
 #[cfg(target_os = "macos")]
 use crate::{platform_impl::AXUIElementExt, ThreadBound};
 #[cfg(target_os = "windows")]
-use crate::{Color, CornerStyle, Delta, OpacityValue, RectDelta};
+use crate::{
+  BackdropStyle, Color, CornerStyle, Delta, OpacityValue, RectDelta,
+};
 
 /// Unique identifier of a window.
 ///
@@ -178,6 +180,14 @@ pub trait NativeWindowWindowsExt {
   /// This method is only available on Windows.
   fn shadow_borders(&self) -> crate::Result<RectDelta>;
 
+  /// Gets both the window's visible DWM frame and shadow border delta in a
+  /// single pass.
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn frame_and_shadow_borders(&self) -> crate::Result<(Rect, RectDelta)>;
+
   /// Whether the window has an owner window.
   ///
   /// # Platform-specific
@@ -273,6 +283,13 @@ pub trait NativeWindowWindowsExt {
   /// This method is only available on Windows.
   fn add_window_style_ex(&self, style: WINDOW_EX_STYLE);
 
+  /// Removes the given extended window style flag(s) from the window.
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn remove_window_style_ex(&self, style: WINDOW_EX_STYLE);
+
   /// Sets the window's z-order.
   ///
   /// # Platform-specific
@@ -287,12 +304,62 @@ pub trait NativeWindowWindowsExt {
   /// This method is only available on Windows.
   fn set_title_bar_visibility(&self, visible: bool) -> crate::Result<()>;
 
-  /// Sets the color of the window's border.
+  /// Sets the color of the window's border. Passing `None` restores the
+  /// system default border color.
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows 11.
+  fn set_border_color(&self, color: Option<&Color>) -> crate::Result<()>;
+
+  /// Explicitly hides the window's border (`DWMWA_COLOR_NONE`).
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows 11.
+  fn set_border_none(&self) -> crate::Result<()>;
+
+  /// Sets the color of the window's title bar caption. Passing `None`
+  /// restores the system default caption color.
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows 11.
+  fn set_caption_color(&self, color: Option<&Color>) -> crate::Result<()>;
+
+  /// Sets the color of the window's title bar text. Passing `None`
+  /// restores the system default text color.
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows 11.
+  fn set_text_color(&self, color: Option<&Color>) -> crate::Result<()>;
+
+  /// Enables or disables immersive dark mode for the window's title bar.
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows 10 (1903+) and Windows 11.
+  fn set_dark_mode(&self, enabled: bool) -> crate::Result<()>;
+
+  /// Sets the system backdrop material (e.g. Mica, Acrylic, Tabbed) for
+  /// the window.
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows 11 (build 22621+).
+  fn set_backdrop_style(
+    &self,
+    backdrop_style: &BackdropStyle,
+  ) -> crate::Result<()>;
+
+  /// Enables or disables DWM transition animations for this window without
+  /// modifying global system settings.
   ///
   /// # Platform-specific
   ///
   /// This method is only available on Windows.
-  fn set_border_color(&self, color: Option<&Color>) -> crate::Result<()>;
+  fn set_transitions_disabled(&self, disabled: bool) -> crate::Result<()>;
 
   /// Sets the corner style of the window.
   ///
@@ -347,6 +414,10 @@ impl NativeWindowWindowsExt for NativeWindow {
     self.inner.shadow_borders()
   }
 
+  fn frame_and_shadow_borders(&self) -> crate::Result<(Rect, RectDelta)> {
+    self.inner.frame_and_shadow_borders()
+  }
+
   fn has_owner_window(&self) -> bool {
     self.inner.has_owner_window()
   }
@@ -396,6 +467,10 @@ impl NativeWindowWindowsExt for NativeWindow {
     self.inner.add_window_style_ex(style);
   }
 
+  fn remove_window_style_ex(&self, style: WINDOW_EX_STYLE) {
+    self.inner.remove_window_style_ex(style);
+  }
+
   fn set_z_order(&self, z_order: &WindowZOrder) -> crate::Result<()> {
     self.inner.set_z_order(z_order)
   }
@@ -406,6 +481,33 @@ impl NativeWindowWindowsExt for NativeWindow {
 
   fn set_border_color(&self, color: Option<&Color>) -> crate::Result<()> {
     self.inner.set_border_color(color)
+  }
+
+  fn set_border_none(&self) -> crate::Result<()> {
+    self.inner.set_border_none()
+  }
+
+  fn set_caption_color(&self, color: Option<&Color>) -> crate::Result<()> {
+    self.inner.set_caption_color(color)
+  }
+
+  fn set_text_color(&self, color: Option<&Color>) -> crate::Result<()> {
+    self.inner.set_text_color(color)
+  }
+
+  fn set_dark_mode(&self, enabled: bool) -> crate::Result<()> {
+    self.inner.set_dark_mode(enabled)
+  }
+
+  fn set_backdrop_style(
+    &self,
+    backdrop_style: &BackdropStyle,
+  ) -> crate::Result<()> {
+    self.inner.set_backdrop_style(backdrop_style)
+  }
+
+  fn set_transitions_disabled(&self, disabled: bool) -> crate::Result<()> {
+    self.inner.set_transitions_disabled(disabled)
   }
 
   fn set_corner_style(
@@ -428,6 +530,28 @@ impl NativeWindowWindowsExt for NativeWindow {
   ) -> crate::Result<()> {
     self.inner.adjust_transparency(opacity_delta)
   }
+}
+
+/// Batches multiple window position, size, and z-order updates into a
+/// single atomic DWM commit using `BeginDeferWindowPos` / `DeferWindowPos`
+/// / `EndDeferWindowPos`.
+///
+/// Falls back to individual `SetWindowPos` calls if any update cannot be
+/// deferred.
+///
+/// # Platform-specific
+///
+/// This function is only available on Windows.
+#[cfg(target_os = "windows")]
+pub fn defer_window_positions(
+  updates: &[(
+    &NativeWindow,
+    &WindowZOrder,
+    &Rect,
+    SET_WINDOW_POS_FLAGS,
+  )],
+) -> crate::Result<()> {
+  platform_impl::defer_window_positions(updates)
 }
 
 #[derive(Clone, Debug)]

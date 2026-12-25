@@ -12,6 +12,10 @@ use windows::{
   },
 };
 
+/// `SYNCHRONIZE` standard access right for `OpenMutexW`.
+const SYNCHRONIZE_RIGHT: SYNCHRONIZATION_ACCESS_RIGHTS =
+  SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000);
+
 /// Arbitrary GUID to uniquely identify the application.
 const APP_GUID: PCWSTR =
   w!("Global\\325d0ed7-7f60-4925-8d1b-aa287b26b218");
@@ -29,6 +33,8 @@ impl SingleInstance {
 
     if let Err(err) = unsafe { GetLastError() } {
       if err == ERROR_ALREADY_EXISTS.into() {
+        // Close the duplicate handle so it does not leak.
+        let _ = unsafe { CloseHandle(handle) };
         return Err(crate::Error::Platform(
           "Another instance of the application is already running."
             .to_string(),
@@ -42,14 +48,15 @@ impl SingleInstance {
   /// Implements [`SingleInstance::is_running`].
   #[must_use]
   pub(crate) fn is_running() -> bool {
-    let res = unsafe {
-      OpenMutexW(SYNCHRONIZATION_ACCESS_RIGHTS::default(), false, APP_GUID)
-    };
+    let res = unsafe { OpenMutexW(SYNCHRONIZE_RIGHT, false, APP_GUID) };
 
-    // If the mutex exists, then another instance is running.
+    // If the mutex exists, another instance is running.
     match res {
-      Ok(_) => false,
-      Err(err) => err == ERROR_FILE_NOT_FOUND.into(),
+      Ok(handle) => {
+        let _ = unsafe { CloseHandle(handle) };
+        true
+      }
+      Err(err) => err != ERROR_FILE_NOT_FOUND.into(),
     }
   }
 }

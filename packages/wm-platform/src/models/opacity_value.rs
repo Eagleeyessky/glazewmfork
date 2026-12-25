@@ -6,13 +6,20 @@ use serde::{Deserialize, Deserializer, Serialize};
 pub struct OpacityValue(pub f32);
 
 impl OpacityValue {
+  /// Converts the normalized opacity value (`0.0..=1.0`) to an alpha byte.
   #[must_use]
   pub fn to_alpha(&self) -> u8 {
+    let clamped = if self.0.is_finite() {
+      self.0.clamp(0.0, 1.0)
+    } else {
+      1.0
+    };
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let alpha = (self.0 * 255.0).round() as u8;
+    let alpha = (clamped * 255.0).round() as u8;
     alpha
   }
 
+  /// Creates an `OpacityValue` from an alpha byte (`0..=255`).
   #[must_use]
   pub fn from_alpha(alpha: u8) -> Self {
     Self(f32::from(alpha) / 255.0)
@@ -42,19 +49,23 @@ impl FromStr for OpacityValue {
   fn from_str(unparsed: &str) -> Result<Self, crate::ParseError> {
     let unparsed = unparsed.trim();
 
-    if unparsed.ends_with('%') {
-      let percentage = unparsed
-        .trim_end_matches('%')
+    let value = if let Some(pct_str) = unparsed.strip_suffix('%') {
+      let percentage = pct_str
         .parse::<f32>()
         .map_err(|_| crate::ParseError::Opacity(unparsed.to_string()))?;
 
-      Ok(Self(percentage / 100.0))
+      percentage / 100.0
     } else {
       unparsed
         .parse::<f32>()
-        .map(Self)
-        .map_err(|_| crate::ParseError::Opacity(unparsed.to_string()))
+        .map_err(|_| crate::ParseError::Opacity(unparsed.to_string()))?
+    };
+
+    if !value.is_finite() {
+      return Err(crate::ParseError::Opacity(unparsed.to_string()));
     }
+
+    Ok(Self(value.clamp(0.0, 1.0)))
   }
 }
 
@@ -72,10 +83,34 @@ impl<'de> Deserialize<'de> for OpacityValue {
     }
 
     match OpacityValueDe::deserialize(deserializer)? {
-      OpacityValueDe::Number(num) => Ok(Self(num)),
+      OpacityValueDe::Number(num) => {
+        if !num.is_finite() {
+          return Err(serde::de::Error::custom(
+            "opacity value must be finite",
+          ));
+        }
+        Ok(Self(num.clamp(0.0, 1.0)))
+      }
       OpacityValueDe::String(str) => {
         Self::from_str(&str).map_err(serde::de::Error::custom)
       }
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::str::FromStr;
+
+  use super::OpacityValue;
+
+  #[test]
+  fn clamps_and_validates_opacity_values() {
+    assert_eq!(OpacityValue::from_str("75%").unwrap().to_alpha(), 191);
+    assert_eq!(OpacityValue::from_str("150%").unwrap().to_alpha(), 255);
+    assert_eq!(OpacityValue::from_str("-20%").unwrap().to_alpha(), 0);
+    assert_eq!(OpacityValue::from_str("0.5").unwrap().to_alpha(), 128);
+    assert!(OpacityValue::from_str("NaN").is_err());
+    assert!(OpacityValue::from_str("inf").is_err());
   }
 }

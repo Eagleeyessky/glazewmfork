@@ -122,13 +122,12 @@ impl KeybindingListener {
   }
 
   /// Updates the keybindings for the keybinding listener.
-  ///
-  /// # Panics
-  ///
-  /// If the internal mutex is poisoned.
   pub fn update(&self, keybindings: &[Keybinding]) {
-    *self.keybinding_map.lock().unwrap() =
-      Self::create_keybinding_map(keybindings);
+    let mut map = self
+      .keybinding_map
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *map = Self::create_keybinding_map(keybindings);
   }
 
   /// Enables or disables the keybinding listener.
@@ -164,23 +163,33 @@ impl KeybindingListener {
           return false;
         };
 
-        let mut cached_key_states = HashMap::new();
+        // Stack-allocated cache of queried key states to avoid heap
+        // allocations on every system-wide keypress.
+        let mut cached_key_states: [(Key, bool); 16] =
+          [(event.key, true); 16];
+        let mut cached_len: usize = 1;
 
-        // Find the matching keybindings based on the pressed keys.
-        let matched_keybindings = candidates.iter().filter(|keybinding| {
-          keybinding.keys().iter().all(|&key| {
-            if key == event.key {
-              return true;
+        let mut is_key_down_cached = |key: Key| -> bool {
+          for &(cached_key, is_down) in &cached_key_states[..cached_len] {
+            if cached_key == key {
+              return is_down;
             }
+          }
 
-            *cached_key_states
-              .entry(key)
-              .or_insert_with(|| event.is_key_down(key))
+          let is_down = event.is_key_down(key);
+          if cached_len < cached_key_states.len() {
+            cached_key_states[cached_len] = (key, is_down);
+            cached_len += 1;
+          }
+          is_down
+        };
+
+        // Find the longest matching keybinding based on the pressed keys.
+        let Some(longest_keybinding) = candidates
+          .iter()
+          .filter(|keybinding| {
+            keybinding.keys().iter().all(|&key| is_key_down_cached(key))
           })
-        });
-
-        // Find the longest matching keybinding.
-        let Some(longest_keybinding) = matched_keybindings
           .max_by_key(|keybinding| keybinding.keys().len())
         else {
           return false;
@@ -198,12 +207,7 @@ impl KeybindingListener {
           // Use the group's "generic" key (e.g. `Key::Shift`) to check if
           // the modifier is held. This avoids lookups for `Key::LShift`
           // and `Key::RShift`.
-          .any(|(generic_key, _)| {
-            cached_key_states
-              .get(generic_key)
-              .copied()
-              .unwrap_or_else(|| event.is_key_down(*generic_key))
-          });
+          .any(|(generic_key, _)| is_key_down_cached(*generic_key));
 
         if has_extra_modifiers {
           return false;

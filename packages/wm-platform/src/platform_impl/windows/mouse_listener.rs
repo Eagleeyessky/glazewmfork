@@ -184,7 +184,7 @@ impl MouseListener {
     // mouse input.
     #[allow(clippy::cast_possible_truncation)]
     if res_size == 0
-      || raw_input_size == u32::MAX
+      || res_size == u32::MAX
       || raw_input.header.dwType != RIM_TYPEMOUSE.0
       || unsafe { raw_input.data.mouse.ulExtraInformation } as u32
         == FOREGROUND_INPUT_IDENTIFIER
@@ -192,26 +192,36 @@ impl MouseListener {
       return Ok(());
     }
 
-    // Map button flags to a `MouseEventKind`.
-    let event_kind = {
-      let button_flags = u32::from(unsafe {
-        raw_input.data.mouse.Anonymous.Anonymous.usButtonFlags
-      });
+    // Track all button state transitions before filtering by
+    // `enabled_events`, so `pressed` always reflects actual button state
+    // (including simultaneous button flags in a single raw input packet).
+    let button_flags = u32::from(unsafe {
+      raw_input.data.mouse.Anonymous.Anonymous.usButtonFlags
+    });
 
-      // Button flags indicate a transition in mouse button state.
-      // Ref: https://learn.microsoft.com/en-us/windows/win32/api/ntddmou/ns-ntddmou-mouse_input_data#members
-      if button_flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0 {
-        MouseEventKind::LeftButtonDown
-      } else if button_flags & RI_MOUSE_LEFT_BUTTON_UP != 0 {
-        MouseEventKind::LeftButtonUp
-      } else if button_flags & RI_MOUSE_RIGHT_BUTTON_DOWN != 0 {
-        MouseEventKind::RightButtonDown
-      } else if button_flags & RI_MOUSE_RIGHT_BUTTON_UP != 0 {
-        MouseEventKind::RightButtonUp
-      } else {
-        MouseEventKind::Move
+    let mut event_kind = MouseEventKind::Move;
+    if button_flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0 {
+      callback_data.pressed.update(MouseEventKind::LeftButtonDown);
+      event_kind = MouseEventKind::LeftButtonDown;
+    }
+    if button_flags & RI_MOUSE_LEFT_BUTTON_UP != 0 {
+      callback_data.pressed.update(MouseEventKind::LeftButtonUp);
+      event_kind = MouseEventKind::LeftButtonUp;
+    }
+    if button_flags & RI_MOUSE_RIGHT_BUTTON_DOWN != 0 {
+      callback_data
+        .pressed
+        .update(MouseEventKind::RightButtonDown);
+      if event_kind == MouseEventKind::Move {
+        event_kind = MouseEventKind::RightButtonDown;
       }
-    };
+    }
+    if button_flags & RI_MOUSE_RIGHT_BUTTON_UP != 0 {
+      callback_data.pressed.update(MouseEventKind::RightButtonUp);
+      if event_kind == MouseEventKind::Move {
+        event_kind = MouseEventKind::RightButtonUp;
+      }
+    }
 
     if !enabled_events.contains(&event_kind) {
       return Ok(());
@@ -232,8 +242,6 @@ impl MouseListener {
     if !should_emit {
       return Ok(());
     }
-
-    callback_data.pressed.update(event_kind);
 
     let mouse_event = match event_kind {
       MouseEventKind::LeftButtonDown => MouseEvent::ButtonDown {

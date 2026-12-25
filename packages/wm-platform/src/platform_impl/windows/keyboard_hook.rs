@@ -75,14 +75,16 @@ impl KeyEvent {
   /// Gets whether the specified key is currently down using the raw key
   /// code.
   fn is_key_down_raw(key: u16) -> bool {
-    unsafe { (GetKeyState(key.into()) & 0x80) == 0x80 }
+    // High-order bit (`0x8000`, i.e. negative `i16`) indicates the key is
+    // currently down.
+    unsafe { GetKeyState(key.into()) < 0 }
   }
 }
 
 /// A system-wide low-level keyboard hook.
 #[derive(Debug)]
 pub struct KeyboardHook {
-  handle: HHOOK,
+  handle: Option<isize>,
   dispatcher: Dispatcher,
 }
 
@@ -113,29 +115,42 @@ impl KeyboardHook {
         state.set(Some(Box::new(callback)));
       });
 
-      unsafe {
+      let hook_res = unsafe {
         SetWindowsHookExW(
           WH_KEYBOARD_LL,
           Some(Self::hook_proc),
           HINSTANCE::default(),
           0,
         )
+      };
+
+      if hook_res.is_err() {
+        // Avoid leaving `HOOK` populated if installation fails.
+        HOOK.with(|state| {
+          state.take();
+        });
       }
+
+      hook_res.map(|h| h.0)
     })??;
 
     Ok(Self {
-      handle,
+      handle: Some(handle),
       dispatcher: dispatcher.clone(),
     })
   }
 
   /// Terminates the keyboard hook by unregistering it.
+  #[allow(clippy::unnecessary_wraps)]
   pub fn terminate(&mut self) -> crate::Result<()> {
-    unsafe { UnhookWindowsHookEx(self.handle) }?;
+    let Some(raw_handle) = self.handle.take() else {
+      return Ok(());
+    };
 
-    // Dispatch cleanup to the event loop thread since the callback
-    // is stored in a thread-local on that thread.
-    let _ = self.dispatcher.dispatch_async(|| {
+    // Unhook and clear the thread-local callback on the event loop thread
+    // where the hook was installed.
+    let _ = self.dispatcher.dispatch_sync(move || {
+      let _ = unsafe { UnhookWindowsHookEx(HHOOK(raw_handle)) };
       HOOK.with(|state| {
         state.take();
       });
@@ -154,11 +169,12 @@ impl KeyboardHook {
   ) -> LRESULT {
     // If the code is less than zero, the hook procedure must pass the hook
     // notification directly to other applications.
-    if code != 0 {
+    if code < 0 || lparam.0 == 0 {
       return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
 
-    // Get struct with the keyboard input event.
+    // SAFETY: `lparam` is verified non-null and Win32 guarantees it points
+    // to a valid `KBDLLHOOKSTRUCT` when `code >= 0` for `WH_KEYBOARD_LL`.
     let input = unsafe { *(lparam.0 as *const KBDLLHOOKSTRUCT) };
 
     #[allow(clippy::cast_possible_truncation)]

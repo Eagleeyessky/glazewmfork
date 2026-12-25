@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use tokio::task;
 use tracing::warn;
@@ -7,10 +7,14 @@ use windows::{
   Win32::{
     Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT},
     Graphics::Dwm::{
-      DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
-      DWMWA_CLOAKED, DWMWA_COLOR_NONE, DWMWA_EXTENDED_FRAME_BOUNDS,
-      DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_DONOTROUND,
-      DWMWCP_ROUND, DWMWCP_ROUNDSMALL,
+      DwmGetWindowAttribute, DwmSetWindowAttribute, DWMSBT_AUTO,
+      DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW,
+      DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
+      DWMWA_CLOAKED, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE,
+      DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_SYSTEMBACKDROP_TYPE,
+      DWMWA_TEXT_COLOR, DWMWA_TRANSITIONS_FORCEDISABLED,
+      DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+      DWMWCP_DEFAULT, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWCP_ROUNDSMALL,
     },
     System::Threading::{
       OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -21,6 +25,7 @@ use windows::{
         SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT,
       },
       WindowsAndMessaging::{
+        BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos,
         EnumWindows, GetAncestor, GetClassNameW, GetDesktopWindow,
         GetForegroundWindow, GetLayeredWindowAttributes, GetShellWindow,
         GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
@@ -33,9 +38,9 @@ use windows::{
         LWA_COLORKEY, SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS,
         SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
         SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
-        SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-        SW_SHOWNA, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WM_CLOSE, WPF_ASYNCWINDOWPLACEMENT, WS_DLGFRAME, WS_EX_LAYERED,
+        SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA,
+        WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
+        WPF_ASYNCWINDOWPLACEMENT, WS_DLGFRAME, WS_EX_LAYERED,
         WS_THICKFRAME,
       },
     },
@@ -44,8 +49,8 @@ use windows::{
 
 use super::com::{IApplicationView, COM_INIT};
 use crate::{
-  Color, CornerStyle, Delta, Dispatcher, LengthValue, OpacityValue, Point,
-  Rect, RectDelta, WindowId, WindowZOrder,
+  BackdropStyle, Color, CornerStyle, Delta, Dispatcher, LengthValue,
+  OpacityValue, Point, Rect, RectDelta, WindowId, WindowZOrder,
 };
 
 /// Magic number used to identify programmatic mouse inputs from our own
@@ -88,35 +93,40 @@ impl NativeWindow {
       GetWindowThreadProcessId(self.hwnd(), Some(&raw mut process_id));
     }
 
+    if process_id == 0 {
+      return Err(crate::Error::Platform(
+        "Failed to resolve process ID for window.".to_string(),
+      ));
+    }
+
     let process_handle = unsafe {
       OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id)
     }?;
 
-    let mut buffer = [0u16; 256];
-    let mut length = u32::try_from(buffer.len())?;
+    let mut buffer = [0u16; 1024];
+    #[allow(clippy::cast_possible_truncation)]
+    let mut length = buffer.len() as u32;
 
-    unsafe {
-      let query_res = QueryFullProcessImageNameW(
+    let query_res = unsafe {
+      QueryFullProcessImageNameW(
         process_handle,
         PROCESS_NAME_WIN32,
         PWSTR(buffer.as_mut_ptr()),
         &raw mut length,
-      );
+      )
+    };
 
-      // Always close the process handle regardless of the query result.
-      CloseHandle(process_handle)?;
-
-      query_res
-    }?;
+    // Always close the process handle regardless of the query result.
+    let _ = unsafe { CloseHandle(process_handle) };
+    query_res?;
 
     let exe_path = String::from_utf16_lossy(&buffer[..length as usize]);
 
-    exe_path
-      .split('\\')
-      .next_back()
-      .map(|file_name| {
-        file_name.split('.').next().unwrap_or(file_name).to_string()
-      })
+    // Preserve dotted executable names (e.g. `Flow.Launcher.exe` ->
+    // `Flow.Launcher`) by using `file_stem` instead of splitting on `.`.
+    Path::new(&exe_path)
+      .file_stem()
+      .map(|stem| stem.to_string_lossy().into_owned())
       .ok_or_else(|| {
         crate::Error::Platform("Failed to parse process name.".to_string())
       })
@@ -211,8 +221,7 @@ impl NativeWindow {
           | SWP_NOZORDER
           | SWP_NOCOPYBITS
           | SWP_NOSENDCHANGING
-          | SWP_ASYNCWINDOWPOS
-          | SWP_FRAMECHANGED,
+          | SWP_ASYNCWINDOWPOS,
       )
     }?;
 
@@ -238,8 +247,7 @@ impl NativeWindow {
           | SWP_NOMOVE
           | SWP_NOCOPYBITS
           | SWP_NOSENDCHANGING
-          | SWP_ASYNCWINDOWPOS
-          | SWP_FRAMECHANGED,
+          | SWP_ASYNCWINDOWPOS,
       )
     }?;
 
@@ -261,8 +269,7 @@ impl NativeWindow {
           | SWP_NOSIZE
           | SWP_NOCOPYBITS
           | SWP_NOSENDCHANGING
-          | SWP_ASYNCWINDOWPOS
-          | SWP_FRAMECHANGED,
+          | SWP_ASYNCWINDOWPOS,
       )
     }?;
 
@@ -351,15 +358,28 @@ impl NativeWindow {
   // TODO: Return tuple of (left, top, right, bottom) instead of
   // `RectDelta`.
   pub(crate) fn shadow_borders(&self) -> crate::Result<RectDelta> {
+    let (_, shadow_borders) = self.frame_and_shadow_borders()?;
+    Ok(shadow_borders)
+  }
+
+  /// Implements [`NativeWindowWindowsExt::frame_and_shadow_borders`].
+  ///
+  /// Queries both the visible DWM frame and the shadow border delta using
+  /// a single `DwmGetWindowAttribute` + `GetWindowRect` pair.
+  pub(crate) fn frame_and_shadow_borders(
+    &self,
+  ) -> crate::Result<(Rect, RectDelta)> {
     let border_pos = self.frame_with_shadows()?;
     let frame_pos = self.frame()?;
 
-    Ok(RectDelta::new(
+    let shadow_borders = RectDelta::new(
       LengthValue::from_px(frame_pos.left - border_pos.left),
       LengthValue::from_px(frame_pos.top - border_pos.top),
       LengthValue::from_px(border_pos.right - frame_pos.right),
       LengthValue::from_px(border_pos.bottom - frame_pos.bottom),
-    ))
+    );
+
+    Ok((frame_pos, shadow_borders))
   }
 
   /// Implements [`NativeWindowWindowsExt::has_owner_window`].
@@ -541,6 +561,19 @@ impl NativeWindow {
     }
   }
 
+  /// Implements [`NativeWindowWindowsExt::remove_window_style_ex`].
+  pub(crate) fn remove_window_style_ex(&self, style: WINDOW_EX_STYLE) {
+    let current_style =
+      unsafe { GetWindowLongPtrW(self.hwnd(), GWL_EXSTYLE) };
+
+    #[allow(clippy::cast_possible_wrap)]
+    if current_style & style.0 as isize != 0 {
+      let new_style = current_style & !(style.0 as isize);
+
+      unsafe { SetWindowLongPtrW(self.hwnd(), GWL_EXSTYLE, new_style) };
+    }
+  }
+
   /// Implements [`NativeWindowWindowsExt::set_z_order`].
   pub(crate) fn set_z_order(
     &self,
@@ -556,7 +589,6 @@ impl NativeWindow {
     let flags = SWP_NOACTIVATE
       | SWP_NOCOPYBITS
       | SWP_ASYNCWINDOWPOS
-      | SWP_SHOWWINDOW
       | SWP_NOMOVE
       | SWP_NOSIZE;
 
@@ -564,11 +596,15 @@ impl NativeWindow {
 
     // Z-order can sometimes still be incorrect after the above call.
     let handle = self.handle;
+    let z_order_raw = z_order_hwnd.0;
     task::spawn(async move {
       tokio::time::sleep(Duration::from_millis(10)).await;
-      let _ = unsafe {
-        SetWindowPos(HWND(handle), z_order_hwnd, 0, 0, 0, 0, flags)
-      };
+      let hwnd = HWND(handle);
+      if unsafe { IsWindow(hwnd) }.as_bool() {
+        let _ = unsafe {
+          SetWindowPos(hwnd, HWND(z_order_raw), 0, 0, 0, 0, flags)
+        };
+      }
     });
 
     Ok(())
@@ -615,13 +651,16 @@ impl NativeWindow {
   }
 
   /// Implements [`NativeWindowWindowsExt::set_border_color`].
+  ///
+  /// Passing `None` restores the system default border color
+  /// (`DWMWA_COLOR_DEFAULT`).
   pub(crate) fn set_border_color(
     &self,
     color: Option<&Color>,
   ) -> crate::Result<()> {
     let bgr = match color {
       Some(color) => color.to_bgr(),
-      None => DWMWA_COLOR_NONE,
+      None => DWMWA_COLOR_DEFAULT,
     };
 
     unsafe {
@@ -631,6 +670,138 @@ impl NativeWindow {
         DWMWA_BORDER_COLOR,
         std::ptr::from_ref(&bgr).cast(),
         std::mem::size_of::<u32>() as u32,
+      )?;
+    }
+
+    Ok(())
+  }
+
+  /// Implements [`NativeWindowWindowsExt::set_border_none`].
+  ///
+  /// Explicitly hides the window's border (`DWMWA_COLOR_NONE`).
+  pub(crate) fn set_border_none(&self) -> crate::Result<()> {
+    let bgr = DWMWA_COLOR_NONE;
+
+    unsafe {
+      #[allow(clippy::cast_possible_truncation)]
+      DwmSetWindowAttribute(
+        self.hwnd(),
+        DWMWA_BORDER_COLOR,
+        std::ptr::from_ref(&bgr).cast(),
+        std::mem::size_of::<u32>() as u32,
+      )?;
+    }
+
+    Ok(())
+  }
+
+  /// Implements [`NativeWindowWindowsExt::set_caption_color`].
+  ///
+  /// Passing `None` restores the system default caption color.
+  pub(crate) fn set_caption_color(
+    &self,
+    color: Option<&Color>,
+  ) -> crate::Result<()> {
+    let bgr = match color {
+      Some(color) => color.to_bgr(),
+      None => DWMWA_COLOR_DEFAULT,
+    };
+
+    unsafe {
+      #[allow(clippy::cast_possible_truncation)]
+      DwmSetWindowAttribute(
+        self.hwnd(),
+        DWMWA_CAPTION_COLOR,
+        std::ptr::from_ref(&bgr).cast(),
+        std::mem::size_of::<u32>() as u32,
+      )?;
+    }
+
+    Ok(())
+  }
+
+  /// Implements [`NativeWindowWindowsExt::set_text_color`].
+  ///
+  /// Passing `None` restores the system default caption text color.
+  pub(crate) fn set_text_color(
+    &self,
+    color: Option<&Color>,
+  ) -> crate::Result<()> {
+    let bgr = match color {
+      Some(color) => color.to_bgr(),
+      None => DWMWA_COLOR_DEFAULT,
+    };
+
+    unsafe {
+      #[allow(clippy::cast_possible_truncation)]
+      DwmSetWindowAttribute(
+        self.hwnd(),
+        DWMWA_TEXT_COLOR,
+        std::ptr::from_ref(&bgr).cast(),
+        std::mem::size_of::<u32>() as u32,
+      )?;
+    }
+
+    Ok(())
+  }
+
+  /// Implements [`NativeWindowWindowsExt::set_dark_mode`].
+  pub(crate) fn set_dark_mode(&self, enabled: bool) -> crate::Result<()> {
+    let value = BOOL::from(enabled);
+
+    unsafe {
+      #[allow(clippy::cast_possible_truncation)]
+      DwmSetWindowAttribute(
+        self.hwnd(),
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        std::ptr::from_ref(&value).cast(),
+        std::mem::size_of::<BOOL>() as u32,
+      )?;
+    }
+
+    Ok(())
+  }
+
+  /// Implements [`NativeWindowWindowsExt::set_backdrop_style`].
+  pub(crate) fn set_backdrop_style(
+    &self,
+    backdrop_style: &BackdropStyle,
+  ) -> crate::Result<()> {
+    let backdrop = match backdrop_style {
+      BackdropStyle::Auto => DWMSBT_AUTO,
+      BackdropStyle::None => DWMSBT_NONE,
+      BackdropStyle::Mica => DWMSBT_MAINWINDOW,
+      BackdropStyle::Acrylic => DWMSBT_TRANSIENTWINDOW,
+      BackdropStyle::Tabbed => DWMSBT_TABBEDWINDOW,
+    };
+
+    unsafe {
+      #[allow(clippy::cast_possible_truncation)]
+      DwmSetWindowAttribute(
+        self.hwnd(),
+        DWMWA_SYSTEMBACKDROP_TYPE,
+        std::ptr::from_ref(&(backdrop.0)).cast(),
+        std::mem::size_of::<i32>() as u32,
+      )?;
+    }
+
+    Ok(())
+  }
+
+  /// Implements [`NativeWindowWindowsExt::set_transitions_disabled`].
+  pub(crate) fn set_transitions_disabled(
+    &self,
+    disabled: bool,
+  ) -> crate::Result<()> {
+    let value = BOOL::from(disabled);
+
+    unsafe {
+      #[allow(clippy::cast_possible_truncation)]
+      DwmSetWindowAttribute(
+        self.hwnd(),
+        DWMWA_TRANSITIONS_FORCEDISABLED,
+        std::ptr::from_ref(&value).cast(),
+        std::mem::size_of::<BOOL>() as u32,
       )?;
     }
 
@@ -667,16 +838,47 @@ impl NativeWindow {
     &self,
     opacity_value: &OpacityValue,
   ) -> crate::Result<()> {
+    let alpha = opacity_value.to_alpha();
+
+    if alpha == u8::MAX {
+      // If returning to full opacity on a layered window that does not
+      // use a color key, strip `WS_EX_LAYERED` to restore DirectComposition
+      // / MPO hardware acceleration.
+      if self.has_window_style_ex(WS_EX_LAYERED) {
+        let mut flag = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+        let has_colorkey = unsafe {
+          GetLayeredWindowAttributes(
+            self.hwnd(),
+            None,
+            None,
+            Some(&raw mut flag),
+          )
+        }
+        .is_ok()
+          && flag.contains(LWA_COLORKEY);
+
+        if has_colorkey {
+          unsafe {
+            SetLayeredWindowAttributes(
+              self.hwnd(),
+              None,
+              alpha,
+              LWA_ALPHA,
+            )?;
+          }
+        } else {
+          self.remove_window_style_ex(WS_EX_LAYERED);
+        }
+      }
+
+      return Ok(());
+    }
+
     // Make the window layered if it isn't already.
     self.add_window_style_ex(WS_EX_LAYERED);
 
     unsafe {
-      SetLayeredWindowAttributes(
-        self.hwnd(),
-        None,
-        opacity_value.to_alpha(),
-        LWA_ALPHA,
-      )?;
+      SetLayeredWindowAttributes(self.hwnd(), None, alpha, LWA_ALPHA)?;
     }
 
     Ok(())
@@ -690,20 +892,22 @@ impl NativeWindow {
     let mut alpha = u8::MAX;
     let mut flag = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
 
-    unsafe {
-      GetLayeredWindowAttributes(
-        self.hwnd(),
-        None,
-        Some(&raw mut alpha),
-        Some(&raw mut flag),
-      )?;
-    }
+    if self.has_window_style_ex(WS_EX_LAYERED) {
+      unsafe {
+        GetLayeredWindowAttributes(
+          self.hwnd(),
+          None,
+          Some(&raw mut alpha),
+          Some(&raw mut flag),
+        )?;
+      }
 
-    if flag.contains(LWA_COLORKEY) {
-      return Err(crate::Error::Platform(
-        "Window uses color key for its transparency and cannot be adjusted."
-          .to_string(),
-      ));
+      if flag.contains(LWA_COLORKEY) {
+        return Err(crate::Error::Platform(
+          "Window uses color key for its transparency and cannot be adjusted."
+            .to_string(),
+        ));
+      }
     }
 
     let target_alpha = if opacity_delta.is_negative {
@@ -819,6 +1023,75 @@ pub(crate) fn window_from_point(
 /// Implements [`Dispatcher::reset_focus`].
 pub(crate) fn reset_focus(_dispatcher: &Dispatcher) -> crate::Result<()> {
   desktop_window().focus()
+}
+
+/// Batches multiple window position/size/z-order updates into a single
+/// atomic DWM commit using `BeginDeferWindowPos` / `DeferWindowPos` /
+/// `EndDeferWindowPos`, falling back to individual `SetWindowPos` calls if
+/// any window rejects deferred positioning (e.g. due to UIPI).
+pub(crate) fn defer_window_positions(
+  updates: &[(
+    &crate::NativeWindow,
+    &WindowZOrder,
+    &Rect,
+    SET_WINDOW_POS_FLAGS,
+  )],
+) -> crate::Result<()> {
+  if updates.is_empty() {
+    return Ok(());
+  }
+
+  if updates.len() == 1 {
+    let (window, z_order, rect, flags) = updates[0];
+    return window.inner.set_window_pos(z_order, rect, flags);
+  }
+
+  let mut hdwp = unsafe {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    BeginDeferWindowPos(updates.len() as i32)
+  }?;
+
+  let mut fallback = false;
+
+  for &(window, z_order, rect, flags) in updates {
+    let z_order_hwnd = match z_order {
+      WindowZOrder::TopMost => HWND_TOPMOST,
+      WindowZOrder::Top => HWND_TOP,
+      WindowZOrder::Normal => HWND_NOTOPMOST,
+      WindowZOrder::AfterWindow(window_id) => HWND(window_id.0),
+    };
+
+    if let Ok(next_hdwp) = unsafe {
+      DeferWindowPos(
+        hdwp,
+        window.inner.hwnd(),
+        z_order_hwnd,
+        rect.x(),
+        rect.y(),
+        rect.width(),
+        rect.height(),
+        flags,
+      )
+    } {
+      hdwp = next_hdwp;
+    } else {
+      // `DeferWindowPos` invalidates `hdwp` on failure; fall back to
+      // individual `SetWindowPos` calls for all updates so nothing is
+      // dropped.
+      fallback = true;
+      break;
+    }
+  }
+
+  if fallback || unsafe { EndDeferWindowPos(hdwp) }.is_err() {
+    for &(window, z_order, rect, flags) in updates {
+      if let Err(err) = window.inner.set_window_pos(z_order, rect, flags) {
+        warn!("Fallback SetWindowPos failed: {err}");
+      }
+    }
+  }
+
+  Ok(())
 }
 
 /// Gets the `NativeWindow` instance of the desktop window.

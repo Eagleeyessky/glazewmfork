@@ -44,7 +44,7 @@ impl DisplayListener {
               _ => {}
             }
 
-            Some(0)
+            Some(1)
           }
           WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DEVICECHANGE => {
             let should_emit = {
@@ -76,9 +76,10 @@ impl DisplayListener {
 
             if should_emit {
               let _ = event_tx.send(());
+              Some(0)
+            } else {
+              None
             }
-
-            Some(0)
           }
           _ => None,
         }
