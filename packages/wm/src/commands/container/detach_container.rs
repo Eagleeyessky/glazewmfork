@@ -39,21 +39,52 @@ pub fn detach_container(child_to_remove: Container) -> anyhow::Result<()> {
   if let Ok(child_to_remove) = child_to_remove.as_tiling_container() {
     let tiling_siblings = parent.tiling_children().collect::<Vec<_>>();
 
-    // TODO: Share logic with `resize_tiling_container`.
-    let available_size =
-      tiling_siblings.iter().fold(0.0, |sum, container| {
-        sum + container.tiling_size() - MIN_TILING_SIZE
-      });
+    if !tiling_siblings.is_empty() {
+      let available_size =
+        tiling_siblings.iter().fold(0.0, |sum, container| {
+          sum + (container.tiling_size() - MIN_TILING_SIZE).max(0.0)
+        });
 
-    // Adjust size of the siblings based on the freed up space.
-    for sibling in &tiling_siblings {
-      let resize_factor =
-        (sibling.tiling_size() - MIN_TILING_SIZE) / available_size;
+      #[allow(clippy::cast_precision_loss)]
+      let equal_share =
+        child_to_remove.tiling_size() / tiling_siblings.len() as f32;
 
-      let size_delta = resize_factor * child_to_remove.tiling_size();
-      sibling.set_tiling_size(sibling.tiling_size() + size_delta);
+      // Adjust size of the siblings based on the freed up space.
+      for sibling in &tiling_siblings {
+        let size_delta = if available_size > f32::EPSILON {
+          let resize_factor = (sibling.tiling_size() - MIN_TILING_SIZE)
+            .max(0.0)
+            / available_size;
+          resize_factor * child_to_remove.tiling_size()
+        } else {
+          equal_share
+        };
+
+        sibling.set_tiling_size(sibling.tiling_size() + size_delta);
+      }
     }
   }
 
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::models::{Monitor, TilingWindow, Workspace};
+
+  #[test]
+  fn detach_when_sibling_at_min_size_does_not_produce_nan() {
+    let w1 = TilingWindow::mock().tiling_size(0.99).call();
+    let w2 = TilingWindow::mock().tiling_size(MIN_TILING_SIZE).call();
+    let ws = Workspace::mock()
+      .tiling_containers(vec![w1.clone().into(), w2.clone().into()])
+      .call();
+    let _monitor = Monitor::mock().workspaces(vec![ws]).call();
+
+    detach_container(w1.into()).unwrap();
+
+    assert!(w2.tiling_size().is_finite());
+    assert!((w2.tiling_size() - 1.0).abs() < 1e-5);
+  }
 }

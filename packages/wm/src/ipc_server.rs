@@ -41,8 +41,8 @@ pub struct IpcServer {
 impl IpcServer {
   pub async fn start() -> anyhow::Result<Self> {
     let (message_tx, message_rx) = mpsc::unbounded_channel();
-    let (event_tx, _event_rx) = broadcast::channel(16);
-    let (unsubscribe_tx, _unsubscribe_rx) = broadcast::channel(16);
+    let (event_tx, _event_rx) = broadcast::channel(256);
+    let (unsubscribe_tx, _unsubscribe_rx) = broadcast::channel(64);
 
     let server_addr = format!("127.0.0.1:{DEFAULT_IPC_PORT}");
     let server = TcpListener::bind(server_addr.clone()).await?;
@@ -269,33 +269,58 @@ impl IpcServer {
         task::spawn(async move {
           loop {
             tokio::select! {
-              Ok(()) = disconnection_rx.recv() => {
-                break;
-              }
-              Ok(id) = unsubscribe_rx.recv() => {
-                if id == subscription_id {
-                  break;
+              disconnect_res = disconnection_rx.recv() => {
+                match disconnect_res {
+                  Ok(())
+                  | Err(
+                    broadcast::error::RecvError::Closed
+                    | broadcast::error::RecvError::Lagged(_),
+                  ) => break,
                 }
               }
-              Ok((event_type, event)) = event_rx.recv() => {
-                // Check whether the event is one of the subscribed events.
-                if events.contains(&event_type)
-                  || events.contains(&SubscribableEvent::All)
-                {
-                  let send_result = Self::to_event_subscription_msg(
-                    subscription_id,
-                    event,
-                  )
-                  .and_then(|event_msg| {
-                    response_tx
-                      .send(event_msg)
-                      .map_err(anyhow::Error::from)
-                  });
-
-                  if let Err(err) = send_result {
-                    warn!("Error emitting WM event: {}", err);
-                    break;
+              unsub_res = unsubscribe_rx.recv() => {
+                match unsub_res {
+                  Ok(id) if id == subscription_id => break,
+                  Ok(_) => {}
+                  Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    warn!(
+                      "IPC unsubscribe channel lagged by {} messages for {}.",
+                      skipped, subscription_id
+                    );
                   }
+                  Err(broadcast::error::RecvError::Closed) => break,
+                }
+              }
+              event_res = event_rx.recv() => {
+                match event_res {
+                  Ok((event_type, event)) => {
+                    // Check whether the event is one of the subscribed events.
+                    if events.contains(&event_type)
+                      || events.contains(&SubscribableEvent::All)
+                    {
+                      let send_result = Self::to_event_subscription_msg(
+                        subscription_id,
+                        event,
+                      )
+                      .and_then(|event_msg| {
+                        response_tx
+                          .send(event_msg)
+                          .map_err(anyhow::Error::from)
+                      });
+
+                      if let Err(err) = send_result {
+                        warn!("Error emitting WM event: {}", err);
+                        break;
+                      }
+                    }
+                  }
+                  Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    warn!(
+                      "IPC subscriber {} lagged by {} events; continuing.",
+                      subscription_id, skipped
+                    );
+                  }
+                  Err(broadcast::error::RecvError::Closed) => break,
                 }
               }
             }
@@ -388,6 +413,11 @@ impl IpcServer {
       }
       WmEvent::PauseChanged { .. } => SubscribableEvent::PauseChanged,
     };
+
+    // Avoid broadcasting when only the internal keeper receiver is active.
+    if self.event_tx.receiver_count() <= 1 {
+      return Ok(());
+    }
 
     self
       .event_tx

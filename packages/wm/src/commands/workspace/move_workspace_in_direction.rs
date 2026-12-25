@@ -22,6 +22,19 @@ pub fn move_workspace_in_direction(
     state.monitor_in_direction(&origin_monitor, direction)?;
 
   if let Some(target_monitor) = target_monitor {
+    // Ensure the origin monitor will not be left with zero workspaces if
+    // this is its only workspace and no inactive workspace configs remain.
+    if origin_monitor.child_count() <= 1
+      && config
+        .inactive_workspace_configs(&state.workspaces())
+        .is_empty()
+    {
+      tracing::warn!(
+        "Cannot move only workspace off monitor: no inactive workspace configs available."
+      );
+      return Ok(());
+    }
+
     // Get currently displayed workspace on the target monitor.
     let displayed_workspace = target_monitor
       .displayed_workspace()

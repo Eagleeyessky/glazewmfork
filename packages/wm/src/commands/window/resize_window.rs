@@ -20,12 +20,10 @@ pub fn resize_window(
       let parent_width = match window.as_tiling_container() {
         Ok(tiling_window) => tiling_window
           .container_to_resize(true)?
-          .and_then(|container| container.parent())
-          .and_then(|parent| {
-            parent.to_rect().ok().map(|rect| rect.width())
-          })
-          .and_then(|parent_width| {
-            let (horizontal_gap, _) = tiling_window.inner_gaps().ok()?;
+          .and_then(|container| {
+            let parent = container.parent()?;
+            let parent_width = parent.to_rect().ok()?.width();
+            let (horizontal_gap, _) = container.inner_gaps().ok()?;
 
             #[allow(
               clippy::cast_possible_wrap,
@@ -34,7 +32,7 @@ pub fn resize_window(
             Some(
               parent_width
                 - horizontal_gap
-                  * tiling_window.tiling_siblings().count() as i32,
+                  * container.tiling_siblings().count() as i32,
             )
           }),
         _ => window.parent().and_then(|parent| {
@@ -42,7 +40,7 @@ pub fn resize_window(
         }),
       };
 
-      parent_width.map(|parent_width| {
+      parent_width.filter(|&width| width > 0).map(|parent_width| {
         window_rect.width() + delta.to_px(parent_width, None)
       })
     }
@@ -54,12 +52,10 @@ pub fn resize_window(
       let parent_height = match window.as_tiling_container() {
         Ok(tiling_window) => tiling_window
           .container_to_resize(false)?
-          .and_then(|container| container.parent())
-          .and_then(|parent| {
-            parent.to_rect().ok().map(|rect| rect.height())
-          })
-          .and_then(|parent_height| {
-            let (_, vertical_gap) = tiling_window.inner_gaps().ok()?;
+          .and_then(|container| {
+            let parent = container.parent()?;
+            let parent_height = parent.to_rect().ok()?.height();
+            let (_, vertical_gap) = container.inner_gaps().ok()?;
 
             #[allow(
               clippy::cast_possible_wrap,
@@ -68,7 +64,7 @@ pub fn resize_window(
             Some(
               parent_height
                 - vertical_gap
-                  * tiling_window.tiling_siblings().count() as i32,
+                  * container.tiling_siblings().count() as i32,
             )
           }),
         _ => window.parent().and_then(|parent| {
@@ -76,9 +72,11 @@ pub fn resize_window(
         }),
       };
 
-      parent_height.map(|parent_height| {
-        window_rect.height() + delta.to_px(parent_height, None)
-      })
+      parent_height
+        .filter(|&height| height > 0)
+        .map(|parent_height| {
+          window_rect.height() + delta.to_px(parent_height, None)
+        })
     }
     _ => None,
   };

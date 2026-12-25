@@ -62,14 +62,14 @@ fn floating_focus_target(
   let mut floating_siblings =
     origin_container.siblings().filter(is_floating);
 
-  // Wrap if next/previous floating window is not found.
+  // Wrap around cleanly through all floating siblings in order.
   match direction {
     Direction::Left => origin_container
-      .next_siblings()
+      .prev_siblings()
       .find(is_floating)
       .or_else(|| floating_siblings.last()),
     Direction::Right => origin_container
-      .prev_siblings()
+      .next_siblings()
       .find(is_floating)
       .or_else(|| floating_siblings.next()),
     // Cannot focus vertically from a floating window.
@@ -165,4 +165,61 @@ fn workspace_focus_target(
     .or(target_workspace.map(Into::into));
 
   Ok(focus_target)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::models::{Monitor, NonTilingWindow, Workspace};
+
+  #[test]
+  fn floating_focus_cycles_through_all_windows_without_ping_pong() {
+    let f1 = NonTilingWindow::mock().title("f1".to_string()).call();
+    let f2 = NonTilingWindow::mock().title("f2".to_string()).call();
+    let f3 = NonTilingWindow::mock().title("f3".to_string()).call();
+    let ws = Workspace::mock()
+      .non_tiling_windows(vec![f1.clone(), f2.clone(), f3.clone()])
+      .call();
+    let _monitor = Monitor::mock().workspaces(vec![ws]).call();
+
+    // Right: f1 -> f2 -> f3 -> f1
+    assert_eq!(
+      floating_focus_target(&f1.clone().into(), &Direction::Right)
+        .unwrap()
+        .id(),
+      f2.id()
+    );
+    assert_eq!(
+      floating_focus_target(&f2.clone().into(), &Direction::Right)
+        .unwrap()
+        .id(),
+      f3.id()
+    );
+    assert_eq!(
+      floating_focus_target(&f3.clone().into(), &Direction::Right)
+        .unwrap()
+        .id(),
+      f1.id()
+    );
+
+    // Left: f1 -> f3 -> f2 -> f1
+    assert_eq!(
+      floating_focus_target(&f1.clone().into(), &Direction::Left)
+        .unwrap()
+        .id(),
+      f3.id()
+    );
+    assert_eq!(
+      floating_focus_target(&f3.clone().into(), &Direction::Left)
+        .unwrap()
+        .id(),
+      f2.id()
+    );
+    assert_eq!(
+      floating_focus_target(&f2.clone().into(), &Direction::Left)
+        .unwrap()
+        .id(),
+      f1.id()
+    );
+  }
 }

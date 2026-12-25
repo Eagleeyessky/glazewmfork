@@ -49,13 +49,15 @@ fn set_tiling(
   let workspace =
     window.workspace().context("Window has no workspace.")?;
 
-  // Check whether insertion target is still valid.
+  // Check whether insertion target is still valid and belongs to the same
+  // workspace (prevents snapping back to another monitor on multi-monitor
+  // setups).
   let insertion_target =
     window.insertion_target().filter(|insertion_target| {
       insertion_target
         .target_parent
         .workspace()
-        .is_some_and(|workspace| workspace.is_displayed())
+        .is_some_and(|w| w.id() == workspace.id())
     });
 
   // Get the position in the tree to insert the new tiling window. This
@@ -111,7 +113,8 @@ fn set_tiling(
   state
     .pending_sync
     .queue_containers_to_redraw(target_parent.tiling_children())
-    .queue_workspace_to_reorder(workspace);
+    .queue_workspace_to_reorder(workspace)
+    .queue_focused_effect_update();
 
   Ok(tiling_window.into())
 }
@@ -195,7 +198,8 @@ fn set_non_tiling(
         .pending_sync
         .queue_container_to_redraw(non_tiling_window.clone())
         .queue_containers_to_redraw(workspace.tiling_children())
-        .queue_workspace_to_reorder(workspace);
+        .queue_workspace_to_reorder(workspace)
+        .queue_focused_effect_update();
 
       Ok(non_tiling_window.into())
     }

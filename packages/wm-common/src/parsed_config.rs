@@ -1,7 +1,13 @@
+use std::{
+  collections::HashMap,
+  sync::{OnceLock, RwLock},
+};
+
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use wm_platform::{
-  Color, CornerStyle, Key, Keybinding, LengthValue, OpacityValue,
-  RectDelta,
+  BackdropStyle, Color, CornerStyle, Key, Keybinding, LengthValue,
+  OpacityValue, RectDelta,
 };
 
 use crate::app_command::InvokeCommand;
@@ -28,6 +34,11 @@ pub struct BindingModeConfig {
   /// Display name of the binding mode.
   #[serde(default)]
   pub display_name: Option<String>,
+
+  /// Optional border color override applied to the focused window while
+  /// this binding mode is active (Windows 11).
+  #[serde(default)]
+  pub border_color: Option<Color>,
 
   /// Keybindings that will be active when the binding mode is active.
   #[serde(default)]
@@ -69,6 +80,7 @@ impl Default for GapsConfig {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all(serialize = "camelCase"))]
+#[allow(clippy::struct_excessive_bools)]
 pub struct GeneralConfig {
   /// Config for automatically moving the cursor.
   pub cursor_jump: CursorJumpConfig,
@@ -96,6 +108,10 @@ pub struct GeneralConfig {
 
   /// Affects which windows get shown in the native Windows taskbar.
   pub show_all_in_taskbar: bool,
+
+  /// Suppresses per-window DWM transition animations on managed windows
+  /// without modifying the global Windows animation setting.
+  pub disable_window_transitions: bool,
 }
 
 impl Default for GeneralConfig {
@@ -118,6 +134,7 @@ impl Default for GeneralConfig {
         }
       },
       show_all_in_taskbar: false,
+      disable_window_transitions: false,
     }
   }
 }
@@ -244,6 +261,19 @@ pub struct WindowEffectConfig {
   /// Config for optionally applying a colored border.
   pub border: BorderEffectConfig,
 
+  /// Config for optionally tinting the window's title bar caption.
+  pub caption_color: CaptionColorEffectConfig,
+
+  /// Config for optionally coloring the window's title bar text.
+  pub text_color: TextColorEffectConfig,
+
+  /// Config for optionally enforcing dark or light title bars.
+  pub dark_mode: DarkModeEffectConfig,
+
+  /// Config for optionally applying a Windows 11 system backdrop material
+  /// (e.g. Mica, Acrylic, Tabbed).
+  pub backdrop: BackdropEffectConfig,
+
   /// Config for optionally hiding the title bar.
   pub hide_title_bar: HideTitleBarEffectConfig,
 
@@ -254,7 +284,7 @@ pub struct WindowEffectConfig {
   pub transparency: TransparencyEffectConfig,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, rename_all(serialize = "camelCase"))]
 pub struct BorderEffectConfig {
   /// Whether to enable the effect.
@@ -262,6 +292,13 @@ pub struct BorderEffectConfig {
 
   /// Color of the window border.
   pub color: Color,
+
+  /// Optional distinct border color for floating windows.
+  pub floating_color: Option<Color>,
+
+  /// Smart borders: hide the border when only a single tiling window is
+  /// present on the workspace.
+  pub hide_on_single_window: bool,
 }
 
 impl Default for BorderEffectConfig {
@@ -274,18 +311,98 @@ impl Default for BorderEffectConfig {
         b: 255,
         a: 255,
       },
+      floating_color: None,
+      hide_on_single_window: false,
     }
   }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, rename_all(serialize = "camelCase"))]
+pub struct CaptionColorEffectConfig {
+  /// Whether to enable the effect.
+  pub enabled: bool,
+
+  /// Color of the window title bar caption.
+  pub color: Color,
+}
+
+impl Default for CaptionColorEffectConfig {
+  fn default() -> Self {
+    CaptionColorEffectConfig {
+      enabled: false,
+      color: Color {
+        r: 30,
+        g: 30,
+        b: 46,
+        a: 255,
+      },
+    }
+  }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, rename_all(serialize = "camelCase"))]
+pub struct TextColorEffectConfig {
+  /// Whether to enable the effect.
+  pub enabled: bool,
+
+  /// Color of the window title bar text.
+  pub color: Color,
+}
+
+impl Default for TextColorEffectConfig {
+  fn default() -> Self {
+    TextColorEffectConfig {
+      enabled: false,
+      color: Color {
+        r: 205,
+        g: 214,
+        b: 244,
+        a: 255,
+      },
+    }
+  }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, rename_all(serialize = "camelCase"))]
+pub struct DarkModeEffectConfig {
+  /// Whether to enable the effect.
+  pub enabled: bool,
+
+  /// Whether to use dark mode (`true`) or light mode (`false`).
+  pub dark: bool,
+}
+
+impl Default for DarkModeEffectConfig {
+  fn default() -> Self {
+    DarkModeEffectConfig {
+      enabled: false,
+      dark: true,
+    }
+  }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, rename_all(serialize = "camelCase"))]
+pub struct BackdropEffectConfig {
+  /// Whether to enable the effect.
+  pub enabled: bool,
+
+  /// System backdrop material style (`auto`, `none`, `mica`, `acrylic`,
+  /// `tabbed`).
+  pub style: BackdropStyle,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, rename_all(serialize = "camelCase"))]
 pub struct HideTitleBarEffectConfig {
   /// Whether to enable the effect.
   pub enabled: bool,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, rename_all(serialize = "camelCase"))]
 pub struct CornerEffectConfig {
   /// Whether to enable the effect.
@@ -295,7 +412,7 @@ pub struct CornerEffectConfig {
   pub style: CornerStyle,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all(serialize = "camelCase"))]
 pub struct TransparencyEffectConfig {
   /// Whether to enable the effect.
@@ -343,19 +460,56 @@ pub enum MatchType {
 
 impl MatchType {
   /// Whether the given value is a match for the match type.
+  ///
+  /// Compiled regular expressions are cached in-memory so frequent window
+  /// events (e.g. title changes) avoid recompiling patterns on every check.
   #[must_use]
   pub fn is_match(&self, value: &str) -> bool {
     match self {
       MatchType::Equals { equals } => value == equals,
       MatchType::Includes { includes } => value.contains(includes),
       MatchType::Regex { regex } => {
-        regex::Regex::new(regex).is_ok_and(|re| re.is_match(value))
+        Self::with_cached_regex(regex, |re| re.is_match(value))
       }
       MatchType::NotEquals { not_equals } => value != not_equals,
       MatchType::NotRegex { not_regex } => {
-        regex::Regex::new(not_regex).is_ok_and(|re| !re.is_match(value))
+        Self::with_cached_regex(not_regex, |re| !re.is_match(value))
       }
     }
+  }
+
+  /// Evaluates `predicate` against a cached compiled `Regex`, compiling
+  /// and inserting on cache miss. Returns `false` if the pattern is
+  /// invalid.
+  fn with_cached_regex<F>(pattern: &str, predicate: F) -> bool
+  where
+    F: FnOnce(&Regex) -> bool,
+  {
+    const MAX_CACHE_ENTRIES: usize = 1024;
+    static REGEX_CACHE: OnceLock<RwLock<HashMap<String, Option<Regex>>>> =
+      OnceLock::new();
+
+    let cache = REGEX_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+
+    // Fast path: read lock hit.
+    if let Ok(guard) = cache.read() {
+      if let Some(entry) = guard.get(pattern) {
+        return entry.as_ref().is_some_and(predicate);
+      }
+    }
+
+    // Cache miss: compile once outside the write lock.
+    let compiled = Regex::new(pattern).ok();
+    let matched = compiled.as_ref().is_some_and(predicate);
+
+    if let Ok(mut guard) = cache.write() {
+      if guard.len() >= MAX_CACHE_ENTRIES {
+        guard.clear();
+      }
+      guard.insert(pattern.to_string(), compiled);
+    }
+
+    matched
   }
 }
 
@@ -470,5 +624,58 @@ where
   #[cfg(not(target_os = "macos"))]
   {
     Ok(method)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn match_type_caches_regex_and_handles_invalid_patterns() {
+    let re = MatchType::Regex {
+      regex: "^[Pp]icture.in.[Pp]icture$".to_string(),
+    };
+    assert!(re.is_match("Picture-in-Picture"));
+    assert!(re.is_match("picture in picture"));
+    assert!(!re.is_match("Browser"));
+
+    let not_re = MatchType::NotRegex {
+      not_regex: "^XLMAIN$".to_string(),
+    };
+    assert!(!not_re.is_match("XLMAIN"));
+    assert!(not_re.is_match("Dialog"));
+
+    let invalid = MatchType::Regex {
+      regex: "[unclosed".to_string(),
+    };
+    assert!(!invalid.is_match("anything"));
+  }
+
+  #[test]
+  fn parsed_config_defaults_remain_backwards_compatible() {
+    let cfg = ParsedConfig::default();
+    assert!(!cfg.general.disable_window_transitions);
+    assert!(!cfg.window_effects.focused_window.caption_color.enabled);
+    assert!(!cfg.window_effects.focused_window.text_color.enabled);
+    assert!(!cfg.window_effects.focused_window.dark_mode.enabled);
+    assert!(!cfg.window_effects.focused_window.backdrop.enabled);
+    assert_eq!(
+      cfg.window_effects.focused_window.backdrop.style,
+      BackdropStyle::Auto
+    );
+    assert!(
+      !cfg
+        .window_effects
+        .focused_window
+        .border
+        .hide_on_single_window
+    );
+    assert!(cfg
+      .window_effects
+      .focused_window
+      .border
+      .floating_color
+      .is_none());
   }
 }

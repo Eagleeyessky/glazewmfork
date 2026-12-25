@@ -85,15 +85,21 @@ pub fn handle_window_focused(
     set_focused_descendant(&window.clone().into(), None);
 
     // Run window rules for focus events.
-    run_window_rules(
+    let Some(window) = run_window_rules(
       window.clone(),
       &WindowRuleEvent::Focus,
       state,
       config,
-    )?;
+    )?
+    else {
+      return Ok(());
+    };
 
+    let updated_workspace = window.workspace().context("No workspace")?;
     state.is_focus_synced = true;
-    state.pending_sync.queue_workspace_to_reorder(workspace);
+    state
+      .pending_sync
+      .queue_workspace_to_reorder(updated_workspace);
 
     // Broadcast the focus change event.
     state.emit_event(WmEvent::FocusChanged {

@@ -17,6 +17,12 @@ pub fn run_window_rules(
   state: &mut WmState,
   config: &mut UserConfig,
 ) -> anyhow::Result<Option<WindowContainer>> {
+  // Do not evaluate or mark rules as done while the WM is paused, since
+  // `WindowManager::run_command` is a no-op during pause.
+  if state.is_paused {
+    return Ok(Some(window));
+  }
+
   let pending_window_rules =
     config.pending_window_rules(&window, event_type);
 

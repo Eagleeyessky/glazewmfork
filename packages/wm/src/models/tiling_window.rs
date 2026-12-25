@@ -92,7 +92,7 @@ impl TilingWindow {
     state: WindowState,
     insertion_target: Option<InsertionTarget>,
   ) -> NonTilingWindow {
-    NonTilingWindow::new(
+    let converted = NonTilingWindow::new(
       Some(self.id()),
       self.native().clone(),
       self.native_properties().clone(),
@@ -104,7 +104,11 @@ impl TilingWindow {
       self.has_custom_floating_placement(),
       self.done_window_rules(),
       self.active_drag(),
-    )
+    );
+    converted.set_display_state(self.display_state());
+    converted
+      .set_has_pending_dpi_adjustment(self.has_pending_dpi_adjustment());
+    converted
   }
 
   pub fn to_dto(&self) -> anyhow::Result<ContainerDto> {

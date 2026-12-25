@@ -1,4 +1,12 @@
+use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "windows")]
+use std::sync::{
+  atomic::{AtomicU64, Ordering},
+  Mutex, OnceLock,
+};
+
 use anyhow::Context;
+use uuid::Uuid;
 #[cfg(target_os = "windows")]
 use wm_common::WindowEffectConfig;
 use wm_common::{
@@ -6,9 +14,10 @@ use wm_common::{
   WindowState, WmEvent,
 };
 #[cfg(target_os = "windows")]
-use wm_platform::NativeWindowWindowsExt;
-#[cfg(target_os = "windows")]
-use wm_platform::{CornerStyle, OpacityValue};
+use wm_platform::{
+  defer_window_positions, BackdropStyle, Color, CornerStyle,
+  NativeWindowWindowsExt, OpacityValue, SET_WINDOW_POS_FLAGS,
+};
 use wm_platform::{Rect, WindowZOrder};
 
 use crate::{
@@ -18,6 +27,39 @@ use crate::{
   wm_state::WmState,
 };
 
+/// Shared border generation registry so delayed border re-applications
+/// cancel cleanly when superseded by a newer focus or state change.
+#[cfg(target_os = "windows")]
+fn border_generations() -> &'static Mutex<HashMap<isize, u64>> {
+  static GENERATIONS: OnceLock<Mutex<HashMap<isize, u64>>> =
+    OnceLock::new();
+  GENERATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(target_os = "windows")]
+fn bump_border_generation(handle: isize) -> u64 {
+  static COUNTER: AtomicU64 = AtomicU64::new(1);
+  let gen = COUNTER.fetch_add(1, Ordering::Relaxed);
+  let mut guard = border_generations()
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  if guard.len() > 2048 {
+    guard.clear();
+  }
+  guard.insert(handle, gen);
+  gen
+}
+
+#[cfg(target_os = "windows")]
+fn is_latest_border_generation(handle: isize, gen: u64) -> bool {
+  let guard = border_generations()
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  guard.get(&handle).copied() == Some(gen)
+}
+
+/// Synchronizes WM state changes (focus, window positions/z-order, cursor
+/// jump, and visual effects) to the underlying OS platform.
 pub fn platform_sync(
   state: &mut WmState,
   config: &UserConfig,
@@ -44,32 +86,43 @@ pub fn platform_sync(
   if state.pending_sync.needs_focused_effect_update()
     || state.pending_sync.needs_all_effects_update()
   {
+    let apply_all = state.pending_sync.needs_all_effects_update();
+
     // Keep reference to the previous window that had focus effects
     // applied.
     let prev_effects_window = state.prev_effects_window.clone();
 
-    if let Ok(window) = focused_container.as_window_container() {
-      apply_window_effects(&window, true, config);
+    // Only apply focused visual effects when OS focus actually matches the
+    // WM's focused container (avoids painting focused borders on a managed
+    // window while an ignored window has focus).
+    let active_focused_window = if state.is_focus_synced {
+      focused_container.as_window_container().ok()
+    } else {
+      None
+    };
+
+    if let Some(window) = &active_focused_window {
+      apply_window_effects(window, true, apply_all, state, config);
       state.prev_effects_window = Some(window.clone());
     } else {
       state.prev_effects_window = None;
     }
 
-    // Get windows that should have the unfocused border applied to them.
-    // For the sake of performance, we only update the border of the
-    // previously focused window. If the `reset_window_effects` flag is
-    // passed, the unfocused border is applied to all unfocused windows.
-    let unfocused_windows =
-      if state.pending_sync.needs_all_effects_update() {
-        state.windows()
-      } else {
-        prev_effects_window.into_iter().collect()
-      }
-      .into_iter()
-      .filter(|window| window.id() != focused_container.id());
+    let focused_id = active_focused_window.as_ref().map(CommonGetters::id);
+
+    // Get windows that should have the unfocused effects applied to them.
+    // For the sake of performance, we only update the previously focused
+    // window unless `needs_all_effects_update` is set.
+    let unfocused_windows = if apply_all {
+      state.windows()
+    } else {
+      prev_effects_window.into_iter().collect()
+    }
+    .into_iter()
+    .filter(|window| Some(window.id()) != focused_id);
 
     for window in unfocused_windows {
-      apply_window_effects(&window, false, config);
+      apply_window_effects(&window, false, apply_all, state, config);
     }
   }
 
@@ -169,6 +222,17 @@ fn windows_to_bring_to_front(
   Ok(windows_to_bring_to_front)
 }
 
+/// Prepared deferred Win32 `DeferWindowPos` entry.
+#[cfg(target_os = "windows")]
+struct DeferredPosEntry {
+  window: WindowContainer,
+  z_order: WindowZOrder,
+  rect: Rect,
+  flags: SET_WINDOW_POS_FLAGS,
+  needs_dpi_second_pass: bool,
+  visibility_transition: Option<bool>,
+}
+
 #[allow(clippy::too_many_lines)]
 fn redraw_containers(
   focused_container: &Container,
@@ -179,6 +243,24 @@ fn redraw_containers(
   let windows_to_bring_to_front =
     windows_to_bring_to_front(focused_container, state)?;
 
+  let redraw_ids: HashSet<Uuid> =
+    windows_to_redraw.iter().map(CommonGetters::id).collect();
+  let bring_to_front_ids: HashSet<Uuid> = windows_to_bring_to_front
+    .iter()
+    .map(CommonGetters::id)
+    .collect();
+
+  // Map container ID -> focus rank in O(N) instead of O(N^2) linear scans.
+  let focus_rank: HashMap<Uuid, usize> = state
+    .root_container
+    .descendant_focus_order()
+    .enumerate()
+    .map(|(idx, container)| (container.id(), idx))
+    .collect();
+
+  // Zero-flicker ordering: show/reposition incoming (visible) workspace
+  // windows FIRST, and hide outgoing workspace windows LAST so the desktop
+  // wallpaper never flashes during workspace switches.
   let windows_to_update = {
     let mut windows = windows_to_redraw
       .iter()
@@ -186,39 +268,55 @@ fn redraw_containers(
       .unique_by(|window| window.id())
       .collect::<Vec<_>>();
 
-    let descendant_focus_order = state
-      .root_container
-      .descendant_focus_order()
-      .collect::<Vec<_>>();
-
-    // Sort the windows to update by their focus order. The most recently
-    // focused window will be updated first.
-    // TODO: To reduce flicker, redraw windows that will be shown first,
-    // then redraw the ones to be hidden last.
+    // Sort descending by focus rank inside each visibility bucket (because
+    // we iterate in reverse when applying z-order, most-recently-focused
+    // ends up updated last/on top). Actually, iterating forward with
+    // visible windows first and reverse focus rank gives both zero-flicker
+    // AND correct z-order stacking!
     windows.sort_by_key(|window| {
-      descendant_focus_order
-        .iter()
-        .position(|order| order.id() == window.id())
+      let will_be_visible = window
+        .workspace()
+        .is_some_and(|workspace| workspace.is_displayed());
+      let visibility_group = u8::from(!will_be_visible);
+      let rank =
+        focus_rank.get(&window.id()).copied().unwrap_or(usize::MAX);
+      // Higher rank (less recently focused) first so the most recently
+      // focused window is positioned last and lands on top.
+      (visibility_group, std::cmp::Reverse(rank))
     });
 
     windows
   };
 
-  // Get monitors by their optimal hide corner.
-  let monitors_by_hide_corner = state.monitors_by_hide_corner();
+  // Only compute monitor hide corners when `PlaceInCorner` is active.
+  let monitors_by_hide_corner: HashMap<Uuid, HideCorner> =
+    if config.value.general.hide_method == HideMethod::PlaceInCorner {
+      state
+        .monitors_by_hide_corner()
+        .into_iter()
+        .map(|(monitor, corner)| (monitor.id(), corner))
+        .collect()
+    } else {
+      HashMap::new()
+    };
 
-  for window in windows_to_update.iter().rev() {
-    let should_bring_to_front = windows_to_bring_to_front.contains(window);
+  #[cfg(target_os = "windows")]
+  let mut deferred_entries: Vec<DeferredPosEntry> =
+    Vec::with_capacity(windows_to_update.len());
+
+  for window in windows_to_update {
+    let window_id = window.id();
+    let should_bring_to_front = bring_to_front_ids.contains(&window_id);
+    let should_redraw = redraw_ids.contains(&window_id);
 
     let workspace =
       window.workspace().context("Window has no workspace.")?;
 
     let monitor = window.monitor().context("No monitor.")?;
     let hide_corner = monitors_by_hide_corner
-      .iter()
-      .find(|(m, _)| m.id() == monitor.id())
-      .map(|(_, hide_corner)| hide_corner)
-      .context("Monitor not found in hide corner map.")?;
+      .get(&monitor.id())
+      .copied()
+      .unwrap_or(HideCorner::BottomRight);
 
     // Whether the window should be shown above all other windows.
     let z_order = match window.state() {
@@ -235,7 +333,7 @@ fn redraw_containers(
           .and_then(|container| container.as_window_container().ok());
 
         if let Some(focused_descendant) = focused_descendant {
-          if window.id() == focused_descendant.id() {
+          if window_id == focused_descendant.id() {
             WindowZOrder::Normal
           } else {
             WindowZOrder::AfterWindow(focused_descendant.native().id())
@@ -252,7 +350,7 @@ fn redraw_containers(
     // NOTE: macOS doesn't have a robust public API for setting the z-order
     // of a window. See `NativeWindow::raise` for more details.
     #[cfg(target_os = "windows")]
-    if should_bring_to_front && !windows_to_redraw.contains(window) {
+    if should_bring_to_front && !should_redraw {
       tracing::info!("Updating window z-order: {window}");
 
       if let Err(err) = window.native().set_z_order(&z_order) {
@@ -262,38 +360,60 @@ fn redraw_containers(
 
     // Skip updating the window's position if it only required a z-order
     // change.
-    if !windows_to_redraw.contains(window) {
+    if !should_redraw {
       continue;
     }
 
     // Transition display state depending on whether window will be
     // shown or hidden.
-    window.set_display_state(
-      match (window.display_state(), workspace.is_displayed()) {
+    let prev_display_state = window.display_state();
+    let next_display_state =
+      match (&prev_display_state, workspace.is_displayed()) {
         (DisplayState::Hidden | DisplayState::Hiding, true) => {
           DisplayState::Showing
         }
         (DisplayState::Shown | DisplayState::Showing, false) => {
           DisplayState::Hiding
         }
-        _ => window.display_state(),
-      },
-    );
+        _ => prev_display_state,
+      };
+    window.set_display_state(next_display_state.clone());
 
     let is_visible = matches!(
-      window.display_state(),
+      next_display_state,
       DisplayState::Showing | DisplayState::Shown
     );
+    let is_visibility_transition = matches!(
+      next_display_state,
+      DisplayState::Showing | DisplayState::Hiding
+    );
 
+    #[cfg(target_os = "windows")]
+    {
+      match prepare_or_reposition_window_windows(
+        window,
+        hide_corner,
+        z_order,
+        is_visible,
+        is_visibility_transition,
+        config,
+      ) {
+        Ok(Some(entry)) => deferred_entries.push(entry),
+        Ok(None) => {}
+        Err(err) => {
+          tracing::warn!("Failed to set window position: {}", err);
+        }
+      }
+    }
+
+    #[cfg(not(target_os = "windows"))]
     if let Err(err) =
-      reposition_window(window, *hide_corner, &z_order, is_visible, config)
+      reposition_window(window, hide_corner, &z_order, is_visible, config)
     {
       tracing::warn!("Failed to set window position: {}", err);
     }
 
     // Whether the window is either transitioning to or from fullscreen.
-    // TODO: This check can be improved since `prev_state` can be
-    // fullscreen without it needing to be marked as not fullscreen.
     #[cfg(target_os = "windows")]
     {
       let is_transitioning_fullscreen =
@@ -320,10 +440,7 @@ fn redraw_containers(
     #[cfg(target_os = "windows")]
     if config.value.general.hide_method == HideMethod::Cloak
       && !config.value.general.show_all_in_taskbar
-      && matches!(
-        window.display_state(),
-        DisplayState::Showing | DisplayState::Hiding
-      )
+      && is_visibility_transition
     {
       if let Err(err) = window.native().set_taskbar_visibility(is_visible)
       {
@@ -332,15 +449,234 @@ fn redraw_containers(
     }
   }
 
+  // Commit all deferred window geometry/z-order changes in a single atomic
+  // DWM batch via `BeginDeferWindowPos`/`DeferWindowPos`/`EndDeferWindowPos`.
+  #[cfg(target_os = "windows")]
+  if !deferred_entries.is_empty() {
+    commit_deferred_window_positions(&deferred_entries, config);
+  }
+
   Ok(())
 }
 
+/// Commits batched Win32 window position updates, handles cross-DPI second
+/// passes, and applies visibility transitions (showing incoming windows
+/// before hiding outgoing windows).
+#[cfg(target_os = "windows")]
+fn commit_deferred_window_positions(
+  entries: &[DeferredPosEntry],
+  config: &UserConfig,
+) {
+  let natives: Vec<wm_platform::NativeWindow> =
+    entries.iter().map(|e| e.window.native().clone()).collect();
+
+  let batch: Vec<_> = entries
+    .iter()
+    .zip(&natives)
+    .map(|(entry, native)| {
+      (native, &entry.z_order, &entry.rect, entry.flags)
+    })
+    .collect();
+
+  if let Err(err) = defer_window_positions(&batch) {
+    tracing::warn!("Batched defer_window_positions failed: {}", err);
+  }
+
+  // Second pass only for windows that actually crossed DPI boundaries,
+  // then immediately clear `has_pending_dpi_adjustment` so future redraws
+  // don't pay for redundant double `SetWindowPos` calls.
+  let dpi_batch: Vec<_> = entries
+    .iter()
+    .zip(&natives)
+    .filter(|(entry, _)| entry.needs_dpi_second_pass)
+    .map(|(entry, native)| {
+      entry.window.set_has_pending_dpi_adjustment(false);
+      (native, &entry.z_order, &entry.rect, entry.flags)
+    })
+    .collect();
+
+  if !dpi_batch.is_empty() {
+    if let Err(err) = defer_window_positions(&dpi_batch) {
+      tracing::warn!("Batched DPI second pass failed: {}", err);
+    }
+  }
+
+  // Apply visibility transitions in two phases: show incoming windows
+  // first, then hide outgoing windows so the desktop never flickers.
+  let apply_visibility = |entry: &DeferredPosEntry, visible: bool| {
+    let res = if config.value.general.hide_method == HideMethod::Cloak {
+      entry.window.native().set_cloaked(!visible)
+    } else if visible {
+      entry.window.native().show()
+    } else {
+      entry.window.native().hide()
+    };
+
+    if let Err(err) = res {
+      tracing::warn!("Failed to update window visibility: {}", err);
+    }
+  };
+
+  for entry in entries {
+    if entry.visibility_transition == Some(true) {
+      apply_visibility(entry, true);
+    }
+  }
+
+  for entry in entries {
+    if entry.visibility_transition == Some(false) {
+      apply_visibility(entry, false);
+    }
+  }
+}
+
+/// Prepares a window for batched Win32 repositioning or performs immediate
+/// positioning for special cases (active drag, `PlaceInCorner`, minimized).
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_lines)]
+fn prepare_or_reposition_window_windows(
+  window: &WindowContainer,
+  hide_corner: HideCorner,
+  z_order: WindowZOrder,
+  is_visible: bool,
+  is_visibility_transition: bool,
+  config: &UserConfig,
+) -> anyhow::Result<Option<DeferredPosEntry>> {
+  use wm_platform::{
+    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS,
+    SWP_NOSENDCHANGING, WS_MAXIMIZEBOX,
+  };
+
+  let rect = window
+    .to_rect()?
+    .apply_delta(&window.total_border_delta()?, None);
+
+  // For `HideMethod::PlaceInCorner`, reposition hidden windows to the
+  // corner of the monitor.
+  if config.value.general.hide_method == HideMethod::PlaceInCorner
+    && !is_visible
+  {
+    const VISIBLE_SLIVER: i32 = 1;
+
+    let monitor_rect = window
+      .monitor()
+      .context("No monitor.")?
+      .native_properties()
+      .working_area;
+
+    let frame = window.native_properties().frame;
+
+    let position_y = monitor_rect.bottom - VISIBLE_SLIVER;
+    let position_x = match hide_corner {
+      HideCorner::BottomLeft => {
+        monitor_rect.left + VISIBLE_SLIVER - frame.width()
+      }
+      HideCorner::BottomRight => monitor_rect.right - VISIBLE_SLIVER,
+    };
+
+    window.native().set_frame(&Rect::from_xy(
+      position_x,
+      position_y,
+      frame.width(),
+      frame.height(),
+    ))?;
+
+    return Ok(None);
+  }
+
+  if window.active_drag().is_some() {
+    window.native().resize(rect.width(), rect.height())?;
+    return Ok(None);
+  }
+
+  // Query minimized/maximized state at most once per window.
+  let is_minimized = window.native().is_minimized()?;
+  let is_maximized = window.native().is_maximized()?;
+
+  // Restore window if it's minimized/maximized and shouldn't be. This is
+  // needed to be able to move and resize it.
+  let should_restore = match &window.state() {
+    WindowState::Fullscreen(fullscreen) => {
+      !fullscreen.maximized && is_maximized
+    }
+    WindowState::Minimized => false,
+    _ => is_minimized || is_maximized,
+  };
+
+  if should_restore {
+    window.native().restore(Some(&rect))?;
+  }
+
+  let mut swp_flags = SWP_NOACTIVATE
+    | SWP_NOCOPYBITS
+    | SWP_NOSENDCHANGING
+    | SWP_ASYNCWINDOWPOS;
+
+  match &window.state() {
+    WindowState::Minimized => {
+      if !is_minimized {
+        window.native().minimize()?;
+      }
+
+      if is_visibility_transition {
+        if config.value.general.hide_method == HideMethod::Cloak {
+          window.native().set_cloaked(!is_visible)?;
+        } else if is_visible {
+          window.native().show()?;
+        } else {
+          window.native().hide()?;
+        }
+      }
+
+      Ok(None)
+    }
+    WindowState::Fullscreen(fullscreen)
+      if fullscreen.maximized
+        && window.native().has_window_style(WS_MAXIMIZEBOX) =>
+    {
+      if !is_maximized {
+        window.native().maximize()?;
+      }
+
+      Ok(Some(DeferredPosEntry {
+        window: window.clone(),
+        z_order,
+        rect,
+        flags: swp_flags,
+        needs_dpi_second_pass: false,
+        visibility_transition: is_visibility_transition
+          .then_some(is_visible),
+      }))
+    }
+    _ => {
+      let needs_dpi_second_pass = window.has_pending_dpi_adjustment();
+
+      // Only send `SWP_FRAMECHANGED` when restoring from min/max or
+      // adjusting across DPI boundaries; omitting it on normal moves and
+      // resizes avoids triggering expensive non-client repaints in apps
+      // like Chromium/Electron/WinUI.
+      if should_restore || needs_dpi_second_pass {
+        swp_flags |= SWP_FRAMECHANGED;
+      }
+
+      Ok(Some(DeferredPosEntry {
+        window: window.clone(),
+        z_order,
+        rect,
+        flags: swp_flags,
+        needs_dpi_second_pass,
+        visibility_transition: is_visibility_transition
+          .then_some(is_visible),
+      }))
+    }
+  }
+}
+
+#[cfg(not(target_os = "windows"))]
 fn reposition_window(
   window: &WindowContainer,
   hide_corner: HideCorner,
-  // LINT: `z_order` is only used on Windows.
-  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
-  z_order: &WindowZOrder,
+  _z_order: &WindowZOrder,
   is_visible: bool,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
@@ -387,85 +723,7 @@ fn reposition_window(
   if window.active_drag().is_some() {
     window.native().resize(rect.width(), rect.height())?;
   } else {
-    #[cfg(target_os = "macos")]
     window.native().set_frame(&rect)?;
-
-    #[cfg(target_os = "windows")]
-    {
-      use wm_platform::{
-        SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOCOPYBITS, SWP_NOSENDCHANGING, WS_MAXIMIZEBOX,
-      };
-
-      // Restore window if it's minimized/maximized and shouldn't be. This
-      // is needed to be able to move and resize it.
-      let should_restore = match &window.state() {
-        // Need to restore window if transitioning from maximized
-        // fullscreen to non-maximized fullscreen.
-        WindowState::Fullscreen(fullscreen) => {
-          !fullscreen.maximized && window.native().is_maximized()?
-        }
-        // No need to restore window if it'll be minimized. Transitioning
-        // from maximized to minimized works without having to
-        // restore.
-        WindowState::Minimized => false,
-        _ => {
-          window.native().is_minimized()?
-            || window.native().is_maximized()?
-        }
-      };
-
-      if should_restore {
-        // Restoring to position has the same effect as `ShowWindow` with
-        // `SW_RESTORE`, but doesn't cause a flicker.
-        window.native().restore(Some(&rect))?;
-      }
-
-      let mut swp_flags = SWP_NOACTIVATE
-        | SWP_NOCOPYBITS
-        | SWP_NOSENDCHANGING
-        | SWP_ASYNCWINDOWPOS;
-
-      match &window.state() {
-        WindowState::Minimized => {
-          if !window.native().is_minimized()? {
-            window.native().minimize()?;
-          }
-        }
-        WindowState::Fullscreen(fullscreen)
-          if fullscreen.maximized
-            && window.native().has_window_style(WS_MAXIMIZEBOX) =>
-        {
-          if !window.native().is_maximized()? {
-            window.native().maximize()?;
-          }
-
-          window.native().set_window_pos(z_order, &rect, swp_flags)?;
-        }
-        _ => {
-          swp_flags |= SWP_FRAMECHANGED;
-
-          window.native().set_window_pos(z_order, &rect, swp_flags)?;
-
-          // When there's a mismatch between the DPI of the monitor and the
-          // window, the window might be sized incorrectly after the first
-          // move. If we set the position twice, inconsistencies after the
-          // first move are resolved.
-          if window.has_pending_dpi_adjustment() {
-            window.native().set_window_pos(z_order, &rect, swp_flags)?;
-          }
-        }
-      }
-
-      // Set visibility based on the hide method.
-      if config.value.general.hide_method == HideMethod::Cloak {
-        window.native().set_cloaked(!is_visible)?;
-      } else if is_visible {
-        window.native().show()?;
-      } else {
-        window.native().hide()?;
-      }
-    }
   }
 
   Ok(())
@@ -508,74 +766,198 @@ fn jump_cursor(
   Ok(())
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
 fn apply_window_effects(
-  // LINT: `window` is only used on Windows.
-  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
   window: &WindowContainer,
   is_focused: bool,
+  apply_all: bool,
+  state: &WmState,
   config: &UserConfig,
 ) {
-  let window_effects = &config.value.window_effects;
-
-  // LINT: `effect_config` is only used on Windows.
-  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
-  let effect_config = if is_focused {
-    &window_effects.focused_window
-  } else {
-    &window_effects.other_windows
-  };
-
-  // Skip if both focused + non-focused window effects are disabled.
   #[cfg(target_os = "windows")]
-  if window_effects.focused_window.border.enabled
-    || window_effects.other_windows.border.enabled
   {
-    apply_border_effect(window, effect_config);
-  }
+    let window_effects = &config.value.window_effects;
+    let focused_cfg = &window_effects.focused_window;
+    let other_cfg = &window_effects.other_windows;
+    let effect_config = if is_focused { focused_cfg } else { other_cfg };
 
-  #[cfg(target_os = "windows")]
-  if window_effects.focused_window.hide_title_bar.enabled
-    || window_effects.other_windows.hide_title_bar.enabled
-  {
-    apply_hide_title_bar_effect(window, effect_config);
-  }
+    // Apply per-window DWM transition suppression on full syncs.
+    if apply_all && config.value.general.disable_window_transitions {
+      let _ = window.native().set_transitions_disabled(true);
+    }
 
-  #[cfg(target_os = "windows")]
-  if window_effects.focused_window.corner_style.enabled
-    || window_effects.other_windows.corner_style.enabled
-  {
-    apply_corner_effect(window, effect_config);
-  }
+    let has_binding_mode_border = is_focused
+      && state
+        .binding_modes
+        .first()
+        .and_then(|mode| mode.border_color.as_ref())
+        .is_some();
 
-  #[cfg(target_os = "windows")]
-  if window_effects.focused_window.transparency.enabled
-    || window_effects.other_windows.transparency.enabled
-  {
-    apply_transparency_effect(window, effect_config);
+    // Borders: always evaluate when enabled on either side or when a
+    // binding mode defines a border color override.
+    if focused_cfg.border.enabled
+      || other_cfg.border.enabled
+      || has_binding_mode_border
+    {
+      apply_border_effect(window, is_focused, effect_config, state);
+    }
+
+    // Caption color (Win11 title bar background).
+    if (focused_cfg.caption_color.enabled
+      || other_cfg.caption_color.enabled)
+      && (apply_all
+        || focused_cfg.caption_color != other_cfg.caption_color)
+    {
+      let color = effect_config
+        .caption_color
+        .enabled
+        .then_some(&effect_config.caption_color.color);
+      let _ = window.native().set_caption_color(color);
+    }
+
+    // Caption text color (Win11 title bar text).
+    if (focused_cfg.text_color.enabled || other_cfg.text_color.enabled)
+      && (apply_all || focused_cfg.text_color != other_cfg.text_color)
+    {
+      let color = effect_config
+        .text_color
+        .enabled
+        .then_some(&effect_config.text_color.color);
+      let _ = window.native().set_text_color(color);
+    }
+
+    // Immersive dark mode (Win10 1903+ / Win11 title bar theme).
+    if (focused_cfg.dark_mode.enabled || other_cfg.dark_mode.enabled)
+      && (apply_all || focused_cfg.dark_mode != other_cfg.dark_mode)
+      && effect_config.dark_mode.enabled
+    {
+      let _ = window.native().set_dark_mode(effect_config.dark_mode.dark);
+    }
+
+    // System backdrop material (Win11 22621+ Mica / Acrylic / Tabbed).
+    if (focused_cfg.backdrop.enabled || other_cfg.backdrop.enabled)
+      && (apply_all || focused_cfg.backdrop != other_cfg.backdrop)
+    {
+      let style = if effect_config.backdrop.enabled {
+        &effect_config.backdrop.style
+      } else {
+        &BackdropStyle::Auto
+      };
+      let _ = window.native().set_backdrop_style(style);
+    }
+
+    // Hide title bar: skip redundant style churn when focused & unfocused
+    // configs match unless doing a full sync.
+    if (focused_cfg.hide_title_bar.enabled
+      || other_cfg.hide_title_bar.enabled)
+      && (apply_all
+        || focused_cfg.hide_title_bar != other_cfg.hide_title_bar)
+    {
+      apply_hide_title_bar_effect(window, effect_config);
+    }
+
+    // Corner style: skip redundant DWM calls when both sides match.
+    if (focused_cfg.corner_style.enabled || other_cfg.corner_style.enabled)
+      && (apply_all || focused_cfg.corner_style != other_cfg.corner_style)
+    {
+      apply_corner_effect(window, effect_config);
+    }
+
+    // Transparency: skip redundant layered-window churn when both sides
+    // match.
+    if (focused_cfg.transparency.enabled || other_cfg.transparency.enabled)
+      && (apply_all || focused_cfg.transparency != other_cfg.transparency)
+    {
+      apply_transparency_effect(window, effect_config);
+    }
   }
+}
+
+/// Desired Win11 border attribute for a window.
+#[cfg(target_os = "windows")]
+#[derive(Clone)]
+enum ResolvedBorder {
+  Color(Color),
+  None,
+  Default,
 }
 
 #[cfg(target_os = "windows")]
 fn apply_border_effect(
   window: &WindowContainer,
+  is_focused: bool,
   effect_config: &WindowEffectConfig,
+  state: &WmState,
 ) {
-  let border_color = if effect_config.border.enabled {
-    Some(&effect_config.border.color)
+  let binding_mode_color = is_focused
+    .then(|| {
+      state
+        .binding_modes
+        .first()
+        .and_then(|mode| mode.border_color.clone())
+    })
+    .flatten();
+
+  let is_single_tiling_window = effect_config.border.hide_on_single_window
+    && matches!(window.state(), WindowState::Tiling)
+    && window.workspace().is_some_and(|workspace| {
+      workspace
+        .descendants()
+        .filter(Container::is_tiling_window)
+        .take(2)
+        .count()
+        == 1
+    });
+
+  let resolved = if let Some(color) = binding_mode_color {
+    ResolvedBorder::Color(color)
+  } else if is_single_tiling_window {
+    ResolvedBorder::None
+  } else if effect_config.border.enabled {
+    let color = if matches!(window.state(), WindowState::Floating(_)) {
+      effect_config
+        .border
+        .floating_color
+        .clone()
+        .unwrap_or_else(|| effect_config.border.color.clone())
+    } else {
+      effect_config.border.color.clone()
+    };
+    ResolvedBorder::Color(color)
   } else {
-    None
+    ResolvedBorder::Default
   };
 
-  _ = window.native().set_border_color(border_color);
+  let apply = |native: &wm_platform::NativeWindow,
+               border: &ResolvedBorder| {
+    match border {
+      ResolvedBorder::Color(color) => {
+        let _ = native.set_border_color(Some(color));
+      }
+      ResolvedBorder::None => {
+        let _ = native.set_border_none();
+      }
+      ResolvedBorder::Default => {
+        let _ = native.set_border_color(None);
+      }
+    }
+  };
 
   let native = window.native().clone();
-  let border_color = border_color.cloned();
+  let handle = native.id().0;
+  let generation = bump_border_generation(handle);
 
-  // Re-apply border color after a short delay to better handle
-  // windows that change it themselves.
+  apply(&native, &resolved);
+
+  // Re-apply border color after a short delay to handle apps that
+  // overwrite it on focus, canceling if a newer focus/effect update
+  // superseded this generation.
   tokio::task::spawn(async move {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    _ = native.set_border_color(border_color.as_ref());
+    if is_latest_border_generation(handle, generation) && native.is_valid()
+    {
+      apply(&native, &resolved);
+    }
   });
 }
 
@@ -584,7 +966,7 @@ fn apply_hide_title_bar_effect(
   window: &WindowContainer,
   effect_config: &WindowEffectConfig,
 ) {
-  _ = window
+  let _ = window
     .native()
     .set_title_bar_visibility(!effect_config.hide_title_bar.enabled);
 }
@@ -600,7 +982,7 @@ fn apply_corner_effect(
     &CornerStyle::Default
   };
 
-  _ = window.native().set_corner_style(corner_style);
+  let _ = window.native().set_corner_style(corner_style);
 }
 
 #[cfg(target_os = "windows")]
@@ -615,5 +997,5 @@ fn apply_transparency_effect(
     &OpacityValue::from_alpha(u8::MAX)
   };
 
-  _ = window.native().set_transparency(transparency);
+  let _ = window.native().set_transparency(transparency);
 }

@@ -83,7 +83,7 @@ impl UserConfig {
       config_path.parent().context("Invalid config path.")?;
 
     fs::create_dir_all(parent_dir).with_context(|| {
-      format!("Unable to create directory {}.", &config_path.display())
+      format!("Unable to create directory {}.", config_path.display())
     })?;
 
     fs::write(config_path, SAMPLE_CONFIG).with_context(|| {
@@ -224,19 +224,19 @@ impl UserConfig {
     window: &WindowContainer,
     event: &WindowRuleEvent,
   ) -> Vec<WindowRuleConfig> {
-    let window_title = window.native_properties().title;
-    #[cfg(target_os = "windows")]
-    let window_class = window.native_properties().class_name;
-    let window_process = window.native_properties().process_name;
+    let Some(rules_for_event) = self.window_rules_by_event.get(event)
+    else {
+      return Vec::new();
+    };
 
-    let pending_window_rules = self
-      .window_rules_by_event
-      .get(event)
-      .unwrap_or(&Vec::new())
+    let props = window.native_properties();
+    let done_rules = window.done_window_rules();
+
+    rules_for_event
       .iter()
       .filter(|rule| {
         // Skip if window has already ran the rule.
-        if window.done_window_rules().contains(rule) {
+        if done_rules.contains(rule) {
           return false;
         }
 
@@ -249,11 +249,11 @@ impl UserConfig {
               // TODO: Temp fix for matching Zebar on both platforms with
               // the same process name. Consider using lowercase for every
               // `equals` match type.
-              if window_process == "Zebar" {
+              if props.process_name == "Zebar" {
                 match_type.is_match("Zebar")
                   || match_type.is_match("zebar")
               } else {
-                match_type.is_match(&window_process)
+                match_type.is_match(&props.process_name)
               }
             });
 
@@ -261,7 +261,7 @@ impl UserConfig {
             #[cfg(target_os = "windows")]
             {
               match_config.window_class.as_ref().is_none_or(|match_type| {
-                match_type.is_match(&window_class)
+                match_type.is_match(&props.class_name)
               })
             }
             #[cfg(not(target_os = "windows"))]
@@ -273,15 +273,13 @@ impl UserConfig {
           let is_title_match = match_config
             .window_title
             .as_ref()
-            .is_none_or(|match_type| match_type.is_match(&window_title));
+            .is_none_or(|match_type| match_type.is_match(&props.title));
 
           is_process_match && is_class_match && is_title_match
         })
       })
       .cloned()
-      .collect::<Vec<_>>();
-
-    pending_window_rules
+      .collect()
   }
 
   pub fn inactive_workspace_configs(
@@ -376,5 +374,45 @@ impl UserConfig {
         true
       }
     })
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use wm_platform::BackdropStyle;
+
+  use super::*;
+
+  #[test]
+  fn sample_config_parses_cleanly() {
+    let parsed: ParsedConfig =
+      serde_yaml::from_str(SAMPLE_CONFIG).unwrap();
+    assert!(!parsed.general.disable_window_transitions);
+    assert!(parsed.window_effects.focused_window.border.enabled);
+    assert_eq!(
+      parsed.window_effects.focused_window.backdrop.style,
+      BackdropStyle::Mica
+    );
+    assert!(
+      parsed
+        .window_effects
+        .other_windows
+        .transparency
+        .opacity
+        .to_alpha()
+        > 0
+    );
+    assert!(parsed
+      .binding_modes
+      .iter()
+      .any(|mode| mode.name == "resize" && mode.border_color.is_some()));
+  }
+
+  #[test]
+  fn minimal_legacy_config_deserializes_with_defaults() {
+    let parsed: ParsedConfig = serde_yaml::from_str("{}").unwrap();
+    assert!(!parsed.general.disable_window_transitions);
+    assert!(!parsed.window_effects.focused_window.caption_color.enabled);
+    assert!(!parsed.window_effects.focused_window.backdrop.enabled);
   }
 }

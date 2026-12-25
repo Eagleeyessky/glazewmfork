@@ -1,5 +1,9 @@
 use anyhow::Context;
-use wm_common::WindowState;
+use wm_common::{WindowState, WmEvent};
+#[cfg(target_os = "windows")]
+use wm_platform::{
+  BackdropStyle, CornerStyle, NativeWindowWindowsExt, OpacityValue,
+};
 
 use crate::{
   commands::container::{
@@ -17,6 +21,24 @@ pub fn ignore_window(
 ) -> anyhow::Result<()> {
   // Create iterator of parent, grandparent, and great-grandparent.
   let ancestors = window.ancestors().take(3).collect::<Vec<_>>();
+  let was_focused = state
+    .focused_container()
+    .is_some_and(|focused| focused.id() == window.id());
+
+  // Reset any Windows visual effects before releasing the window.
+  #[cfg(target_os = "windows")]
+  {
+    let native = window.native();
+    let _ = native.set_border_color(None);
+    let _ = native.set_caption_color(None);
+    let _ = native.set_text_color(None);
+    let _ = native.set_corner_style(&CornerStyle::Default);
+    let _ = native.set_backdrop_style(&BackdropStyle::Auto);
+    let _ = native.set_transitions_disabled(false);
+    let _ = native.set_transparency(&OpacityValue::from_alpha(u8::MAX));
+    let _ = native.set_cloaked(false);
+    let _ = native.set_taskbar_visibility(true);
+  }
 
   state.ignored_windows.push(window.native().clone());
   detach_container(window.clone().into())?;
@@ -39,6 +61,16 @@ pub fn ignore_window(
       .pending_sync
       .queue_containers_to_redraw(ancestor_to_redraw.tiling_children());
   }
+
+  if was_focused {
+    state.pending_sync.queue_focus_change();
+  }
+
+  state.emit_event(WmEvent::WindowUnmanaged {
+    unmanaged_id: window.id(),
+    #[allow(clippy::cast_possible_wrap, clippy::unnecessary_cast)]
+    unmanaged_handle: window.native().id().0 as isize,
+  });
 
   Ok(())
 }

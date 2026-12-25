@@ -25,11 +25,13 @@ pub fn flatten_child_split_containers(
       .collect::<Vec<_>>();
 
     if tiling_children.len() == 1 {
-      // Handle case where the parent is a split container and has a
-      // single split container child.
+      // Handle case where the parent has a single split container child.
+      // Adopt the child's tiling direction rather than blindly inverting
+      // the parent's direction.
       if let Some(split_child) = tiling_children[0].as_split() {
+        let child_direction = split_child.tiling_direction();
         flatten_split_container(split_child.clone())?;
-        parent.set_tiling_direction(parent.tiling_direction().inverse());
+        parent.set_tiling_direction(child_direction);
       }
     } else {
       let split_children = tiling_children

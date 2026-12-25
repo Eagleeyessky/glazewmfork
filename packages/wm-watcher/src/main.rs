@@ -5,10 +5,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![warn(clippy::all, clippy::pedantic)]
 
+use std::collections::HashSet;
+
 use anyhow::Context;
 use wm_common::{ClientResponseData, ContainerDto, WindowDto, WmEvent};
 use wm_ipc_client::IpcClient;
-use wm_platform::{NativeWindow, NativeWindowWindowsExt, OpacityValue};
+use wm_platform::{
+  BackdropStyle, CornerStyle, NativeWindow, NativeWindowWindowsExt,
+  OpacityValue,
+};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -21,7 +26,7 @@ async fn main() -> anyhow::Result<()> {
     .await?
     .into_iter()
     .map(|window| window.handle)
-    .collect::<Vec<_>>();
+    .collect::<HashSet<_>>();
 
   // Update window handles on window manage/unmanage events.
   let subscribe_res =
@@ -41,12 +46,19 @@ async fn main() -> anyhow::Result<()> {
         managed_handles.into_iter().map(NativeWindow::from_handle);
 
       for window in managed_windows {
+        let _ = window.set_cloaked(false);
+
         if let Err(err) = window.show() {
           tracing::warn!("Failed to show window: {:?}", err);
         }
 
         let _ = window.set_taskbar_visibility(true);
         let _ = window.set_border_color(None);
+        let _ = window.set_caption_color(None);
+        let _ = window.set_text_color(None);
+        let _ = window.set_corner_style(&CornerStyle::Default);
+        let _ = window.set_backdrop_style(&BackdropStyle::Auto);
+        let _ = window.set_transitions_disabled(false);
         let _ =
           window.set_transparency(&OpacityValue::from_alpha(u8::MAX));
       }
@@ -88,7 +100,7 @@ async fn query_initial_windows(
 
 async fn watch_managed_handles(
   client: &mut IpcClient,
-  handles: &mut Vec<isize>,
+  handles: &mut HashSet<isize>,
 ) -> anyhow::Result<()> {
   let subscription_message =
     "sub -e window_managed window_unmanaged application_exiting";
@@ -119,19 +131,19 @@ async fn watch_managed_handles(
       Some(WmEvent::WindowManaged { managed_window }) => {
         if let ContainerDto::Window(window) = managed_window {
           tracing::info!("Watcher added handle: {}.", window.handle);
-          handles.push(window.handle);
+          handles.insert(window.handle);
         }
       }
       Some(WmEvent::WindowUnmanaged {
         unmanaged_handle, ..
       }) => {
         tracing::info!("Watcher removed handle: {}.", unmanaged_handle);
-        handles.retain(|&handle| handle != unmanaged_handle);
+        handles.remove(&unmanaged_handle);
       }
       Some(WmEvent::ApplicationExiting) => {
         return Ok(());
       }
-      Some(_) => unreachable!(),
+      Some(_) => {}
       None => {
         anyhow::bail!("IPC connection closed unexpectedly.")
       }

@@ -17,8 +17,8 @@ use wm_platform::{
 use crate::{
   commands::{
     container::{
-      focus_container_by_id, focus_in_direction, set_tiling_direction,
-      toggle_tiling_direction,
+      balance_sizes, focus_container_by_id, focus_in_direction,
+      set_tiling_direction, toggle_tiling_direction,
     },
     general::{
       cycle_focus, disable_binding_mode, enable_binding_mode,
@@ -249,6 +249,9 @@ impl WindowManager {
           }
           _ => Ok(()),
         }
+      }
+      InvokeCommand::BalanceSizes => {
+        balance_sizes(&subject_container, state)
       }
       InvokeCommand::Close => {
         match subject_container.as_window_container() {

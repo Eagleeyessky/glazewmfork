@@ -93,13 +93,15 @@ impl SystemTray {
     ));
 
     let tray_icon = dispatcher.dispatch_sync(|| {
-      let tray_icon = Self::create_tray_icon(
-        *animations_enabled.lock().unwrap(),
-        *run_on_startup_enabled.lock().unwrap(),
-      )
-      .unwrap();
-      ThreadBound::new(tray_icon, dispatcher.clone())
-    })?;
+      let anim = *animations_enabled
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let startup = *run_on_startup_enabled
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let tray_icon = Self::create_tray_icon(anim, startup)?;
+      anyhow::Ok(ThreadBound::new(tray_icon, dispatcher.clone()))
+    })??;
 
     // Spawn thread to handle tray menu events.
     let config_path = config_path.to_owned();

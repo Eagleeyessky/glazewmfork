@@ -156,6 +156,9 @@ pub enum SubscribableEvent {
 #[derive(Clone, Debug, Parser, PartialEq, Serialize)]
 pub enum InvokeCommand {
   AdjustBorders(InvokeAdjustBordersCommand),
+  /// Equalizes the tiling sizes of all tiling containers in the focused
+  /// workspace.
+  BalanceSizes,
   Close,
   Focus(InvokeFocusCommand),
   Ignore,

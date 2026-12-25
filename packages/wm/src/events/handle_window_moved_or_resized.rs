@@ -94,13 +94,11 @@ pub fn handle_window_moved_or_resized(
     // Maximized windows temporarily have 0 shadow borders, in which case
     // we should use its previous value for redraws.
     #[cfg(target_os = "windows")]
-    {
+    if !is_maximized {
       let shadow_borders = try_warn!(window.native().shadow_borders());
-      if !is_maximized {
-        window.update_native_properties(|properties| {
-          properties.shadow_borders = shadow_borders;
-        });
-      }
+      window.update_native_properties(|properties| {
+        properties.shadow_borders = shadow_borders;
+      });
     }
 
     let is_minimized = try_warn!(window.native().is_minimized());

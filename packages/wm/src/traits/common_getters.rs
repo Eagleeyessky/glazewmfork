@@ -115,17 +115,14 @@ pub trait CommonGetters {
 
   /// Children in order of last focus.
   fn child_focus_order(&self) -> Box<dyn Iterator<Item = Container> + '_> {
-    let child_focus_order = self.borrow_child_focus_order();
+    let focus_order: Vec<Uuid> =
+      self.borrow_child_focus_order().iter().copied().collect();
 
-    Box::new(std::iter::from_fn(move || {
-      for child_id in child_focus_order.iter() {
-        if let Some(child) = self.child_by_id(child_id) {
-          return Some(child);
-        }
-      }
-
-      None
-    }))
+    Box::new(
+      focus_order
+        .into_iter()
+        .filter_map(|child_id| self.child_by_id(&child_id)),
+    )
   }
 
   /// Leaf nodes (i.e. windows and workspaces) in order of last focus.
@@ -374,4 +371,33 @@ macro_rules! impl_common_getters {
       }
     }
   };
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::models::{Monitor, NonTilingWindow, TilingWindow, Workspace};
+
+  #[test]
+  fn child_focus_order_yields_all_children_and_terminates() {
+    let w1 = TilingWindow::mock().title("w1".to_string()).call();
+    let f1 = NonTilingWindow::mock().title("f1".to_string()).call();
+    let ws = Workspace::mock()
+      .tiling_containers(vec![w1.clone().into()])
+      .non_tiling_windows(vec![f1.clone()])
+      .call();
+    let _monitor = Monitor::mock().workspaces(vec![ws.clone()]).call();
+
+    // Put non-tiling window first in focus order and ensure iterator
+    // advances to `w1` without looping infinitely.
+    {
+      let mut order = ws.borrow_child_focus_order_mut();
+      order.clear();
+      order.push_back(f1.id());
+      order.push_back(w1.id());
+    }
+
+    let ids: Vec<Uuid> = ws.child_focus_order().map(|c| c.id()).collect();
+    assert_eq!(ids, vec![f1.id(), w1.id()]);
+  }
 }

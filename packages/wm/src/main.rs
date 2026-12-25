@@ -92,7 +92,9 @@ fn main() -> anyhow::Result<()> {
     event_loop.run()?;
 
     // Wait for clean exit of the WM.
-    task_handle.join().unwrap()
+    task_handle
+      .join()
+      .map_err(|_| anyhow::anyhow!("WM worker thread panicked."))?
   } else {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(wm_cli::start(args))
@@ -150,17 +152,39 @@ async fn start_wm(
     update_path_env();
   }
 
+  // On Windows, `LeftButtonUp` is not used by `handle_mouse_move`, so only
+  // register raw mouse input when `focus_follows_cursor` is enabled to
+  // avoid processing high-polling-rate mouse packets on the hook thread.
+  let enabled_mouse_events =
+    |focus_follows_cursor: bool| -> &'static [MouseEventKind] {
+      #[cfg(target_os = "windows")]
+      {
+        if focus_follows_cursor {
+          &[MouseEventKind::Move]
+        } else {
+          &[]
+        }
+      }
+      #[cfg(not(target_os = "windows"))]
+      {
+        if focus_follows_cursor {
+          &[MouseEventKind::Move, MouseEventKind::LeftButtonUp]
+        } else {
+          &[MouseEventKind::LeftButtonUp]
+        }
+      }
+    };
+
   // Start listening for platform events after populating initial state.
   let mut window_listener = WindowListener::new(dispatcher)?;
   let mut display_listener = DisplayListener::new(dispatcher)?;
-  let mut mouse_listener = MouseListener::new(
-    if config.value.general.focus_follows_cursor {
-      &[MouseEventKind::Move, MouseEventKind::LeftButtonUp]
-    } else {
-      &[MouseEventKind::LeftButtonUp]
-    },
-    dispatcher,
-  )?;
+  let initial_mouse_events =
+    enabled_mouse_events(config.value.general.focus_follows_cursor);
+  let mut mouse_listener =
+    MouseListener::new(initial_mouse_events, dispatcher)?;
+  if initial_mouse_events.is_empty() {
+    let _ = mouse_listener.enable(false);
+  }
   let mut keybinding_listener = KeybindingListener::new(
     &config
       .active_keybinding_configs(&[], false)
@@ -218,7 +242,11 @@ async fn start_wm(
         if wm.state.is_paused {
           Ok(())
         } else {
-          wm.state.cleanup_invalid_windows()
+          wm.state.cleanup_invalid_windows()?;
+          if wm.state.pending_sync.has_changes() {
+            crate::commands::general::platform_sync(&mut wm.state, &config)?;
+          }
+          Ok(())
         }
       },
       Some((
@@ -243,12 +271,8 @@ async fn start_wm(
       Some(wm_event) = wm.event_rx.recv() => {
         tracing::debug!("Received WM event: {:?}", wm_event);
 
-        // Disable mouse listener when the WM is paused.
-        if let WmEvent::PauseChanged { is_paused } = wm_event {
-          let _ = mouse_listener.enable(!is_paused);
-        }
-
-        // Update keybinding and mouse listeners on config changes.
+        // Update keybinding and mouse listeners on config, binding mode, or
+        // pause changes.
         if matches!(
           wm_event,
           WmEvent::UserConfigChanged { .. }
@@ -257,18 +281,26 @@ async fn start_wm(
         ) {
           keybinding_listener.update(
             &config
-              .active_keybinding_configs(&wm.state.binding_modes, false)
+              .active_keybinding_configs(
+                &wm.state.binding_modes,
+                wm.state.is_paused,
+              )
               .flat_map(|kb| kb.bindings)
               .collect::<Vec<_>>(),
           );
+        }
 
-          mouse_listener.set_enabled_events(
-            if config.value.general.focus_follows_cursor {
-              &[MouseEventKind::Move, MouseEventKind::LeftButtonUp]
-            } else {
-              &[MouseEventKind::LeftButtonUp]
-            },
-          )?;
+        if matches!(wm_event, WmEvent::UserConfigChanged { .. }) {
+          let mouse_events =
+            enabled_mouse_events(config.value.general.focus_follows_cursor);
+          mouse_listener.set_enabled_events(mouse_events)?;
+          if wm.state.is_paused || mouse_events.is_empty() {
+            let _ = mouse_listener.enable(false);
+          }
+        } else if let WmEvent::PauseChanged { is_paused } = wm_event {
+          let mouse_events =
+            enabled_mouse_events(config.value.general.focus_follows_cursor);
+          let _ = mouse_listener.enable(!is_paused && !mouse_events.is_empty());
         }
 
         if let Err(err) = ipc_server.process_event(wm_event) {

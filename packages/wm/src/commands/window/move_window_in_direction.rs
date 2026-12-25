@@ -414,7 +414,7 @@ fn new_floating_position(
 ) -> anyhow::Result<Option<(Rect, Monitor)>> {
   let monitor = window_to_move.monitor().context("No monitor.")?;
   let monitor_rect = monitor.native_properties().working_area;
-  let window_pos = window_to_move.native_properties().frame;
+  let window_pos = window_to_move.floating_placement();
 
   let is_on_monitor_edge = match direction {
     Direction::Up => window_pos.top == monitor_rect.top,
@@ -429,7 +429,7 @@ fn new_floating_position(
     let next_monitor = state.monitor_in_direction(&monitor, direction)?;
 
     if let Some(next_monitor) = next_monitor {
-      let monitor_rect = next_monitor.native().working_area()?.clone();
+      let monitor_rect = next_monitor.native_properties().working_area;
 
       let position = snap_to_monitor_edge(
         &window_pos,
@@ -451,7 +451,7 @@ fn new_floating_position(
     _ => (monitor_rect.width(), window_pos.width()),
   };
 
-  let length_delta = monitor_length - window_length;
+  let length_delta = (monitor_length - window_length).max(0);
 
   // Calculate the distance the window should move based on the ratio of
   // the window's length to the monitor's length.

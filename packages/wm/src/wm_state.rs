@@ -5,11 +5,13 @@ use tokio::sync::mpsc::{self};
 use tracing::warn;
 use uuid::Uuid;
 use wm_common::{BindingModeConfig, HideCorner, WindowState, WmEvent};
+#[cfg(target_os = "windows")]
+use wm_platform::{
+  BackdropStyle, CornerStyle, NativeWindowWindowsExt, OpacityValue,
+};
 use wm_platform::{
   Direction, Dispatcher, Display, NativeWindow, Point, Rect,
 };
-#[cfg(target_os = "windows")]
-use wm_platform::{NativeWindowWindowsExt, OpacityValue};
 
 use crate::{
   commands::{
@@ -697,12 +699,19 @@ impl Drop for WmState {
       // Reset any effects on Windows.
       #[cfg(target_os = "windows")]
       {
+        let _ = window.native().set_cloaked(false);
+
         if let Err(err) = window.native().show() {
           warn!("Failed to show window: {:?}", err);
         }
 
         let _ = window.native().set_taskbar_visibility(true);
         let _ = window.native().set_border_color(None);
+        let _ = window.native().set_caption_color(None);
+        let _ = window.native().set_text_color(None);
+        let _ = window.native().set_corner_style(&CornerStyle::Default);
+        let _ = window.native().set_backdrop_style(&BackdropStyle::Auto);
+        let _ = window.native().set_transitions_disabled(false);
         let _ = window
           .native()
           .set_transparency(&OpacityValue::from_alpha(u8::MAX));

@@ -295,25 +295,51 @@ enum DropPosition {
 
 /// Gets the drop position for a window based on the mouse position.
 ///
-/// This approach divides the window rect into an "X", creating four
-/// triangular quadrants, to determine which side the cursor is closest to.
+/// Divides the window rect into four diagonal quadrants normalized by
+/// width and height so top/bottom and left/right drop zones stay balanced
+/// even on wide or tall windows.
 fn drop_position(mouse_pos: &Point, rect: &Rect) -> DropPosition {
-  let delta_x = mouse_pos.x - rect.center_point().x;
-  let delta_y = mouse_pos.y - rect.center_point().y;
+  let center = rect.center_point();
+  let delta_x = f64::from(mouse_pos.x - center.x);
+  let delta_y = f64::from(mouse_pos.y - center.y);
 
-  if delta_x.abs() > delta_y.abs() {
+  let norm_x = delta_x.abs() / f64::from(rect.width().max(1));
+  let norm_y = delta_y.abs() / f64::from(rect.height().max(1));
+
+  if norm_x > norm_y {
     // Window is in the left or right triangle.
-    if delta_x > 0 {
+    if delta_x > 0.0 {
       DropPosition::Right
     } else {
       DropPosition::Left
     }
   } else {
     // Window is in the top or bottom triangle.
-    if delta_y > 0 {
+    if delta_y > 0.0 {
       DropPosition::Bottom
     } else {
       DropPosition::Top
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn drop_position_normalizes_wide_rects() {
+    // Ultrawide window: 2000x400, center (1000, 200).
+    // Point (1200, 50): dx=+200 (10% of width), dy=-150 (37.5% of height).
+    // Should clearly resolve to Top rather than Right.
+    let rect = Rect::from_xy(0, 0, 2000, 400);
+    assert_eq!(
+      drop_position(&Point { x: 1200, y: 50 }, &rect),
+      DropPosition::Top
+    );
+    assert_eq!(
+      drop_position(&Point { x: 1850, y: 200 }, &rect),
+      DropPosition::Right
+    );
   }
 }

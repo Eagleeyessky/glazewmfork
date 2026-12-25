@@ -46,6 +46,10 @@ pub fn focus_workspace(
   }?;
 
   if let Some(target_workspace) = target_workspace {
+    if target_workspace.id() == focused_workspace.id() {
+      return Ok(());
+    }
+
     info!("Focusing workspace: {target_workspace}");
 
     // Get the currently displayed workspace on the same monitor that the

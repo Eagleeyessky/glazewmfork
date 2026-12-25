@@ -114,9 +114,10 @@ fn parse_command(
   // If the command starts with double quotes, then the program name/path
   // is wrapped in double quotes (e.g. `"C:\path\to\app.exe" --flag`).
   if expanded_command.starts_with('"') {
-    // Find the closing double quote.
+    // Find the closing double quote (index 0 is the opening quote, index 1
+    // is the closing quote).
     let (closing_index, _) =
-      expanded_command.match_indices('"').nth(2).ok_or_else(|| {
+      expanded_command.match_indices('"').nth(1).ok_or_else(|| {
         anyhow::anyhow!(
           "Shell exec failed for '{command}': command doesn't have an ending `\"`."
         )

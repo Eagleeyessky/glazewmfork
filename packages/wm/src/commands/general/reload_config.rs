@@ -4,7 +4,9 @@ use tracing::{info, warn};
 use wm_common::{HideMethod, ParsedConfig};
 use wm_common::{WindowRuleEvent, WmEvent};
 #[cfg(target_os = "windows")]
-use wm_platform::NativeWindowWindowsExt;
+use wm_platform::{
+  BackdropStyle, CornerStyle, NativeWindowWindowsExt, OpacityValue,
+};
 
 use crate::{
   commands::{window::run_window_rules, workspace::sort_workspaces},
@@ -38,15 +40,26 @@ pub fn reload_config(
   update_container_gaps(state, config);
 
   #[cfg(target_os = "windows")]
-  update_window_effects(&old_config, state, config)?;
+  update_window_effects(&old_config, state, config);
 
-  // Ensure all windows are shown when hide method is changed.
+  // Ensure all windows are properly unhidden/uncloaked when hide method is
+  // changed.
   #[cfg(target_os = "windows")]
-  if old_config.general.hide_method != config.value.general.hide_method
-    && config.value.general.hide_method == HideMethod::Cloak
-  {
-    for window in state.windows() {
-      let _ = window.native().show();
+  if old_config.general.hide_method != config.value.general.hide_method {
+    match config.value.general.hide_method {
+      HideMethod::Cloak => {
+        for window in state.windows() {
+          let _ = window.native().show();
+        }
+      }
+      HideMethod::Hide | HideMethod::PlaceInCorner => {
+        if old_config.general.hide_method == HideMethod::Cloak {
+          for window in state.windows() {
+            let _ = window.native().set_cloaked(false);
+            let _ = window.native().set_taskbar_visibility(true);
+          }
+        }
+      }
     }
   }
 
@@ -62,8 +75,23 @@ pub fn reload_config(
     }
   }
 
-  // Clear active binding modes.
-  state.binding_modes = Vec::new();
+  // Reset per-window DWM transition suppression when disabled in config.
+  #[cfg(target_os = "windows")]
+  if old_config.general.disable_window_transitions
+    && !config.value.general.disable_window_transitions
+  {
+    for window in state.windows() {
+      let _ = window.native().set_transitions_disabled(false);
+    }
+  }
+
+  // Clear active binding modes and notify subscribers.
+  if !state.binding_modes.is_empty() {
+    state.binding_modes = Vec::new();
+    state.emit_event(WmEvent::BindingModesChanged {
+      new_binding_modes: Vec::new(),
+    });
+  }
 
   // Redraw full container tree.
   state
@@ -160,38 +188,75 @@ fn update_window_effects(
   old_config: &ParsedConfig,
   state: &mut WmState,
   config: &UserConfig,
-) -> anyhow::Result<()> {
-  let focused_container =
-    state.focused_container().context("No focused container.")?;
-
+) {
   let window_effects = &config.value.window_effects;
   let old_window_effects = &old_config.window_effects;
 
-  // Window border effects are left at system defaults if disabled in the
-  // config. However, when transitioning from colored borders to having
-  // them disabled, it's best to reset to the system defaults.
-  if !window_effects.focused_window.border.enabled
-    && old_window_effects.focused_window.border.enabled
-  {
-    if let Ok(window) = focused_container.as_window_container() {
-      _ = window.native().set_border_color(None);
+  let windows = state.windows();
+
+  let reset_border = !window_effects.focused_window.border.enabled
+    && !window_effects.other_windows.border.enabled
+    && (old_window_effects.focused_window.border.enabled
+      || old_window_effects.other_windows.border.enabled);
+
+  let reset_caption_color =
+    !window_effects.focused_window.caption_color.enabled
+      && !window_effects.other_windows.caption_color.enabled
+      && (old_window_effects.focused_window.caption_color.enabled
+        || old_window_effects.other_windows.caption_color.enabled);
+
+  let reset_text_color = !window_effects.focused_window.text_color.enabled
+    && !window_effects.other_windows.text_color.enabled
+    && (old_window_effects.focused_window.text_color.enabled
+      || old_window_effects.other_windows.text_color.enabled);
+
+  let reset_backdrop = !window_effects.focused_window.backdrop.enabled
+    && !window_effects.other_windows.backdrop.enabled
+    && (old_window_effects.focused_window.backdrop.enabled
+      || old_window_effects.other_windows.backdrop.enabled);
+
+  let reset_corner_style =
+    !window_effects.focused_window.corner_style.enabled
+      && !window_effects.other_windows.corner_style.enabled
+      && (old_window_effects.focused_window.corner_style.enabled
+        || old_window_effects.other_windows.corner_style.enabled);
+
+  let reset_title_bar =
+    !window_effects.focused_window.hide_title_bar.enabled
+      && !window_effects.other_windows.hide_title_bar.enabled
+      && (old_window_effects.focused_window.hide_title_bar.enabled
+        || old_window_effects.other_windows.hide_title_bar.enabled);
+
+  let reset_transparency =
+    !window_effects.focused_window.transparency.enabled
+      && !window_effects.other_windows.transparency.enabled
+      && (old_window_effects.focused_window.transparency.enabled
+        || old_window_effects.other_windows.transparency.enabled);
+
+  for window in &windows {
+    let native = window.native();
+    if reset_border {
+      let _ = native.set_border_color(None);
     }
-  }
-
-  if !window_effects.other_windows.border.enabled
-    && old_window_effects.other_windows.border.enabled
-  {
-    let unfocused_windows = state
-      .windows()
-      .into_iter()
-      .filter(|window| window.id() != focused_container.id());
-
-    for window in unfocused_windows {
-      _ = window.native().set_border_color(None);
+    if reset_caption_color {
+      let _ = native.set_caption_color(None);
+    }
+    if reset_text_color {
+      let _ = native.set_text_color(None);
+    }
+    if reset_backdrop {
+      let _ = native.set_backdrop_style(&BackdropStyle::Auto);
+    }
+    if reset_corner_style {
+      let _ = native.set_corner_style(&CornerStyle::Default);
+    }
+    if reset_title_bar {
+      let _ = native.set_title_bar_visibility(true);
+    }
+    if reset_transparency {
+      let _ = native.set_transparency(&OpacityValue::from_alpha(u8::MAX));
     }
   }
 
   state.pending_sync.queue_all_effects_update();
-
-  Ok(())
 }
