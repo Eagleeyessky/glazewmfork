@@ -22,6 +22,13 @@ pub fn unmanage_window(
   // Get container to switch focus to after the window has been removed.
   let focus_target = state.focus_target_after_removal(&window.clone());
 
+  let window_id = window.id();
+  let native_id = window.native().id();
+  state.last_rendered_rects.remove(&native_id);
+  state.window_effect_overrides.remove(&native_id);
+  state.hidden_scratchpads.remove(&window_id);
+  state.scratchpads.retain(|_, id| *id != window_id);
+
   detach_container(window.clone().into())?;
 
   // After detaching the container, flatten any redundant split containers.

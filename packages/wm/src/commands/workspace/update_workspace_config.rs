@@ -38,6 +38,10 @@ pub fn update_workspace_config(
       .bind_to_monitor
       .or(current_config.bind_to_monitor),
     keep_alive: new_config.keep_alive.unwrap_or(current_config.keep_alive),
+    layout: current_config.layout,
+    master_ratio: current_config.master_ratio,
+    default_tiling_direction: current_config.default_tiling_direction,
+    gaps: current_config.gaps,
   };
 
   workspace.set_config(updated_config);

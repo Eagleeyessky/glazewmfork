@@ -1,0 +1,30 @@
+use crate::{Dispatcher, OverlayStyle, Rect, WindowId};
+
+/// macOS no-op stub for [`crate::OverlayWindow`].
+pub(crate) struct OverlayWindow;
+
+impl OverlayWindow {
+  /// Creates a no-op overlay window stub on macOS.
+  pub(crate) fn new(_topmost: bool, _dispatcher: Dispatcher) -> Self {
+    Self
+  }
+
+  /// No-op on macOS.
+  #[allow(clippy::unused_self)]
+  pub(crate) fn show(
+    &self,
+    _rect: &Rect,
+    _style: &OverlayStyle,
+    _above_window: Option<WindowId>,
+  ) {
+  }
+
+  /// No-op on macOS.
+  #[allow(clippy::unused_self)]
+  pub(crate) fn hide(&self) {}
+}
+
+/// Fallback frame pacing sleep on macOS.
+pub(crate) fn dwm_flush() {
+  std::thread::sleep(std::time::Duration::from_millis(8));
+}

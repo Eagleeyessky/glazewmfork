@@ -241,6 +241,10 @@ impl Workspace {
       display_name,
       bind_to_monitor: None,
       keep_alive: false,
+      layout: None,
+      master_ratio: None,
+      default_tiling_direction: None,
+      gaps: None,
     };
 
     let workspace = Self::new(config, gaps_config, tiling_direction);

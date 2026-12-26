@@ -13,7 +13,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 use wm_common::{
   AppCommand, AppMetadataData, BindingModesData, ClientResponseData,
-  ClientResponseMessage, CommandData, EventSubscribeData,
+  ClientResponseMessage, CommandData, ConfigData, EventSubscribeData,
   EventSubscriptionMessage, FocusedData, MonitorsData, QueryCommand,
   ServerMessage, SubscribableEvent, TilingDirectionData, WindowsData,
   WmEvent, WorkspacesData, DEFAULT_IPC_PORT,
@@ -227,6 +227,10 @@ impl IpcServer {
             version: env!("VERSION_NUMBER").to_string(),
           })
         }
+        QueryCommand::Config => ClientResponseData::Config(ConfigData {
+          config_path: config.path.to_string_lossy().into_owned(),
+          parsed_config: Box::new(config.value.clone()),
+        }),
         QueryCommand::TilingDirection => {
           let direction_container = wm
             .state
@@ -399,9 +403,13 @@ impl IpcServer {
         SubscribableEvent::UserConfigChanged
       }
       WmEvent::WindowManaged { .. } => SubscribableEvent::WindowManaged,
+      WmEvent::WindowTitleChanged { .. } => {
+        SubscribableEvent::WindowTitleChanged
+      }
       WmEvent::WindowUnmanaged { .. } => {
         SubscribableEvent::WindowUnmanaged
       }
+      WmEvent::WindowUpdated { .. } => SubscribableEvent::WindowUpdated,
       WmEvent::WorkspaceActivated { .. } => {
         SubscribableEvent::WorkspaceActivated
       }

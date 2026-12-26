@@ -10,19 +10,92 @@ use wm_platform::{
   OpacityValue, RectDelta,
 };
 
-use crate::app_command::InvokeCommand;
+use crate::{app_command::InvokeCommand, TilingDirection};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all(serialize = "camelCase"))]
 pub struct ParsedConfig {
+  pub animations: AnimationsConfig,
   pub binding_modes: Vec<BindingModeConfig>,
   pub gaps: GapsConfig,
   pub general: GeneralConfig,
   pub keybindings: Vec<KeybindingConfig>,
+  pub scratchpads: Vec<ScratchpadConfig>,
   pub window_behavior: WindowBehaviorConfig,
   pub window_effects: WindowEffectsConfig,
   pub window_rules: Vec<WindowRuleConfig>,
   pub workspaces: Vec<WorkspaceConfig>,
+}
+
+/// Smooth window tiling animation configuration.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all(serialize = "camelCase"))]
+pub struct AnimationsConfig {
+  /// Whether to smoothly animate tiled window geometry changes.
+  pub enabled: bool,
+
+  /// Animation duration in milliseconds.
+  pub duration_ms: u32,
+
+  /// Easing curve applied to geometry interpolation.
+  pub easing: AnimationEasing,
+
+  /// Maximum target frames per second for animation pacing.
+  pub max_fps: u32,
+}
+
+impl Default for AnimationsConfig {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      duration_ms: 150,
+      easing: AnimationEasing::EaseOutCubic,
+      max_fps: 120,
+    }
+  }
+}
+
+/// Interpolation easing curve for smooth tiling animations.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnimationEasing {
+  Linear,
+  #[default]
+  EaseOutCubic,
+  EaseOutExpo,
+  Spring,
+}
+
+/// Named dropdown scratchpad window definition.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all(serialize = "camelCase"))]
+pub struct ScratchpadConfig {
+  /// Unique name referenced by `toggle-scratchpad` / `move-to-scratchpad`.
+  pub name: String,
+
+  /// Optional match criteria to claim an existing managed window.
+  #[serde(rename = "match", default)]
+  pub match_window: Vec<WindowMatchConfig>,
+
+  /// Optional shell command to launch if no matching window is open.
+  #[serde(default)]
+  pub command: Option<String>,
+
+  /// Optional floating width when shown (e.g. `'70%'` or `'1000px'`).
+  #[serde(default)]
+  pub width: Option<LengthValue>,
+
+  /// Optional floating height when shown (e.g. `'60%'` or `'650px'`).
+  #[serde(default)]
+  pub height: Option<LengthValue>,
+
+  /// Whether to center the scratchpad on the active workspace when shown.
+  #[serde(default = "default_bool::<true>")]
+  pub centered: bool,
+
+  /// Whether to show the scratchpad always on top while active.
+  #[serde(default = "default_bool::<true>")]
+  pub shown_on_top: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -74,6 +147,32 @@ impl Default for GapsConfig {
         LengthValue::from_px(0),
       ),
       single_window_outer_gap: None,
+    }
+  }
+}
+
+/// Partial per-workspace override for `GapsConfig`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all(serialize = "camelCase"))]
+pub struct GapsConfigOverride {
+  pub scale_with_dpi: Option<bool>,
+  pub inner_gap: Option<LengthValue>,
+  pub outer_gap: Option<RectDelta>,
+  pub single_window_outer_gap: Option<RectDelta>,
+}
+
+impl GapsConfigOverride {
+  /// Resolves this override on top of a base `GapsConfig`.
+  #[must_use]
+  pub fn resolve(&self, base: &GapsConfig) -> GapsConfig {
+    GapsConfig {
+      scale_with_dpi: self.scale_with_dpi.unwrap_or(base.scale_with_dpi),
+      inner_gap: self.inner_gap.clone().unwrap_or_else(|| base.inner_gap.clone()),
+      outer_gap: self.outer_gap.clone().unwrap_or_else(|| base.outer_gap.clone()),
+      single_window_outer_gap: self
+        .single_window_outer_gap
+        .clone()
+        .or_else(|| base.single_window_outer_gap.clone()),
     }
   }
 }
@@ -180,16 +279,52 @@ pub struct KeybindingConfig {
   pub commands: Vec<InvokeCommand>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+/// Automatic tiling layout strategy for new tiling windows.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TilingLayout {
+  /// Standard manual split direction (i3-style).
+  #[default]
+  Manual,
+
+  /// Automatically splits along the focused window's longer dimension
+  /// (Hyprland/bspwm dwindle spiral).
+  Dwindle,
+
+  /// Keeps slot 0 as the master pane and stacks additional windows in a
+  /// perpendicular secondary container.
+  MasterStack,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all(serialize = "camelCase"))]
 pub struct WindowBehaviorConfig {
   /// New windows are created in this state whenever possible.
   pub initial_state: InitialWindowState,
 
+  /// Automatic tiling layout strategy (`manual`, `dwindle`, or
+  /// `master_stack`).
+  pub layout: TilingLayout,
+
+  /// Proportion (`0.1..=0.9`) allocated to the master pane in
+  /// `master_stack` layout.
+  pub master_ratio: f32,
+
   /// Sets the default options for when a new window is created. This also
   /// changes the defaults for when the state change commands, like
   /// `set_floating`, are used without any flags.
   pub state_defaults: WindowStateDefaultsConfig,
+}
+
+impl Default for WindowBehaviorConfig {
+  fn default() -> Self {
+    Self {
+      initial_state: InitialWindowState::default(),
+      layout: TilingLayout::Manual,
+      master_ratio: 0.55,
+      state_defaults: WindowStateDefaultsConfig::default(),
+    }
+  }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -253,6 +388,52 @@ pub struct WindowEffectsConfig {
 
   /// Visual effects to apply to non-focused windows.
   pub other_windows: WindowEffectConfig,
+
+  /// Interactive translucent drop-zone preview shown while dragging a
+  /// tiling window.
+  pub drag_preview: DragPreviewConfig,
+}
+
+/// Visual styling for the interactive drag drop-zone preview overlay.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, rename_all(serialize = "camelCase"))]
+pub struct DragPreviewConfig {
+  /// Whether to render the drop-zone preview overlay during tiling drags.
+  pub enabled: bool,
+
+  /// Fill color of the preview zone (alpha channel controls translucency).
+  pub fill_color: Color,
+
+  /// Outline border color of the preview zone.
+  pub border_color: Color,
+
+  /// Outline border width in pixels.
+  pub border_width: u32,
+
+  /// Corner radius in pixels.
+  pub corner_radius: u32,
+}
+
+impl Default for DragPreviewConfig {
+  fn default() -> Self {
+    Self {
+      enabled: true,
+      fill_color: Color {
+        r: 141,
+        g: 188,
+        b: 255,
+        a: 56,
+      },
+      border_color: Color {
+        r: 141,
+        g: 188,
+        b: 255,
+        a: 220,
+      },
+      border_width: 2,
+      corner_radius: 10,
+    }
+  }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -284,7 +465,7 @@ pub struct WindowEffectConfig {
   pub transparency: TransparencyEffectConfig,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all(serialize = "camelCase"))]
 pub struct BorderEffectConfig {
   /// Whether to enable the effect.
@@ -299,6 +480,28 @@ pub struct BorderEffectConfig {
   /// Smart borders: hide the border when only a single tiling window is
   /// present on the workspace.
   pub hide_on_single_window: bool,
+
+  /// Render a custom layered overlay border instead of the native 1px
+  /// Windows 11 DWM border. Unlocks configurable thickness, corner radius,
+  /// gradients, Windows 10 support, and borderless app compatibility.
+  pub use_overlay: bool,
+
+  /// Border stroke thickness in pixels when `use_overlay` is enabled.
+  pub width_px: u32,
+
+  /// Corner radius in pixels when `use_overlay` is enabled.
+  pub corner_radius_px: u32,
+
+  /// Pixel offset relative to the window frame (positive expands outward,
+  /// negative insets) when `use_overlay` is enabled.
+  pub offset_px: i32,
+
+  /// Optional secondary color for a smooth 2-stop linear gradient border
+  /// when `use_overlay` is enabled.
+  pub gradient_color: Option<Color>,
+
+  /// Gradient angle in degrees when `gradient_color` is set.
+  pub gradient_angle_deg: f32,
 }
 
 impl Default for BorderEffectConfig {
@@ -313,6 +516,12 @@ impl Default for BorderEffectConfig {
       },
       floating_color: None,
       hide_on_single_window: false,
+      use_overlay: false,
+      width_px: 3,
+      corner_radius_px: 10,
+      offset_px: 0,
+      gradient_color: None,
+      gradient_angle_deg: 45.0,
     }
   }
 }
@@ -539,6 +748,22 @@ pub struct WorkspaceConfig {
 
   #[serde(default = "default_bool::<false>")]
   pub keep_alive: bool,
+
+  /// Optional per-workspace tiling layout override.
+  #[serde(default)]
+  pub layout: Option<TilingLayout>,
+
+  /// Optional per-workspace master pane ratio override (`master_stack`).
+  #[serde(default)]
+  pub master_ratio: Option<f32>,
+
+  /// Optional default tiling direction when activating this workspace.
+  #[serde(default)]
+  pub default_tiling_direction: Option<TilingDirection>,
+
+  /// Optional per-workspace gaps override.
+  #[serde(default)]
+  pub gaps: Option<GapsConfigOverride>,
 }
 
 /// Helper function for setting a default value for a boolean field.

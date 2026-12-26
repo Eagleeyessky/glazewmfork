@@ -75,6 +75,41 @@ impl Workspace {
     self.0.borrow_mut().gaps_config = gaps_config;
   }
 
+  /// Resolves the effective `GapsConfig` for this workspace, applying any
+  /// per-workspace `gaps` overrides on top of the global config.
+  #[must_use]
+  pub fn effective_gaps(&self, global_gaps: &GapsConfig) -> GapsConfig {
+    self
+      .0
+      .borrow()
+      .config
+      .gaps
+      .as_ref()
+      .map_or_else(|| global_gaps.clone(), |ov| ov.resolve(global_gaps))
+  }
+
+  /// Resolves the effective tiling layout for this workspace.
+  #[must_use]
+  pub fn effective_layout(
+    &self,
+    global_layout: wm_common::TilingLayout,
+  ) -> wm_common::TilingLayout {
+    self.0.borrow().config.layout.unwrap_or(global_layout)
+  }
+
+  /// Resolves the effective master ratio (`0.1..=0.9`) for `master_stack`
+  /// layouts.
+  #[must_use]
+  pub fn effective_master_ratio(&self, global_ratio: f32) -> f32 {
+    self
+      .0
+      .borrow()
+      .config
+      .master_ratio
+      .unwrap_or(global_ratio)
+      .clamp(0.1, 0.9)
+  }
+
   /// Effective outer gaps for this workspace.
   ///
   /// Uses `single_window_outer_gap` when the workspace has a single tiling

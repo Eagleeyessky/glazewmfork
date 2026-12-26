@@ -414,5 +414,66 @@ mod tests {
     assert!(!parsed.general.disable_window_transitions);
     assert!(!parsed.window_effects.focused_window.caption_color.enabled);
     assert!(!parsed.window_effects.focused_window.backdrop.enabled);
+    assert!(!parsed.animations.enabled);
+    assert!(parsed.window_effects.drag_preview.enabled);
+    assert_eq!(parsed.window_behavior.layout, wm_common::TilingLayout::Manual);
+    assert_eq!(parsed.scratchpads.len(), 0);
+  }
+
+  #[test]
+  fn sprint_c_config_fields_and_workspace_gap_overrides_parse() {
+    let yaml = r"
+animations:
+  enabled: true
+  duration_ms: 180
+  easing: 'spring'
+  max_fps: 120
+window_behavior:
+  layout: 'master_stack'
+  master_ratio: 0.62
+window_effects:
+  focused_window:
+    border:
+      enabled: true
+      use_overlay: true
+      width_px: 4
+      corner_radius_px: 10
+      offset_px: 1
+      color: '#8dbcff'
+      gradient_color: '#cba6f7'
+      gradient_angle_deg: 135.0
+workspaces:
+  - name: '1'
+    layout: 'dwindle'
+    default_tiling_direction: 'vertical'
+    gaps:
+      inner_gap: '8px'
+scratchpads:
+  - name: 'term'
+    command: 'wt'
+    width: '70%'
+    height: '60%'
+";
+    let parsed: ParsedConfig = serde_yaml::from_str(yaml).unwrap();
+    assert!(parsed.animations.enabled);
+    assert_eq!(parsed.animations.duration_ms, 180);
+    assert_eq!(parsed.animations.easing, wm_common::AnimationEasing::Spring);
+    assert_eq!(
+      parsed.window_behavior.layout,
+      wm_common::TilingLayout::MasterStack
+    );
+    assert!(parsed.window_effects.focused_window.border.use_overlay);
+    assert_eq!(parsed.window_effects.focused_window.border.width_px, 4);
+    assert!(parsed.window_effects.focused_window.border.gradient_color.is_some());
+    assert_eq!(parsed.scratchpads.len(), 1);
+    assert_eq!(parsed.scratchpads[0].name, "term");
+
+    let resolved_gaps = parsed.workspaces[0]
+      .gaps
+      .as_ref()
+      .unwrap()
+      .resolve(&parsed.gaps);
+    assert_eq!(resolved_gaps.inner_gap.amount, 8.0);
+    assert_eq!(resolved_gaps.outer_gap, parsed.gaps.outer_gap);
   }
 }

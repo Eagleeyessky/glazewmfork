@@ -1,4 +1,7 @@
-use std::time::Instant;
+use std::{
+  collections::{HashMap, HashSet},
+  time::Instant,
+};
 
 use anyhow::Context;
 use tokio::sync::mpsc::{self};
@@ -10,7 +13,8 @@ use wm_platform::{
   BackdropStyle, CornerStyle, NativeWindowWindowsExt, OpacityValue,
 };
 use wm_platform::{
-  Direction, Dispatcher, Display, NativeWindow, Point, Rect,
+  Direction, Dispatcher, Display, NativeWindow, OverlayWindow, Point, Rect,
+  WindowId,
 };
 
 use crate::{
@@ -29,6 +33,16 @@ use crate::{
   user_config::UserConfig,
 };
 
+/// Per-window visual effect overrides set via explicit commands
+/// (`set-title-bar-visibility`, `set-transparency`), persisted across
+/// focus changes until the window is unmanaged or ignored.
+#[derive(Clone, Debug, Default)]
+pub struct WindowEffectOverrides {
+  pub title_bar_visible: Option<bool>,
+  #[cfg(target_os = "windows")]
+  pub transparency: Option<OpacityValue>,
+}
+
 pub struct WmState {
   /// Root node of the container tree. Monitors are the children of the
   /// root node, followed by workspaces, then split containers/windows.
@@ -37,6 +51,27 @@ pub struct WmState {
   pub dispatcher: Dispatcher,
 
   pub pending_sync: PendingSync,
+
+  /// Click-through layered overlay used for custom focus borders (Win10 +
+  /// Win11, configurable width/radius/offset/gradient).
+  pub border_overlay: OverlayWindow,
+
+  /// Click-through topmost layered overlay used to preview tiling drop
+  /// zones during interactive window drags.
+  pub drag_preview_overlay: OverlayWindow,
+
+  /// Last committed screen rect per native window handle, used as the
+  /// starting frame for smooth tiling animations.
+  pub last_rendered_rects: HashMap<WindowId, Rect>,
+
+  /// Named dropdown scratchpad bindings (`scratchpad_name -> container_id`).
+  pub scratchpads: HashMap<String, Uuid>,
+
+  /// Container IDs of scratchpad windows that are currently hidden.
+  pub hidden_scratchpads: HashSet<Uuid>,
+
+  /// Per-window visual effect overrides preserved across focus changes.
+  pub window_effect_overrides: HashMap<WindowId, WindowEffectOverrides>,
 
   /// Name of the most recently focused workspace.
   ///
@@ -85,10 +120,19 @@ impl WmState {
     event_tx: mpsc::UnboundedSender<WmEvent>,
     exit_tx: mpsc::UnboundedSender<()>,
   ) -> Self {
+    let border_overlay = OverlayWindow::new(false, dispatcher.clone());
+    let drag_preview_overlay = OverlayWindow::new(true, dispatcher.clone());
+
     Self {
       root_container: RootContainer::new(),
       dispatcher,
       pending_sync: PendingSync::default(),
+      border_overlay,
+      drag_preview_overlay,
+      last_rendered_rects: HashMap::new(),
+      scratchpads: HashMap::new(),
+      hidden_scratchpads: HashSet::new(),
+      window_effect_overrides: HashMap::new(),
       prev_effects_window: None,
       recent_workspace_name: None,
       unmanaged_or_minimized_timestamp: None,
@@ -685,6 +729,9 @@ impl WmState {
 
 impl Drop for WmState {
   fn drop(&mut self) {
+    self.border_overlay.hide();
+    self.drag_preview_overlay.hide();
+
     let managed_windows = self.windows();
 
     for window in &managed_windows {

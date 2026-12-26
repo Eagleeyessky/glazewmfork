@@ -34,6 +34,8 @@ pub fn handle_window_moved_or_resized_end(
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
+  state.drag_preview_overlay.hide();
+
   let Some(active_drag) = window.active_drag() else {
     return Ok(());
   };
@@ -245,7 +247,12 @@ fn drop_as_tiling_window(
   if should_split {
     let split_container = SplitContainer::new(
       tiling_direction.inverse(),
-      config.value.gaps.clone(),
+      target_parent
+        .workspace()
+        .map_or_else(
+          || config.value.gaps.clone(),
+          |ws| ws.effective_gaps(&config.value.gaps),
+        ),
     );
 
     wrap_in_split_container(
@@ -282,6 +289,105 @@ fn drop_as_tiling_window(
   state.pending_sync.queue_container_to_redraw(target_parent);
 
   Ok(moved_window)
+}
+
+/// Computes the screen rectangle where a dragged tiling window would land
+/// if dropped at `mouse_pos`, for rendering the live drop-zone preview
+/// overlay.
+pub(crate) fn compute_drop_preview_rect(
+  dragged_window: &WindowContainer,
+  mouse_pos: &Point,
+  state: &WmState,
+) -> Option<Rect> {
+  let mouse_workspace = state
+    .monitor_at_point(mouse_pos)
+    .and_then(|monitor| monitor.displayed_workspace())
+    .or_else(|| dragged_window.workspace())?;
+
+  let containers_at_pos = state
+    .containers_at_point(&mouse_workspace.clone().into(), mouse_pos)
+    .into_iter()
+    .filter(|container| container.id() != dragged_window.id());
+
+  let target_parent: DirectionContainer = containers_at_pos
+    .filter_map(|container| container.as_direction_container().ok())
+    .fold(mouse_workspace.into(), |acc, container| {
+      if container.ancestors().count() > acc.ancestors().count() {
+        container
+      } else {
+        acc
+      }
+    });
+
+  if target_parent.tiling_children().count() == 0 {
+    return target_parent.to_rect().ok();
+  }
+
+  let nearest_container = target_parent
+    .children()
+    .into_iter()
+    .filter_map(|container| container.as_tiling_container().ok())
+    .fold(None, |acc: Option<TilingContainer>, container| {
+      let Ok(rect) = container.to_rect() else {
+        return acc;
+      };
+      match acc {
+        Some(prev) => {
+          let prev_dist = prev
+            .to_rect()
+            .map_or(f32::MAX, |r| r.distance_to_point(mouse_pos));
+          if prev_dist < rect.distance_to_point(mouse_pos) {
+            Some(prev)
+          } else {
+            Some(container)
+          }
+        }
+        None => Some(container),
+      }
+    })?;
+
+  let nearest_rect = nearest_container.to_rect().ok()?;
+  Some(drop_preview_half_rect(
+    &nearest_rect,
+    &drop_position(mouse_pos, &nearest_rect),
+  ))
+}
+
+/// Computes the half-rect preview overlay inside `target_rect` for a
+/// resolved `DropPosition`.
+fn drop_preview_half_rect(
+  target_rect: &Rect,
+  position: &DropPosition,
+) -> Rect {
+  let half_w = target_rect.width() / 2;
+  let half_h = target_rect.height() / 2;
+
+  match position {
+    DropPosition::Left => Rect {
+      left: target_rect.left,
+      top: target_rect.top,
+      right: target_rect.left + half_w,
+      bottom: target_rect.bottom,
+    },
+    DropPosition::Right => Rect {
+      left: target_rect.right - half_w,
+      top: target_rect.top,
+      right: target_rect.right,
+      bottom: target_rect.bottom,
+    },
+    DropPosition::Top => Rect {
+      left: target_rect.left,
+      top: target_rect.top,
+      right: target_rect.right,
+      bottom: target_rect.top + half_h,
+    },
+    DropPosition::Bottom => Rect {
+      left: target_rect.left,
+      top: target_rect.bottom - half_h,
+      right: target_rect.right,
+      bottom: target_rect.bottom,
+    },
+  }
 }
 
 /// Represents where the window was dropped over another.
@@ -340,6 +446,27 @@ mod tests {
     assert_eq!(
       drop_position(&Point { x: 1850, y: 200 }, &rect),
       DropPosition::Right
+    );
+  }
+
+  #[test]
+  fn drop_preview_half_rect_splits_all_four_edges() {
+    let target = Rect::from_xy(100, 50, 800, 600);
+    assert_eq!(
+      drop_preview_half_rect(&target, &DropPosition::Left),
+      Rect::from_xy(100, 50, 400, 600)
+    );
+    assert_eq!(
+      drop_preview_half_rect(&target, &DropPosition::Right),
+      Rect::from_xy(500, 50, 400, 600)
+    );
+    assert_eq!(
+      drop_preview_half_rect(&target, &DropPosition::Top),
+      Rect::from_xy(100, 50, 800, 300)
+    );
+    assert_eq!(
+      drop_preview_half_rect(&target, &DropPosition::Bottom),
+      Rect::from_xy(100, 350, 800, 300)
     );
   }
 }

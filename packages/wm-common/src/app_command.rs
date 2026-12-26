@@ -115,6 +115,8 @@ impl Verbosity {
 pub enum QueryCommand {
   /// Outputs metadata about the application (e.g. version number).
   AppMetadata,
+  /// Outputs the active user configuration and its file path.
+  Config,
   /// Outputs the active binding modes.
   BindingModes,
   /// Outputs the focused container (either a window or an empty
@@ -146,7 +148,9 @@ pub enum SubscribableEvent {
   TilingDirectionChanged,
   UserConfigChanged,
   WindowManaged,
+  WindowTitleChanged,
   WindowUnmanaged,
+  WindowUpdated,
   WorkspaceActivated,
   WorkspaceDeactivated,
   WorkspaceUpdated,
@@ -167,8 +171,27 @@ pub enum InvokeCommand {
     #[clap(long)]
     direction: Direction,
   },
+  /// Moves the focused window into a named scratchpad and hides it.
+  MoveToScratchpad {
+    #[clap(long)]
+    name: String,
+  },
   Position(InvokePositionCommand),
+  /// Promotes the focused tiling window to the master slot of its
+  /// workspace.
+  PromoteMaster,
   Resize(InvokeResizeCommand),
+  /// Swaps the focused tiling window with the adjacent tiling window in
+  /// the given direction.
+  SwapWindow {
+    #[clap(long)]
+    direction: Direction,
+  },
+  /// Toggles visibility of a named dropdown scratchpad window.
+  ToggleScratchpad {
+    #[clap(long)]
+    name: String,
+  },
   UpdateWorkspaceConfig {
     #[clap(long, allow_hyphen_values = true)]
     workspace: Option<String>,

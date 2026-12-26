@@ -51,17 +51,27 @@ pub fn activate_workspace(
 
   let monitor_rect = target_monitor.to_rect()?;
 
-  let tiling_direction = if monitor_rect.height() > monitor_rect.width() {
-    TilingDirection::Vertical
-  } else {
-    TilingDirection::Horizontal
-  };
+  let tiling_direction = workspace_config
+    .default_tiling_direction
+    .clone()
+    .unwrap_or_else(|| {
+      if monitor_rect.height() > monitor_rect.width() {
+        TilingDirection::Vertical
+      } else {
+        TilingDirection::Horizontal
+      }
+    });
 
-  let workspace = Workspace::new(
-    workspace_config.clone(),
-    config.value.gaps.clone(),
-    tiling_direction,
-  );
+  let effective_gaps = workspace_config
+    .gaps
+    .as_ref()
+    .map_or_else(
+      || config.value.gaps.clone(),
+      |ov| ov.resolve(&config.value.gaps),
+    );
+
+  let workspace =
+    Workspace::new(workspace_config.clone(), effective_gaps, tiling_direction);
 
   // Attach the created workspace to the specified monitor.
   attach_container(

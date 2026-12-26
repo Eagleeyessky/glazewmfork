@@ -1,6 +1,6 @@
 use anyhow::Context;
 use tracing::{info, warn};
-use wm_common::WindowState;
+use wm_common::{WindowState, WmEvent};
 
 use crate::{
   commands::container::{
@@ -29,10 +29,18 @@ pub fn update_window_state(
 
   info!("Updating window state: {:?}.", target_state);
 
-  match target_state {
+  let updated = match target_state {
     WindowState::Tiling => set_tiling(&window, state, config),
     _ => set_non_tiling(window, target_state, state),
+  }?;
+
+  if let Ok(dto) = updated.to_dto() {
+    state.emit_event(WmEvent::WindowUpdated {
+      updated_window: dto,
+    });
   }
+
+  Ok(updated)
 }
 
 /// Updates the state of a window to be `WindowState::Tiling`.
@@ -82,7 +90,8 @@ fn set_tiling(
     // Default to inserting at the end of the workspace.
     .unwrap_or((workspace.clone().into(), workspace.child_count()));
 
-  let tiling_window = window.to_tiling(config.value.gaps.clone());
+  let tiling_window =
+    window.to_tiling(workspace.effective_gaps(&config.value.gaps));
 
   // Replace the original window with the created tiling window.
   replace_container(

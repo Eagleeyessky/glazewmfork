@@ -10,6 +10,7 @@ mod keyboard_hook;
 mod mouse_listener;
 mod native_window;
 mod notification_center;
+mod overlay_window;
 mod single_instance;
 mod window_listener;
 
@@ -24,5 +25,6 @@ pub(crate) use keyboard_hook::*;
 pub(crate) use mouse_listener::*;
 pub(crate) use native_window::*;
 pub(crate) use notification_center::*;
+pub(crate) use overlay_window::*;
 pub(crate) use single_instance::*;
 pub(crate) use window_listener::*;

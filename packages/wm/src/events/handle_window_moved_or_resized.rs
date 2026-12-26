@@ -7,14 +7,16 @@ use wm_common::{
 use wm_platform::NativeWindowWindowsExt;
 #[cfg(target_os = "macos")]
 use wm_platform::{LengthValue, MouseButton, RectDelta};
-use wm_platform::{NativeWindow, Rect};
+use wm_platform::{NativeWindow, OverlayStyle, Rect};
 
 use crate::{
   commands::{
     container::{flatten_split_container, move_container_within_tree},
     window::update_window_state,
   },
-  events::handle_window_moved_or_resized_end,
+  events::{
+    compute_drop_preview_rect, handle_window_moved_or_resized_end,
+  },
   models::{Monitor, NonTilingWindow, WindowContainer},
   traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
@@ -504,6 +506,36 @@ fn update_drag_state(
             .queue_containers_to_redraw(window.tiling_siblings());
         }
       }
+    }
+  }
+
+  // Update interactive drop-zone preview overlay while dragging a tiling
+  // window.
+  let preview_cfg = &config.value.window_effects.drag_preview;
+  if is_move
+    && !active_drag.is_from_floating
+    && matches!(window.state(), WindowState::Floating(_))
+    && preview_cfg.enabled
+  {
+    state.border_overlay.hide();
+
+    if let Some(preview_rect) = state
+      .dispatcher
+      .cursor_position()
+      .ok()
+      .and_then(|pos| compute_drop_preview_rect(window, &pos, state))
+    {
+      let style = OverlayStyle {
+        fill_color: Some(preview_cfg.fill_color.clone()),
+        border_color: preview_cfg.border_color.clone(),
+        gradient_color: None,
+        gradient_angle_deg: 0.0,
+        border_width: preview_cfg.border_width,
+        corner_radius: preview_cfg.corner_radius,
+      };
+      state.drag_preview_overlay.show(&preview_rect, &style, None);
+    } else {
+      state.drag_preview_overlay.hide();
     }
   }
 

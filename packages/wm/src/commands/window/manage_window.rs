@@ -1,18 +1,26 @@
 use anyhow::Context;
 use tracing::info;
-use wm_common::{try_warn, WindowRuleEvent, WindowState, WmEvent};
+use wm_common::{
+  try_warn, TilingDirection, TilingLayout, WindowRuleEvent, WindowState,
+  WmEvent,
+};
 use wm_platform::{NativeWindow, RectDelta};
 
 use crate::{
   commands::{
-    container::{attach_container, set_focused_descendant},
+    container::{
+      attach_container, set_focused_descendant, wrap_in_split_container,
+    },
     window::run_window_rules,
   },
   models::{
     Container, Monitor, NativeWindowProperties, NonTilingWindow,
-    TilingWindow, WindowContainer,
+    SplitContainer, TilingContainer, TilingWindow, WindowContainer,
   },
-  traits::{CommonGetters, PositionGetters, WindowGetters},
+  traits::{
+    CommonGetters, PositionGetters, TilingDirectionGetters,
+    TilingSizeGetters, WindowGetters,
+  },
   user_config::UserConfig,
   wm_state::WmState,
 };
@@ -72,13 +80,21 @@ pub fn manage_window(
     );
 
     // Sibling containers need to be redrawn if the window is tiling.
-    state.pending_sync.queue_container_to_redraw(
-      if window.state() == WindowState::Tiling {
+    let container_to_redraw = if window.state() == WindowState::Tiling {
+      let workspace = window.workspace().context("No workspace.")?;
+      if workspace.effective_layout(config.value.window_behavior.layout)
+        == TilingLayout::Manual
+      {
         window.parent().context("No parent.")?
       } else {
-        window.into()
-      },
-    );
+        workspace.into()
+      }
+    } else {
+      window.into()
+    };
+    state
+      .pending_sync
+      .queue_container_to_redraw(container_to_redraw);
   }
 
   Ok(())
@@ -165,19 +181,20 @@ fn create_window(
     .displayed_workspace()
     .context("No nearest workspace.")?;
 
-  let gaps_config = config.value.gaps.clone();
   let window_state =
     window_state_to_create(&native_properties, &nearest_monitor, config)?;
 
   // Attach the new window as the first child of the target parent (if
-  // provided), otherwise, add as a sibling of the focused container.
+  // provided), otherwise, compute insertion target according to the
+  // workspace's active autotiling layout.
   let (target_parent, target_index) = match target_parent {
     Some(parent) => (parent, 0),
-    None => insertion_target(&window_state, state)?,
+    None => insertion_target(&window_state, state, config)?,
   };
 
   let target_workspace =
     target_parent.workspace().context("No target workspace.")?;
+  let gaps_config = target_workspace.effective_gaps(&config.value.gaps);
 
   let prefers_centered = config
     .value
@@ -248,6 +265,22 @@ fn create_window(
     Some(target_index),
   )?;
 
+  // Enforce configured master ratio when a master/stack split is active.
+  if window_container.state() == WindowState::Tiling
+    && target_workspace
+      .effective_layout(config.value.window_behavior.layout)
+      == TilingLayout::MasterStack
+  {
+    let tiling_children: Vec<TilingContainer> =
+      target_workspace.tiling_children().collect();
+    if tiling_children.len() == 2 {
+      let ratio = target_workspace
+        .effective_master_ratio(config.value.window_behavior.master_ratio);
+      tiling_children[0].set_tiling_size(ratio);
+      tiling_children[1].set_tiling_size(1.0 - ratio);
+    }
+  }
+
   // The OS might spawn the window on a different monitor to the target
   // parent, so adjustments might need to be made because of DPI.
   if nearest_monitor
@@ -313,15 +346,18 @@ fn window_state_to_create(
 /// Rules:
 /// - For non-tiling windows: Always append to the workspace.
 /// - For tiling windows:
-///   1. Try to insert after the focused tiling window if one exists.
-///   2. If a non-tiling window is focused, try to insert after the first
-///      tiling window found.
-///   3. If no tiling windows exist, append to the workspace.
+///   - `TilingLayout::Manual`: Insert after the focused tiling window (or
+///     first tiling window in focus order), or append to the workspace.
+///   - `TilingLayout::Dwindle`: Split the focused tiling window along its
+///     longer axis (creating a nested split container when needed).
+///   - `TilingLayout::MasterStack`: Keep the first pane as master and
+///     place additional windows into a perpendicular stack split at index 1.
 ///
 /// Returns tuple of (parent container, insertion index).
 fn insertion_target(
   window_state: &WindowState,
   state: &WmState,
+  config: &UserConfig,
 ) -> anyhow::Result<(Container, usize)> {
   let focused_container =
     state.focused_container().context("No focused container.")?;
@@ -329,21 +365,46 @@ fn insertion_target(
   let focused_workspace =
     focused_container.workspace().context("No workspace.")?;
 
-  // For tiling windows, try to find a suitable tiling window to insert
-  // next to.
   if *window_state == WindowState::Tiling {
-    let sibling = match focused_container {
-      Container::TilingWindow(_) => Some(focused_container),
-      _ => focused_workspace
-        .descendant_focus_order()
-        .find(Container::is_tiling_window),
-    };
+    let layout =
+      focused_workspace.effective_layout(config.value.window_behavior.layout);
+    let effective_gaps =
+      focused_workspace.effective_gaps(&config.value.gaps);
 
-    if let Some(sibling) = sibling {
-      return Ok((
-        sibling.parent().context("No parent.")?,
-        sibling.index() + 1,
-      ));
+    match layout {
+      TilingLayout::MasterStack => {
+        return master_stack_insertion_target(
+          &focused_workspace,
+          &effective_gaps,
+        );
+      }
+      TilingLayout::Dwindle => {
+        let sibling = match focused_container {
+          Container::TilingWindow(_) => Some(focused_container),
+          _ => focused_workspace
+            .descendant_focus_order()
+            .find(Container::is_tiling_window),
+        };
+
+        if let Some(sibling) = sibling {
+          return dwindle_insertion_target(&sibling, &effective_gaps);
+        }
+      }
+      TilingLayout::Manual => {
+        let sibling = match focused_container {
+          Container::TilingWindow(_) => Some(focused_container),
+          _ => focused_workspace
+            .descendant_focus_order()
+            .find(Container::is_tiling_window),
+        };
+
+        if let Some(sibling) = sibling {
+          return Ok((
+            sibling.parent().context("No parent.")?,
+            sibling.index() + 1,
+          ));
+        }
+      }
     }
   }
 
@@ -352,4 +413,126 @@ fn insertion_target(
     focused_workspace.clone().into(),
     focused_workspace.child_count(),
   ))
+}
+
+/// Computes the insertion parent & index for `TilingLayout::Dwindle`,
+/// wrapping `sibling` in a perpendicular `SplitContainer` when its longer
+/// axis differs from its parent's tiling direction.
+fn dwindle_insertion_target(
+  sibling: &Container,
+  effective_gaps: &wm_common::GapsConfig,
+) -> anyhow::Result<(Container, usize)> {
+  let parent = sibling.parent().context("No parent.")?;
+  let sibling_rect = sibling.to_rect()?;
+  let preferred_dir = if sibling_rect.width() >= sibling_rect.height() {
+    TilingDirection::Horizontal
+  } else {
+    TilingDirection::Vertical
+  };
+
+  if let Ok(dir_parent) = parent.as_direction_container() {
+    if dir_parent.tiling_direction() != preferred_dir {
+      if dir_parent.is_workspace() && dir_parent.tiling_children().count() == 1
+      {
+        dir_parent.set_tiling_direction(preferred_dir);
+        return Ok((parent, sibling.index() + 1));
+      }
+
+      if let Ok(tiling_sibling) = sibling.as_tiling_container() {
+        let split =
+          SplitContainer::new(preferred_dir, effective_gaps.clone());
+        wrap_in_split_container(&split, &parent, &[tiling_sibling])?;
+        return Ok((split.into(), 1));
+      }
+    }
+  }
+
+  Ok((parent, sibling.index() + 1))
+}
+
+/// Computes the insertion parent & index for `TilingLayout::MasterStack`.
+fn master_stack_insertion_target(
+  workspace: &crate::models::Workspace,
+  effective_gaps: &wm_common::GapsConfig,
+) -> anyhow::Result<(Container, usize)> {
+  let tiling_children: Vec<TilingContainer> =
+    workspace.tiling_children().collect();
+
+  match tiling_children.as_slice() {
+    [] => Ok((workspace.clone().into(), workspace.child_count())),
+    [master] => Ok((workspace.clone().into(), master.index() + 1)),
+    [_, stack_slot, ..] => {
+      if let Some(stack_split) = stack_slot.as_split() {
+        Ok((stack_split.clone().into(), stack_split.child_count()))
+      } else {
+        let stack_dir = workspace.tiling_direction().inverse();
+        let split = SplitContainer::new(stack_dir, effective_gaps.clone());
+        wrap_in_split_container(
+          &split,
+          &workspace.clone().into(),
+          std::slice::from_ref(stack_slot),
+        )?;
+        Ok((split.into(), 1))
+      }
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use wm_common::GapsConfig;
+
+  use super::*;
+  use crate::models::{Monitor, Workspace};
+
+  #[test]
+  fn dwindle_splits_longer_axis_into_nested_split_container() {
+    // 1920x1080 workspace horizontally tiled with two tall panes (960x1080 each).
+    let w1 = TilingWindow::mock().tiling_size(0.5).call();
+    let w2 = TilingWindow::mock().tiling_size(0.5).call();
+
+    let ws = Workspace::mock()
+      .tiling_direction(TilingDirection::Horizontal)
+      .tiling_containers(vec![w1.clone().into(), w2.clone().into()])
+      .call();
+    let _monitor = Monitor::mock()
+      .working_area(wm_platform::Rect::from_xy(0, 0, 1920, 1080))
+      .workspaces(vec![ws.clone()])
+      .call();
+
+    // `w2` is 960w x 1080h (taller than wide), so dwindle should wrap `w2`
+    // in a vertical split container!
+    let (parent, idx) =
+      dwindle_insertion_target(&w2.clone().into(), &GapsConfig::default())
+        .unwrap();
+
+    let split = parent.as_split().expect("expected nested split container");
+    assert_eq!(split.tiling_direction(), TilingDirection::Vertical);
+    assert_eq!(idx, 1);
+    assert_eq!(split.children()[0].id(), w2.id());
+  }
+
+  #[test]
+  fn master_stack_places_third_window_into_perpendicular_stack_split() {
+    let master = TilingWindow::mock().tiling_size(0.55).call();
+    let stack1 = TilingWindow::mock().tiling_size(0.45).call();
+
+    let ws = Workspace::mock()
+      .tiling_direction(TilingDirection::Horizontal)
+      .tiling_containers(vec![master.clone().into(), stack1.clone().into()])
+      .call();
+    let _monitor = Monitor::mock().workspaces(vec![ws.clone()]).call();
+
+    // Third window should wrap `stack1` in a vertical split container at
+    // workspace index 1.
+    let (parent, idx) =
+      master_stack_insertion_target(&ws, &GapsConfig::default()).unwrap();
+
+    let split = parent.as_split().expect("expected stack split container");
+    assert_eq!(split.tiling_direction(), TilingDirection::Vertical);
+    assert_eq!(idx, 1);
+    assert_eq!(ws.children()[0].id(), master.id());
+    assert_eq!(ws.children()[1].id(), split.id());
+    assert_eq!(split.children()[0].id(), stack1.id());
+  }
 }

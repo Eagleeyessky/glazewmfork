@@ -40,6 +40,13 @@ pub fn ignore_window(
     let _ = native.set_taskbar_visibility(true);
   }
 
+  let window_id = window.id();
+  let native_id = window.native().id();
+  state.last_rendered_rects.remove(&native_id);
+  state.window_effect_overrides.remove(&native_id);
+  state.hidden_scratchpads.remove(&window_id);
+  state.scratchpads.retain(|_, id| *id != window_id);
+
   state.ignored_windows.push(window.native().clone());
   detach_container(window.clone().into())?;
 

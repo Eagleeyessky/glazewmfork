@@ -79,7 +79,7 @@ fn floating_focus_target(
 
 /// Gets a focus target within the current workspace. Traverse upwards from
 /// the origin container to find an adjacent container that can be focused.
-fn tiling_focus_target(
+pub(crate) fn tiling_focus_target(
   origin_container: &Container,
   direction: &Direction,
 ) -> anyhow::Result<Option<Container>> {
@@ -133,7 +133,7 @@ fn tiling_focus_target(
 /// This will descend into the workspace in the given direction, and will
 /// always return a tiling container. This makes it different from the
 /// `focus_workspace` command with `FocusWorkspaceTarget::Direction`.
-fn workspace_focus_target(
+pub(crate) fn workspace_focus_target(
   origin_container: &Container,
   direction: &Direction,
   state: &WmState,

@@ -10,13 +10,14 @@ use uuid::Uuid;
 #[cfg(target_os = "windows")]
 use wm_common::WindowEffectConfig;
 use wm_common::{
-  CursorJumpTrigger, DisplayState, HideCorner, HideMethod, UniqueExt,
-  WindowState, WmEvent,
+  AnimationEasing, CursorJumpTrigger, DisplayState, HideCorner,
+  HideMethod, UniqueExt, WindowState, WmEvent,
 };
 #[cfg(target_os = "windows")]
 use wm_platform::{
-  defer_window_positions, BackdropStyle, Color, CornerStyle,
-  NativeWindowWindowsExt, OpacityValue, SET_WINDOW_POS_FLAGS,
+  defer_window_positions, dwm_flush, BackdropStyle, Color, CornerStyle,
+  NativeWindowWindowsExt, OpacityValue, OverlayStyle,
+  SET_WINDOW_POS_FLAGS,
 };
 use wm_platform::{Rect, WindowZOrder};
 
@@ -26,6 +27,57 @@ use crate::{
   user_config::UserConfig,
   wm_state::WmState,
 };
+
+/// Monotonic generation counter for canceling in-flight tiling animations
+/// whenever a newer redraw supersedes them.
+#[cfg(target_os = "windows")]
+static ANIMATION_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Evaluates an animation easing curve for normalized time `t` in `[0, 1]`.
+pub(crate) fn evaluate_easing(t: f32, easing: AnimationEasing) -> f32 {
+  let t = t.clamp(0.0, 1.0);
+  if t <= 0.0 {
+    return 0.0;
+  }
+  if t >= 1.0 {
+    return 1.0;
+  }
+
+  match easing {
+    AnimationEasing::Linear => t,
+    AnimationEasing::EaseOutCubic => 1.0 - (1.0 - t).powi(3),
+    AnimationEasing::EaseOutExpo => 1.0 - 2.0_f32.powf(-10.0 * t),
+    AnimationEasing::Spring => {
+      // Lightly underdamped spring curve normalized to hit 1.0 cleanly at
+      // t = 1.0 with a subtle, crisp overshoot (~2%).
+      let decay = (-7.5 * t).exp();
+      let raw = 1.0 - decay * (t * 8.5).cos();
+      let end_val = 1.0 - (-7.5_f32).exp() * (8.5_f32).cos();
+      (raw / end_val).clamp(0.0, 1.05)
+    }
+  }
+}
+
+/// Linearly interpolates between two screen rectangles using easing factor
+/// `factor`.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+pub(crate) fn interpolate_rect(from: &Rect, to: &Rect, factor: f32) -> Rect {
+  let lerp = |a: i32, b: i32| -> i32 {
+    (a as f32 + (b - a) as f32 * factor).round() as i32
+  };
+
+  let left = lerp(from.left, to.left);
+  let top = lerp(from.top, to.top);
+  let right = lerp(from.right, to.right).max(left + 1);
+  let bottom = lerp(from.bottom, to.bottom).max(top + 1);
+
+  Rect {
+    left,
+    top,
+    right,
+    bottom,
+  }
+}
 
 /// Shared border generation registry so delayed border re-applications
 /// cancel cleanly when superseded by a newer focus or state change.
@@ -71,9 +123,10 @@ pub fn platform_sync(
     sync_focus(&focused_container, state)?;
   }
 
-  if !state.pending_sync.containers_to_redraw().is_empty()
-    || !state.pending_sync.workspaces_to_reorder().is_empty()
-  {
+  let did_redraw = !state.pending_sync.containers_to_redraw().is_empty()
+    || !state.pending_sync.workspaces_to_reorder().is_empty();
+
+  if did_redraw {
     redraw_containers(&focused_container, state, config)?;
   }
 
@@ -83,6 +136,12 @@ pub fn platform_sync(
     jump_cursor(focused_container.clone(), state, config)?;
   }
 
+  let active_focused_window = if state.is_focus_synced {
+    focused_container.as_window_container().ok()
+  } else {
+    None
+  };
+
   if state.pending_sync.needs_focused_effect_update()
     || state.pending_sync.needs_all_effects_update()
   {
@@ -91,15 +150,6 @@ pub fn platform_sync(
     // Keep reference to the previous window that had focus effects
     // applied.
     let prev_effects_window = state.prev_effects_window.clone();
-
-    // Only apply focused visual effects when OS focus actually matches the
-    // WM's focused container (avoids painting focused borders on a managed
-    // window while an ignored window has focus).
-    let active_focused_window = if state.is_focus_synced {
-      focused_container.as_window_container().ok()
-    } else {
-      None
-    };
 
     if let Some(window) = &active_focused_window {
       apply_window_effects(window, true, apply_all, state, config);
@@ -124,6 +174,17 @@ pub fn platform_sync(
     for window in unfocused_windows {
       apply_window_effects(&window, false, apply_all, state, config);
     }
+  }
+
+  // Keep the custom layered focus border overlay synchronized whenever
+  // focus, effects, or window geometry changed.
+  #[cfg(target_os = "windows")]
+  if did_redraw
+    || state.pending_sync.needs_focused_effect_update()
+    || state.pending_sync.needs_all_effects_update()
+    || state.pending_sync.needs_focus_update()
+  {
+    sync_border_overlay(active_focused_window.as_ref(), state, config);
   }
 
   state.pending_sync.clear();
@@ -306,6 +367,13 @@ fn redraw_containers(
 
   for window in windows_to_update {
     let window_id = window.id();
+
+    // Never unhide or reposition a scratchpad window while it is tucked
+    // away.
+    if state.hidden_scratchpads.contains(&window_id) {
+      continue;
+    }
+
     let should_bring_to_front = bring_to_front_ids.contains(&window_id);
     let should_redraw = redraw_ids.contains(&window_id);
 
@@ -453,52 +521,189 @@ fn redraw_containers(
   // DWM batch via `BeginDeferWindowPos`/`DeferWindowPos`/`EndDeferWindowPos`.
   #[cfg(target_os = "windows")]
   if !deferred_entries.is_empty() {
-    commit_deferred_window_positions(&deferred_entries, config);
+    commit_deferred_window_positions(&deferred_entries, state, config);
   }
 
   Ok(())
 }
 
 /// Commits batched Win32 window position updates, handles cross-DPI second
-/// passes, and applies visibility transitions (showing incoming windows
-/// before hiding outgoing windows).
+/// passes, runs optional DWM-paced smooth animations, and applies visibility
+/// transitions (showing incoming windows before hiding outgoing windows).
 #[cfg(target_os = "windows")]
+#[allow(clippy::too_many_lines)]
 fn commit_deferred_window_positions(
   entries: &[DeferredPosEntry],
+  state: &mut WmState,
   config: &UserConfig,
 ) {
-  let natives: Vec<wm_platform::NativeWindow> =
-    entries.iter().map(|e| e.window.native().clone()).collect();
-
-  let batch: Vec<_> = entries
-    .iter()
-    .zip(&natives)
-    .map(|(entry, native)| {
-      (native, &entry.z_order, &entry.rect, entry.flags)
-    })
-    .collect();
-
-  if let Err(err) = defer_window_positions(&batch) {
-    tracing::warn!("Batched defer_window_positions failed: {}", err);
+  struct AnimTrack {
+    native: wm_platform::NativeWindow,
+    z_order: WindowZOrder,
+    from: Rect,
+    to: Rect,
+    flags: SET_WINDOW_POS_FLAGS,
   }
 
-  // Second pass only for windows that actually crossed DPI boundaries,
-  // then immediately clear `has_pending_dpi_adjustment` so future redraws
-  // don't pay for redundant double `SetWindowPos` calls.
-  let dpi_batch: Vec<_> = entries
-    .iter()
-    .zip(&natives)
-    .filter(|(entry, _)| entry.needs_dpi_second_pass)
-    .map(|(entry, native)| {
-      entry.window.set_has_pending_dpi_adjustment(false);
-      (native, &entry.z_order, &entry.rect, entry.flags)
-    })
-    .collect();
+  let anim_cfg = &config.value.animations;
+  let anim_enabled = anim_cfg.enabled && anim_cfg.duration_ms > 0;
+  let gen = ANIMATION_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
 
-  if !dpi_batch.is_empty() {
-    if let Err(err) = defer_window_positions(&dpi_batch) {
-      tracing::warn!("Batched DPI second pass failed: {}", err);
+  let mut immediate_indices: Vec<usize> = Vec::with_capacity(entries.len());
+  let mut anim_tracks: Vec<AnimTrack> = Vec::new();
+
+  for (idx, entry) in entries.iter().enumerate() {
+    let native = entry.window.native().clone();
+    let native_id = native.id();
+    let prev_rect = state.last_rendered_rects.get(&native_id).cloned();
+
+    // Update cached rendered rect whenever the window is visible.
+    if entry.visibility_transition != Some(false) {
+      state
+        .last_rendered_rects
+        .insert(native_id, entry.rect.clone());
     }
+
+    let can_animate = anim_enabled
+      && entry.visibility_transition.is_none()
+      && !entry.needs_dpi_second_pass
+      && entry.window.display_state() == DisplayState::Shown
+      && matches!(
+        entry.window.state(),
+        WindowState::Tiling | WindowState::Floating(_)
+      );
+
+    if can_animate {
+      if let Some(from) = prev_rect.filter(|prev| *prev != entry.rect) {
+        anim_tracks.push(AnimTrack {
+          native,
+          z_order: entry.z_order.clone(),
+          from,
+          to: entry.rect.clone(),
+          flags: entry.flags,
+        });
+        continue;
+      }
+    }
+
+    immediate_indices.push(idx);
+  }
+
+  if !immediate_indices.is_empty() {
+    let natives: Vec<wm_platform::NativeWindow> = immediate_indices
+      .iter()
+      .map(|&i| entries[i].window.native().clone())
+      .collect();
+
+    let batch: Vec<_> = immediate_indices
+      .iter()
+      .zip(&natives)
+      .map(|(&i, native)| {
+        let entry = &entries[i];
+        (native, &entry.z_order, &entry.rect, entry.flags)
+      })
+      .collect();
+
+    if let Err(err) = defer_window_positions(&batch) {
+      tracing::warn!("Batched defer_window_positions failed: {}", err);
+    }
+
+    // Second pass only for windows that actually crossed DPI boundaries,
+    // then immediately clear `has_pending_dpi_adjustment` so future
+    // redraws don't pay for redundant double `SetWindowPos` calls.
+    let dpi_batch: Vec<_> = immediate_indices
+      .iter()
+      .zip(&natives)
+      .filter(|(&i, _)| entries[i].needs_dpi_second_pass)
+      .map(|(&i, native)| {
+        let entry = &entries[i];
+        entry.window.set_has_pending_dpi_adjustment(false);
+        (native, &entry.z_order, &entry.rect, entry.flags)
+      })
+      .collect();
+
+    if !dpi_batch.is_empty() {
+      if let Err(err) = defer_window_positions(&dpi_batch) {
+        tracing::warn!("Batched DPI second pass failed: {}", err);
+      }
+    }
+  }
+
+  // Spawn DWM-paced batched animation on a blocking worker thread so the
+  // main event loop stays completely responsive and new layout events
+  // supersede in-flight animations immediately via `ANIMATION_GENERATION`.
+  if !anim_tracks.is_empty() {
+    let duration =
+      std::time::Duration::from_millis(u64::from(anim_cfg.duration_ms));
+    let easing = anim_cfg.easing;
+    let min_frame_time = if anim_cfg.max_fps > 0 {
+      std::time::Duration::from_secs_f64(
+        1.0 / f64::from(anim_cfg.max_fps),
+      )
+    } else {
+      std::time::Duration::ZERO
+    };
+
+    tokio::task::spawn_blocking(move || {
+      let start = std::time::Instant::now();
+
+      loop {
+        let frame_start = std::time::Instant::now();
+        dwm_flush();
+
+        if ANIMATION_GENERATION.load(Ordering::Acquire) != gen {
+          return;
+        }
+
+        let elapsed = start.elapsed();
+        #[allow(clippy::cast_possible_truncation)]
+        let t = (elapsed.as_secs_f64() / duration.as_secs_f64())
+          .clamp(0.0, 1.0) as f32;
+        let is_final = t >= 1.0;
+        let factor = if is_final {
+          1.0
+        } else {
+          evaluate_easing(t, easing)
+        };
+
+        let frame_rects: Vec<(usize, Rect)> = anim_tracks
+          .iter()
+          .enumerate()
+          .filter(|(_, track)| track.native.is_valid())
+          .map(|(idx, track)| {
+            let rect = if is_final {
+              track.to.clone()
+            } else {
+              interpolate_rect(&track.from, &track.to, factor)
+            };
+            (idx, rect)
+          })
+          .collect();
+
+        if frame_rects.is_empty() {
+          return;
+        }
+
+        let batch: Vec<_> = frame_rects
+          .iter()
+          .map(|(idx, rect)| {
+            let track = &anim_tracks[*idx];
+            (&track.native, &track.z_order, rect, track.flags)
+          })
+          .collect();
+
+        let _ = defer_window_positions(&batch);
+
+        if is_final {
+          return;
+        }
+
+        let remaining = min_frame_time.saturating_sub(frame_start.elapsed());
+        if !remaining.is_zero() {
+          std::thread::sleep(remaining);
+        }
+      }
+    });
   }
 
   // Apply visibility transitions in two phases: show incoming windows
@@ -846,9 +1051,17 @@ fn apply_window_effects(
       let _ = window.native().set_backdrop_style(style);
     }
 
-    // Hide title bar: skip redundant style churn when focused & unfocused
-    // configs match unless doing a full sync.
-    if (focused_cfg.hide_title_bar.enabled
+    let overrides = state.window_effect_overrides.get(&window.native().id());
+
+    // Hide title bar: honor per-window `set-title-bar-visibility` override
+    // when present so focus changes never clobber it.
+    if let Some(title_bar_visible) =
+      overrides.and_then(|o| o.title_bar_visible)
+    {
+      if apply_all {
+        let _ = window.native().set_title_bar_visibility(title_bar_visible);
+      }
+    } else if (focused_cfg.hide_title_bar.enabled
       || other_cfg.hide_title_bar.enabled)
       && (apply_all
         || focused_cfg.hide_title_bar != other_cfg.hide_title_bar)
@@ -863,14 +1076,113 @@ fn apply_window_effects(
       apply_corner_effect(window, effect_config);
     }
 
-    // Transparency: skip redundant layered-window churn when both sides
-    // match.
-    if (focused_cfg.transparency.enabled || other_cfg.transparency.enabled)
+    // Transparency: honor per-window `set-transparency` override when
+    // present so focus changes never clobber it.
+    if let Some(opacity_override) =
+      overrides.and_then(|o| o.transparency.as_ref())
+    {
+      if apply_all {
+        let _ = window.native().set_transparency(opacity_override);
+      }
+    } else if (focused_cfg.transparency.enabled
+      || other_cfg.transparency.enabled)
       && (apply_all || focused_cfg.transparency != other_cfg.transparency)
     {
       apply_transparency_effect(window, effect_config);
     }
   }
+}
+
+/// Synchronizes the custom click-through layered focus border overlay when
+/// `window_effects.focused_window.border.use_overlay` is enabled.
+#[cfg(target_os = "windows")]
+fn sync_border_overlay(
+  focused_window: Option<&WindowContainer>,
+  state: &WmState,
+  config: &UserConfig,
+) {
+  let border_cfg = &config.value.window_effects.focused_window.border;
+
+  if !border_cfg.use_overlay || state.is_paused {
+    state.border_overlay.hide();
+    return;
+  }
+
+  let Some(window) = focused_window else {
+    state.border_overlay.hide();
+    return;
+  };
+
+  if state.hidden_scratchpads.contains(&window.id())
+    || window.active_drag().is_some()
+    || matches!(
+      window.state(),
+      WindowState::Minimized | WindowState::Fullscreen(_)
+    )
+    || !matches!(
+      window.display_state(),
+      DisplayState::Shown | DisplayState::Showing
+    )
+  {
+    state.border_overlay.hide();
+    return;
+  }
+
+  let binding_mode_color = state
+    .binding_modes
+    .first()
+    .and_then(|mode| mode.border_color.clone());
+
+  let is_single_tiling_window = border_cfg.hide_on_single_window
+    && matches!(window.state(), WindowState::Tiling)
+    && window.workspace().is_some_and(|workspace| {
+      workspace
+        .descendants()
+        .filter(Container::is_tiling_window)
+        .take(2)
+        .count()
+        == 1
+    });
+
+  let border_color = if let Some(color) = binding_mode_color {
+    color
+  } else if is_single_tiling_window || !border_cfg.enabled {
+    state.border_overlay.hide();
+    return;
+  } else if matches!(window.state(), WindowState::Floating(_)) {
+    border_cfg
+      .floating_color
+      .clone()
+      .unwrap_or_else(|| border_cfg.color.clone())
+  } else {
+    border_cfg.color.clone()
+  };
+
+  let Ok(rect) = window.to_rect() else {
+    state.border_overlay.hide();
+    return;
+  };
+
+  let offset = border_cfg.offset_px;
+  let overlay_rect = Rect {
+    left: rect.left - offset,
+    top: rect.top - offset,
+    right: rect.right + offset,
+    bottom: rect.bottom + offset,
+  };
+
+  let style = OverlayStyle {
+    fill_color: None,
+    border_color,
+    gradient_color: border_cfg.gradient_color.clone(),
+    gradient_angle_deg: border_cfg.gradient_angle_deg,
+    border_width: border_cfg.width_px.max(1),
+    corner_radius: border_cfg.corner_radius_px,
+  };
+
+  state
+    .border_overlay
+    .show(&overlay_rect, &style, Some(window.native().id()));
 }
 
 /// Desired Win11 border attribute for a window.
@@ -889,6 +1201,13 @@ fn apply_border_effect(
   effect_config: &WindowEffectConfig,
   state: &WmState,
 ) {
+  // When custom layered overlay borders are active for the focused
+  // window, clear the native 1px DWM border so borders don't double up.
+  if is_focused && effect_config.border.use_overlay {
+    let _ = window.native().set_border_color(None);
+    return;
+  }
+
   let binding_mode_color = is_focused
     .then(|| {
       state
@@ -998,4 +1317,36 @@ fn apply_transparency_effect(
   };
 
   let _ = window.native().set_transparency(transparency);
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn easing_curves_hit_endpoints_cleanly() {
+    for easing in [
+      AnimationEasing::Linear,
+      AnimationEasing::EaseOutCubic,
+      AnimationEasing::EaseOutExpo,
+      AnimationEasing::Spring,
+    ] {
+      assert!((evaluate_easing(0.0, easing) - 0.0).abs() < 1e-6);
+      assert!((evaluate_easing(1.0, easing) - 1.0).abs() < 1e-6);
+      let mid = evaluate_easing(0.5, easing);
+      assert!(mid > 0.0 && mid <= 1.05, "Unexpected midpoint {mid} for {easing:?}");
+    }
+  }
+
+  #[test]
+  fn interpolate_rect_computes_exact_midpoint_and_endpoints() {
+    let from = Rect::from_xy(0, 0, 800, 600);
+    let to = Rect::from_xy(400, 200, 1000, 800);
+
+    assert_eq!(interpolate_rect(&from, &to, 0.0), from);
+    assert_eq!(interpolate_rect(&from, &to, 1.0), to);
+
+    let mid = interpolate_rect(&from, &to, 0.5);
+    assert_eq!(mid, Rect::from_xy(200, 100, 900, 700));
+  }
 }

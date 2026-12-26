@@ -106,7 +106,7 @@ pub fn reload_config(
       .context("Invalid config path.")?
       .to_string(),
     config_string: config.value_str.clone(),
-    parsed_config: config.value.clone(),
+    parsed_config: Box::new(config.value.clone()),
   });
 
   // Run config reload commands.
@@ -167,19 +167,19 @@ fn update_workspace_configs(
   Ok(())
 }
 
-/// Updates outer gap of workspaces and inner gaps of tiling containers.
+/// Updates outer gap of workspaces and inner gaps of tiling containers,
+/// honoring per-workspace gap overrides.
 fn update_container_gaps(state: &mut WmState, config: &UserConfig) {
-  let tiling_containers = state
-    .root_container
-    .self_and_descendants()
-    .filter_map(|container| container.as_tiling_container().ok());
-
-  for container in tiling_containers {
-    container.set_gaps_config(config.value.gaps.clone());
-  }
-
   for workspace in state.workspaces() {
-    workspace.set_gaps_config(config.value.gaps.clone());
+    let effective_gaps = workspace.effective_gaps(&config.value.gaps);
+    workspace.set_gaps_config(effective_gaps.clone());
+
+    for container in workspace
+      .descendants()
+      .filter_map(|container| container.as_tiling_container().ok())
+    {
+      container.set_gaps_config(effective_gaps.clone());
+    }
   }
 }
 

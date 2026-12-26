@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{BindingModeConfig, ContainerDto, TilingDirection, WmEvent};
+use crate::{
+  BindingModeConfig, ContainerDto, ParsedConfig, TilingDirection, WmEvent,
+};
 
 pub const DEFAULT_IPC_PORT: u32 = 6123;
 
@@ -27,6 +29,7 @@ pub enum ClientResponseData {
   AppMetadata(AppMetadataData),
   BindingModes(BindingModesData),
   Command(CommandData),
+  Config(ConfigData),
   EventSubscribe(EventSubscribeData),
   EventUnsubscribe,
   Focused(FocusedData),
@@ -41,6 +44,13 @@ pub enum ClientResponseData {
 #[serde(rename_all = "camelCase")]
 pub struct AppMetadataData {
   pub version: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigData {
+  pub config_path: String,
+  pub parsed_config: Box<ParsedConfig>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

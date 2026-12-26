@@ -9,7 +9,7 @@ use wm_common::{
   WmEvent,
 };
 #[cfg(target_os = "windows")]
-use wm_platform::NativeWindowWindowsExt;
+use wm_platform::{NativeWindowWindowsExt, OpacityValue};
 use wm_platform::{
   Dispatcher, LengthValue, PlatformEvent, RectDelta, WindowEvent,
 };
@@ -18,7 +18,7 @@ use crate::{
   commands::{
     container::{
       balance_sizes, focus_container_by_id, focus_in_direction,
-      set_tiling_direction, toggle_tiling_direction,
+      promote_master, set_tiling_direction, toggle_tiling_direction,
     },
     general::{
       cycle_focus, disable_binding_mode, enable_binding_mode,
@@ -26,8 +26,9 @@ use crate::{
     },
     monitor::focus_monitor,
     window::{
-      ignore_window, move_window_in_direction, move_window_to_workspace,
-      resize_window, set_window_position, set_window_size,
+      ignore_window, move_to_scratchpad, move_window_in_direction,
+      move_window_to_workspace, resize_window, set_window_position,
+      set_window_size, swap_window_in_direction, toggle_scratchpad,
       update_window_state, WindowPositionTarget,
     },
     workspace::{
@@ -437,6 +438,9 @@ impl WindowManager {
           _ => Ok(()),
         }
       }
+      InvokeCommand::MoveToScratchpad { name } => {
+        move_to_scratchpad(name, &subject_container, state, config)
+      }
       InvokeCommand::MoveWorkspace { direction } => {
         let workspace =
           subject_container.workspace().context("No workspace.")?;
@@ -462,6 +466,9 @@ impl WindowManager {
           }
           _ => Ok(()),
         }
+      }
+      InvokeCommand::PromoteMaster => {
+        promote_master(&subject_container, state, config)
       }
       InvokeCommand::UpdateWorkspaceConfig {
         workspace,
@@ -603,9 +610,13 @@ impl WindowManager {
       } => match subject_container.as_window_container() {
         #[cfg(target_os = "windows")]
         Ok(window) => {
-          _ = window.native().set_title_bar_visibility(
-            *visibility == TitleBarVisibility::Shown,
-          );
+          let visible = *visibility == TitleBarVisibility::Shown;
+          _ = window.native().set_title_bar_visibility(visible);
+          state
+            .window_effect_overrides
+            .entry(window.native().id())
+            .or_default()
+            .title_bar_visible = Some(visible);
           Ok(())
         }
         _ => Ok(()),
@@ -616,12 +627,34 @@ impl WindowManager {
         match subject_container.as_window_container() {
           #[cfg(target_os = "windows")]
           Ok(window) => {
+            let native_id = window.native().id();
+
             if let Some(opacity) = &args.opacity {
               _ = window.native().set_transparency(opacity);
+              state
+                .window_effect_overrides
+                .entry(native_id)
+                .or_default()
+                .transparency = Some(opacity.clone());
             }
 
             if let Some(opacity_delta) = &args.opacity_delta {
               _ = window.native().adjust_transparency(opacity_delta);
+              let base_alpha = state
+                .window_effect_overrides
+                .get(&native_id)
+                .and_then(|o| o.transparency.as_ref())
+                .map_or(u8::MAX, OpacityValue::to_alpha);
+              let target_alpha = if opacity_delta.is_negative {
+                base_alpha.saturating_sub(opacity_delta.inner.to_alpha())
+              } else {
+                base_alpha.saturating_add(opacity_delta.inner.to_alpha())
+              };
+              state
+                .window_effect_overrides
+                .entry(native_id)
+                .or_default()
+                .transparency = Some(OpacityValue::from_alpha(target_alpha));
             }
 
             Ok(())
@@ -643,6 +676,17 @@ impl WindowManager {
           ),
           _ => Ok(()),
         }
+      }
+      InvokeCommand::SwapWindow { direction } => {
+        match subject_container.as_tiling_window() {
+          Some(window) => {
+            swap_window_in_direction(&window.clone(), direction, state)
+          }
+          None => Ok(()),
+        }
+      }
+      InvokeCommand::ToggleScratchpad { name } => {
+        toggle_scratchpad(name, state, config)
       }
       InvokeCommand::ToggleFloating {
         centered,

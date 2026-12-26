@@ -41,14 +41,20 @@ pub enum WmEvent {
   UserConfigChanged {
     config_path: String,
     config_string: String,
-    parsed_config: ParsedConfig,
+    parsed_config: Box<ParsedConfig>,
   },
   WindowManaged {
     managed_window: ContainerDto,
   },
+  WindowTitleChanged {
+    window: ContainerDto,
+  },
   WindowUnmanaged {
     unmanaged_id: Uuid,
     unmanaged_handle: isize,
+  },
+  WindowUpdated {
+    updated_window: ContainerDto,
   },
   WorkspaceActivated {
     activated_workspace: ContainerDto,
