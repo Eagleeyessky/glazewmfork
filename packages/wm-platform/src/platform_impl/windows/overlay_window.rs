@@ -13,7 +13,7 @@ use windows::{
         CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
         GetDC, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER,
         BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-        DIB_RGB_COLORS,
+        DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
       },
     },
     System::LibraryLoader::GetModuleHandleW,
@@ -31,8 +31,8 @@ use windows::{
 };
 
 use crate::{
-  overlay_window::rasterize_overlay_bgra, Dispatcher, OverlayStyle, Rect,
-  WindowId,
+  overlay_window::rasterize_overlay_bgra, Dispatcher, OverlayStyle,
+  OverlayZOrder, Rect,
 };
 
 /// Coalesced overlay operation pending execution on the Win32 event loop
@@ -42,9 +42,95 @@ enum PendingOverlayOp {
   Show {
     rect: Rect,
     style: OverlayStyle,
-    above_window: Option<WindowId>,
+    z_order: OverlayZOrder,
   },
   Hide,
+}
+
+/// Persistent reusable 32-bit top-down BGRA DIB surface owned by an
+/// overlay window on the event-loop thread, eliminating repeated GDI
+/// allocations during style changes and animated transitions.
+struct CachedDib {
+  mem_dc: isize,
+  hbitmap: isize,
+  prev_obj: isize,
+  bits: usize,
+  size: (u32, u32),
+}
+
+impl CachedDib {
+  /// Creates a new top-down 32-bit BGRA DIB section of `(width, height)`.
+  fn create(screen_dc: HDC, width: u32, height: u32) -> Option<Self> {
+    if width == 0 || height == 0 {
+      return None;
+    }
+
+    let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
+    if mem_dc.is_invalid() {
+      return None;
+    }
+
+    #[allow(clippy::cast_possible_wrap)]
+    let bmi = BITMAPINFO {
+      bmiHeader: BITMAPINFOHEADER {
+        #[allow(clippy::cast_possible_truncation)]
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: width as i32,
+        // Negative height creates a top-down DIB so row 0 is at the top.
+        biHeight: -(height as i32),
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+
+    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+    let Ok(hbitmap) = (unsafe {
+      CreateDIBSection(
+        mem_dc,
+        &raw const bmi,
+        DIB_RGB_COLORS,
+        &raw mut bits,
+        None,
+        0,
+      )
+    }) else {
+      unsafe {
+        let _ = DeleteDC(mem_dc);
+      }
+      return None;
+    };
+
+    if bits.is_null() {
+      unsafe {
+        let _ = DeleteObject(hbitmap);
+        let _ = DeleteDC(mem_dc);
+      }
+      return None;
+    }
+
+    let prev_obj = unsafe { SelectObject(mem_dc, hbitmap) };
+
+    Some(Self {
+      mem_dc: mem_dc.0,
+      hbitmap: hbitmap.0,
+      prev_obj: prev_obj.0,
+      bits: bits as usize,
+      size: (width, height),
+    })
+  }
+
+  /// Releases the underlying Win32 GDI objects.
+  fn release(self) {
+    unsafe {
+      let mem_dc = HDC(self.mem_dc);
+      SelectObject(mem_dc, HGDIOBJ(self.prev_obj));
+      let _ = DeleteObject(HBITMAP(self.hbitmap));
+      let _ = DeleteDC(mem_dc);
+    }
+  }
 }
 
 /// Mutable state owned by an overlay window instance.
@@ -55,6 +141,7 @@ struct OverlayState {
   current_topmost: bool,
   last_size: (u32, u32),
   last_style: Option<OverlayStyle>,
+  cached_dib: Option<CachedDib>,
   visible: bool,
   destroyed: bool,
   /// Last requested operation for caller-side deduplication so 1000 Hz
@@ -72,7 +159,7 @@ struct OverlayInner {
 
 impl Drop for OverlayInner {
   fn drop(&mut self) {
-    let raw_hwnd = {
+    let (raw_hwnd, dib) = {
       let mut guard = self
         .state
         .lock()
@@ -82,12 +169,18 @@ impl Drop for OverlayInner {
       guard.visible = false;
       let h = guard.hwnd;
       guard.hwnd = 0;
-      h
+      let d = guard.cached_dib.take();
+      (h, d)
     };
 
-    if raw_hwnd != 0 {
+    if raw_hwnd != 0 || dib.is_some() {
       let _ = self.dispatcher.dispatch_async(move || {
-        let _ = unsafe { DestroyWindow(HWND(raw_hwnd)) };
+        if let Some(dib) = dib {
+          dib.release();
+        }
+        if raw_hwnd != 0 {
+          let _ = unsafe { DestroyWindow(HWND(raw_hwnd)) };
+        }
       });
     }
   }
@@ -110,6 +203,7 @@ impl OverlayWindow {
           current_topmost: topmost,
           last_size: (0, 0),
           last_style: None,
+          cached_dib: None,
           visible: false,
           destroyed: false,
           last_requested: Some(PendingOverlayOp::Hide),
@@ -127,7 +221,7 @@ impl OverlayWindow {
     &self,
     rect: &Rect,
     style: &OverlayStyle,
-    above_window: Option<WindowId>,
+    z_order: OverlayZOrder,
   ) {
     if rect.width() <= 0 || rect.height() <= 0 {
       self.hide();
@@ -137,7 +231,7 @@ impl OverlayWindow {
     let op = PendingOverlayOp::Show {
       rect: rect.clone(),
       style: style.clone(),
-      above_window,
+      z_order,
     };
     self.enqueue(op);
   }
@@ -234,7 +328,7 @@ fn apply_overlay_op(inner: &Arc<OverlayInner>, op: PendingOverlayOp) {
     PendingOverlayOp::Show {
       rect,
       style,
-      above_window,
+      z_order,
     } => {
       if guard.hwnd == 0 {
         let Ok(hwnd) = create_overlay_hwnd(guard.always_topmost) else {
@@ -251,7 +345,12 @@ fn apply_overlay_op(inner: &Arc<OverlayInner>, op: PendingOverlayOp) {
         guard.last_size != size || guard.last_style.as_ref() != Some(&style);
 
       if needs_redraw {
-        if update_layered_surface(hwnd, &rect, &style) {
+        if update_layered_surface(
+          hwnd,
+          &rect,
+          &style,
+          &mut guard.cached_dib,
+        ) {
           guard.last_size = size;
           guard.last_style = Some(style);
         } else {
@@ -259,8 +358,7 @@ fn apply_overlay_op(inner: &Arc<OverlayInner>, op: PendingOverlayOp) {
         }
       } else {
         // Fast path: move existing layered surface without re-rasterizing.
-        // Win32 requires `dwFlags = 0` when `hdcSrc` is `NULL` (passing
-        // `ULW_ALPHA` without `pblend` fails with ERROR_INVALID_PARAMETER).
+        // Win32 requires `dwFlags = 0` when `hdcSrc` is `NULL`.
         let dst_pt = POINT {
           x: rect.x(),
           y: rect.y(),
@@ -281,8 +379,12 @@ fn apply_overlay_op(inner: &Arc<OverlayInner>, op: PendingOverlayOp) {
         .is_ok();
 
         if !moved {
-          // Fallback to full redraw if the surface was lost.
-          if update_layered_surface(hwnd, &rect, &style) {
+          if update_layered_surface(
+            hwnd,
+            &rect,
+            &style,
+            &mut guard.cached_dib,
+          ) {
             guard.last_size = size;
             guard.last_style = Some(style);
           } else {
@@ -291,69 +393,72 @@ fn apply_overlay_op(inner: &Arc<OverlayInner>, op: PendingOverlayOp) {
         }
       }
 
-      let target_topmost = guard.always_topmost
-        || above_window
-          .is_some_and(|target_id| is_hwnd_topmost(HWND(target_id.0)));
+      let target_topmost = match z_order {
+        OverlayZOrder::TopMost => true,
+        OverlayZOrder::Above(id) | OverlayZOrder::Below(id) => {
+          guard.always_topmost || is_hwnd_topmost(HWND(id.0))
+        }
+      };
 
-      // Determine optimal z-order placement without pulling non-topmost
-      // tiled borders above floating windows or crossing topmost bands.
       let mut swp_flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
       if !guard.visible {
         swp_flags |= SWP_SHOWWINDOW;
       }
 
-      let insert_after = if guard.always_topmost {
-        HWND_TOPMOST
-      } else if let Some(target_id) = above_window {
-        let target_hwnd = HWND(target_id.0);
-        let prev = unsafe { GetWindow(target_hwnd, GW_HWNDPREV) };
+      // Sync topmost band transitions cleanly before relative placement.
+      if guard.current_topmost != target_topmost {
+        let band_hwnd = if target_topmost {
+          HWND_TOPMOST
+        } else {
+          HWND_NOTOPMOST
+        };
+        let _ = unsafe {
+          SetWindowPos(
+            hwnd,
+            band_hwnd,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+          )
+        };
+        guard.current_topmost = target_topmost;
+      }
 
-        if prev == hwnd && guard.current_topmost == target_topmost {
-          // Overlay is already directly above `target_hwnd` in the same
-          // band; preserve z-order cleanly.
-          swp_flags |= SWP_NOZORDER;
-          HWND_TOP
-        } else if target_topmost {
-          if prev.0 == 0 || !is_hwnd_topmost(prev) {
-            HWND_TOPMOST
-          } else {
-            prev
-          }
-        } else if guard.current_topmost {
-          // Demote out of topmost band first, then place directly above
-          // `target_hwnd` if another non-topmost window sits above it.
-          let _ = unsafe {
-            SetWindowPos(
-              hwnd,
-              HWND_NOTOPMOST,
-              0,
-              0,
-              0,
-              0,
-              SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-            )
-          };
-          if prev.0 == 0 || is_hwnd_topmost(prev) {
+      let insert_after = match z_order {
+        OverlayZOrder::TopMost => HWND_TOPMOST,
+        OverlayZOrder::Below(target_id) => {
+          // Place overlay directly *beneath* `target_hwnd` (so drag
+          // drop-zone previews glow cleanly underneath the dragged window).
+          HWND(target_id.0)
+        }
+        OverlayZOrder::Above(target_id) => {
+          let target_hwnd = HWND(target_id.0);
+          let prev = unsafe { GetWindow(target_hwnd, GW_HWNDPREV) };
+
+          if prev == hwnd {
+            // Already directly above `target_hwnd`; preserve z-order.
+            swp_flags |= SWP_NOZORDER;
+            HWND_TOP
+          } else if target_topmost {
+            if prev.0 == 0 || !is_hwnd_topmost(prev) {
+              HWND_TOPMOST
+            } else {
+              prev
+            }
+          } else if prev.0 == 0 || is_hwnd_topmost(prev) {
             HWND_TOP
           } else {
             prev
           }
-        } else if prev.0 == 0 || is_hwnd_topmost(prev) {
-          HWND_TOP
-        } else {
-          prev
         }
-      } else if guard.current_topmost {
-        HWND_NOTOPMOST
-      } else {
-        HWND_TOP
       };
 
       let _ = unsafe {
         SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, swp_flags)
       };
 
-      guard.current_topmost = target_topmost;
       guard.visible = true;
     }
   }
@@ -434,14 +539,15 @@ fn create_overlay_hwnd(topmost: bool) -> crate::Result<isize> {
   Ok(hwnd.0)
 }
 
-/// Rasterizes the overlay surface into a 32-bit top-down BGRA DIB and
-/// commits it atomically with `UpdateLayeredWindow`.
+/// Rasterizes the overlay surface into the persistent reusable 32-bit
+/// top-down BGRA DIB and commits it atomically with `UpdateLayeredWindow`.
 ///
 /// Returns `true` if `UpdateLayeredWindow` succeeded.
 fn update_layered_surface(
   hwnd: HWND,
   rect: &Rect,
   style: &OverlayStyle,
+  cached_dib: &mut Option<CachedDib>,
 ) -> bool {
   let width = rect.width();
   let height = rect.height();
@@ -454,107 +560,73 @@ fn update_layered_surface(
     return false;
   }
 
-  let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
-  if mem_dc.is_invalid() {
-    unsafe { ReleaseDC(None, screen_dc) };
-    return false;
+  #[allow(clippy::cast_sign_loss)]
+  let target_size = (width as u32, height as u32);
+  let mut already_zeroed = false;
+
+  // Reuse existing DIB if dimensions match; otherwise replace cleanly.
+  if cached_dib.as_ref().is_none_or(|d| d.size != target_size) {
+    if let Some(old) = cached_dib.take() {
+      old.release();
+    }
+    *cached_dib =
+      CachedDib::create(screen_dc, target_size.0, target_size.1);
+    already_zeroed = true;
   }
-
-  let bmi = BITMAPINFO {
-    bmiHeader: BITMAPINFOHEADER {
-      #[allow(clippy::cast_possible_truncation)]
-      biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-      biWidth: width,
-      // Negative height creates a top-down DIB so row 0 is at the top.
-      biHeight: -height,
-      biPlanes: 1,
-      biBitCount: 32,
-      biCompression: BI_RGB.0,
-      ..Default::default()
-    },
-    ..Default::default()
-  };
-
-  let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-  let hbitmap = unsafe {
-    CreateDIBSection(
-      mem_dc,
-      &raw const bmi,
-      DIB_RGB_COLORS,
-      &raw mut bits,
-      None,
-      0,
-    )
-  };
 
   let mut succeeded = false;
 
-  if let Ok(hbitmap) = hbitmap {
-    if !bits.is_null() {
-      #[allow(clippy::cast_sign_loss)]
-      let byte_len = (width as usize) * (height as usize) * 4;
-      // SAFETY: `CreateDIBSection` allocates `width * height * 4` bytes of
-      // zero-initialized writable 32-bit BGRA memory valid while `hbitmap`
-      // is alive.
-      let pixels = unsafe {
-        std::slice::from_raw_parts_mut(bits.cast::<u8>(), byte_len)
-      };
+  if let Some(dib) = cached_dib.as_ref() {
+    let byte_len = (target_size.0 as usize) * (target_size.1 as usize) * 4;
+    // SAFETY: `dib.bits` points to `width * height * 4` bytes of writable
+    // 32-bit BGRA memory owned by `dib.hbitmap` (alive for the duration
+    // of this borrow).
+    let pixels = unsafe {
+      std::slice::from_raw_parts_mut(dib.bits as *mut u8, byte_len)
+    };
 
-      #[allow(clippy::cast_sign_loss)]
-      rasterize_overlay_bgra(
-        width as u32,
-        height as u32,
-        style,
-        pixels,
-        true,
-      );
+    rasterize_overlay_bgra(
+      target_size.0,
+      target_size.1,
+      style,
+      pixels,
+      already_zeroed,
+    );
 
-      let prev_obj = unsafe { SelectObject(mem_dc, hbitmap) };
+    let dst_pt = POINT {
+      x: rect.x(),
+      y: rect.y(),
+    };
+    let src_pt = POINT { x: 0, y: 0 };
+    let size = SIZE {
+      cx: width,
+      cy: height,
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let blend = BLENDFUNCTION {
+      BlendOp: AC_SRC_OVER as u8,
+      BlendFlags: 0,
+      SourceConstantAlpha: 255,
+      AlphaFormat: AC_SRC_ALPHA as u8,
+    };
 
-      let dst_pt = POINT {
-        x: rect.x(),
-        y: rect.y(),
-      };
-      let src_pt = POINT { x: 0, y: 0 };
-      let size = SIZE {
-        cx: width,
-        cy: height,
-      };
-      #[allow(clippy::cast_possible_truncation)]
-      let blend = BLENDFUNCTION {
-        BlendOp: AC_SRC_OVER as u8,
-        BlendFlags: 0,
-        SourceConstantAlpha: 255,
-        AlphaFormat: AC_SRC_ALPHA as u8,
-      };
-
-      succeeded = unsafe {
-        UpdateLayeredWindow(
-          hwnd,
-          screen_dc,
-          Some(&raw const dst_pt),
-          Some(&raw const size),
-          mem_dc,
-          Some(&raw const src_pt),
-          None,
-          Some(&raw const blend),
-          ULW_ALPHA,
-        )
-      }
-      .is_ok();
-
-      unsafe {
-        SelectObject(mem_dc, prev_obj);
-      }
+    succeeded = unsafe {
+      UpdateLayeredWindow(
+        hwnd,
+        screen_dc,
+        Some(&raw const dst_pt),
+        Some(&raw const size),
+        HDC(dib.mem_dc),
+        Some(&raw const src_pt),
+        None,
+        Some(&raw const blend),
+        ULW_ALPHA,
+      )
     }
-
-    unsafe {
-      let _ = DeleteObject(hbitmap);
-    }
+    .is_ok();
   }
 
   unsafe {
-    let _ = DeleteDC(mem_dc);
     ReleaseDC(None, screen_dc);
   }
 

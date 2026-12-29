@@ -22,7 +22,7 @@ use wm_common::{
 use wm_platform::{
   defer_window_positions, dwm_flush, BackdropStyle, Color, CornerStyle,
   NativeWindowWindowsExt, OpacityValue, OverlayStyle, OverlayWindow,
-  SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOCOPYBITS,
+  OverlayZOrder, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOCOPYBITS,
   SWP_NOSENDCHANGING, SWP_NOZORDER,
 };
 use wm_platform::{Rect, WindowId, WindowZOrder};
@@ -243,7 +243,7 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
       }
 
       if let Some((overlay, rect, style, target_id)) = overlay_update {
-        overlay.show(&rect, &style, Some(target_id));
+        overlay.show(&rect, &style, OverlayZOrder::Above(target_id));
       }
     }
   });
@@ -1415,12 +1415,27 @@ fn sync_border_overlay(
         == 1
     });
 
+  let is_monocle_tiling = matches!(window.state(), WindowState::Tiling)
+    && window.workspace().is_some_and(|ws| ws.is_monocle());
+  let is_sticky = state.sticky_windows.contains(&window.id());
+
   let border_color = if let Some(color) = binding_mode_color {
     color
   } else if is_single_tiling_window || !border_cfg.enabled {
     clear_follower();
     state.border_overlay.hide();
     return;
+  } else if is_monocle_tiling {
+    border_cfg
+      .monocle_color
+      .clone()
+      .unwrap_or_else(|| border_cfg.color.clone())
+  } else if is_sticky {
+    border_cfg
+      .sticky_color
+      .clone()
+      .or_else(|| border_cfg.floating_color.clone())
+      .unwrap_or_else(|| border_cfg.color.clone())
   } else if matches!(window.state(), WindowState::Floating(_)) {
     border_cfg
       .floating_color
@@ -1440,15 +1455,19 @@ fn sync_border_overlay(
     .monitor()
     .map_or(1.0, |m| m.native_properties().scale_factor);
 
-  // Respect explicit `adjust-borders` (`border_delta`) plus DPI-scaled
-  // `offset_px`.
+  // Respect explicit `adjust-borders` (`border_delta`), DPI-scaled
+  // `offset_px`, and outward `glow_radius` padding so the crisp border
+  // ring stays flush with the window while the soft halo radiates outside.
   let rect = base_rect.apply_delta(&window.border_delta(), None);
-  let offset = scale_i32_px(border_cfg.offset_px, scale_factor);
+  let glow_radius = scale_u32_px(border_cfg.glow_radius_px, scale_factor);
+  #[allow(clippy::cast_possible_wrap)]
+  let total_expand =
+    scale_i32_px(border_cfg.offset_px, scale_factor) + glow_radius as i32;
   let overlay_rect = Rect {
-    left: rect.left - offset,
-    top: rect.top - offset,
-    right: rect.right + offset,
-    bottom: rect.bottom + offset,
+    left: rect.left - total_expand,
+    top: rect.top - total_expand,
+    right: rect.right + total_expand,
+    bottom: rect.bottom + total_expand,
   };
 
   let style = OverlayStyle {
@@ -1458,6 +1477,8 @@ fn sync_border_overlay(
     gradient_angle_deg: border_cfg.gradient_angle_deg,
     border_width: scale_u32_px(border_cfg.width_px, scale_factor).max(1),
     corner_radius: scale_u32_px(border_cfg.corner_radius_px, scale_factor),
+    glow_radius,
+    glow_intensity: border_cfg.glow_intensity.clamp(0.0, 1.0),
   };
 
   let target_id = window.native().id();
@@ -1497,7 +1518,9 @@ fn sync_border_overlay(
   };
 
   if !attached_to_anim {
-    state.border_overlay.show(&overlay_rect, &style, Some(target_id));
+    state
+      .border_overlay
+      .show(&overlay_rect, &style, OverlayZOrder::Above(target_id));
   }
 }
 
@@ -1547,12 +1570,29 @@ fn apply_border_effect(
         == 1
     });
 
+  let is_monocle_tiling = matches!(window.state(), WindowState::Tiling)
+    && window.workspace().is_some_and(|ws| ws.is_monocle());
+  let is_sticky = state.sticky_windows.contains(&window.id());
+
   let resolved = if let Some(color) = binding_mode_color {
     ResolvedBorder::Color(color)
   } else if is_single_tiling_window {
     ResolvedBorder::None
   } else if effect_config.border.enabled {
-    let color = if matches!(window.state(), WindowState::Floating(_)) {
+    let color = if is_monocle_tiling {
+      effect_config
+        .border
+        .monocle_color
+        .clone()
+        .unwrap_or_else(|| effect_config.border.color.clone())
+    } else if is_sticky {
+      effect_config
+        .border
+        .sticky_color
+        .clone()
+        .or_else(|| effect_config.border.floating_color.clone())
+        .unwrap_or_else(|| effect_config.border.color.clone())
+    } else if matches!(window.state(), WindowState::Floating(_)) {
       effect_config
         .border
         .floating_color

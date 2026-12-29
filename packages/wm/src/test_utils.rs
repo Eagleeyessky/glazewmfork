@@ -170,7 +170,7 @@ impl NonTilingWindow {
 #[bon]
 impl SplitContainer {
   #[builder]
-  #[allow(clippy::cast_precision_loss)]
+  #[allow(clippy::cast_precision_loss, clippy::needless_pass_by_value)]
   pub fn mock(
     #[builder(default = TilingDirection::Horizontal)]
     tiling_direction: TilingDirection,
@@ -179,9 +179,22 @@ impl SplitContainer {
   ) -> Self {
     let split = Self::new(tiling_direction, gaps_config);
 
-    for child in tiling_containers {
-      attach_container(&child.into(), &split.clone().into(), None)
+    let saved_sizes: Vec<f32> = tiling_containers
+      .iter()
+      .map(crate::traits::TilingSizeGetters::tiling_size)
+      .collect();
+    let preserve_sizes = saved_sizes.len() > 1
+      && (saved_sizes.iter().sum::<f32>() - 1.0).abs() < 0.05;
+
+    for child in &tiling_containers {
+      attach_container(&child.clone().into(), &split.clone().into(), None)
         .unwrap();
+    }
+
+    if preserve_sizes {
+      for (child, size) in tiling_containers.iter().zip(saved_sizes) {
+        crate::traits::TilingSizeGetters::set_tiling_size(child, size);
+      }
     }
 
     split
@@ -227,6 +240,7 @@ impl TilingWindow {
 #[bon]
 impl Workspace {
   #[builder]
+  #[allow(clippy::needless_pass_by_value)]
   pub fn mock(
     #[builder(default = "1".to_string())] name: String,
     display_name: Option<String>,
@@ -249,9 +263,26 @@ impl Workspace {
 
     let workspace = Self::new(config, gaps_config, tiling_direction);
 
-    for child in tiling_containers {
-      attach_container(&child.into(), &workspace.clone().into(), None)
-        .unwrap();
+    let saved_sizes: Vec<f32> = tiling_containers
+      .iter()
+      .map(crate::traits::TilingSizeGetters::tiling_size)
+      .collect();
+    let preserve_sizes = saved_sizes.len() > 1
+      && (saved_sizes.iter().sum::<f32>() - 1.0).abs() < 0.05;
+
+    for child in &tiling_containers {
+      attach_container(
+        &child.clone().into(),
+        &workspace.clone().into(),
+        None,
+      )
+      .unwrap();
+    }
+
+    if preserve_sizes {
+      for (child, size) in tiling_containers.iter().zip(saved_sizes) {
+        crate::traits::TilingSizeGetters::set_tiling_size(child, size);
+      }
     }
 
     for child in non_tiling_windows {

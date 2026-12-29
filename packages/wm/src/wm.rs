@@ -29,11 +29,12 @@ use crate::{
       ignore_window, move_to_scratchpad, move_window_in_direction,
       move_window_to_workspace, resize_window, set_window_position,
       set_window_size, swap_window_in_direction, toggle_scratchpad,
-      update_window_state, WindowPositionTarget,
+      toggle_sticky, update_window_state, WindowPositionTarget,
     },
     workspace::{
-      focus_workspace, move_workspace_in_direction,
-      update_workspace_config,
+      adjust_master_ratio, cycle_workspace_layout, focus_workspace,
+      move_workspace_in_direction, set_workspace_layout, toggle_monocle,
+      update_workspace_config, workspace_of,
     },
   },
   events::{
@@ -251,6 +252,10 @@ impl WindowManager {
           _ => Ok(()),
         }
       }
+      InvokeCommand::AdjustMasterRatio { delta } => {
+        let workspace = workspace_of(&subject_container)?;
+        adjust_master_ratio(&workspace, *delta, state, config)
+      }
       InvokeCommand::BalanceSizes => {
         balance_sizes(&subject_container, state)
       }
@@ -266,6 +271,10 @@ impl WindowManager {
           }
           _ => Ok(()),
         }
+      }
+      InvokeCommand::CycleLayout => {
+        let workspace = workspace_of(&subject_container)?;
+        cycle_workspace_layout(&workspace, state, config)
       }
       InvokeCommand::Focus(args) => {
         if let Some(direction) = &args.direction {
@@ -573,6 +582,10 @@ impl WindowManager {
         }
         _ => Ok(()),
       },
+      InvokeCommand::SetLayout { layout } => {
+        let workspace = workspace_of(&subject_container)?;
+        set_workspace_layout(&workspace, *layout, state, config)
+      }
       InvokeCommand::SetMinimized => {
         match subject_container.as_window_container() {
           Ok(window) => {
@@ -669,7 +682,10 @@ impl WindowManager {
       InvokeCommand::ShellExec {
         hide_window,
         command,
-      } => shell_exec(&command.join(" "), *hide_window, state),
+      } => {
+        let joined = join_shell_args(command);
+        shell_exec(&joined, *hide_window, state)
+      }
       InvokeCommand::Size(args) => {
         match subject_container.as_window_container() {
           Ok(window) => set_window_size(
@@ -771,6 +787,13 @@ impl WindowManager {
           _ => Ok(()),
         }
       }
+      InvokeCommand::ToggleMonocle => {
+        let workspace = workspace_of(&subject_container)?;
+        toggle_monocle(&workspace, state, config)
+      }
+      InvokeCommand::ToggleSticky => {
+        toggle_sticky(&subject_container, state, config)
+      }
       InvokeCommand::ToggleTiling => {
         match subject_container.as_window_container() {
           Ok(window) => {
@@ -866,5 +889,40 @@ impl WindowManager {
         tracing::warn!("{:?}", err);
       }
     }
+  }
+}
+
+/// Joins pre-tokenized `shell-exec` arguments back into a command line,
+/// re-quoting arguments that contain whitespace so paths and quoted flags
+/// (e.g. `"C:\Program Files\App\app.exe" --title "my term"`) stay intact.
+pub(crate) fn join_shell_args(args: &[String]) -> String {
+  args
+    .iter()
+    .map(|arg| {
+      if arg.is_empty() || arg.chars().any(char::is_whitespace) {
+        format!("\"{}\"", arg.replace('"', "\\\""))
+      } else {
+        arg.clone()
+      }
+    })
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+  use super::join_shell_args;
+
+  #[test]
+  fn join_shell_args_preserves_spaced_paths_and_arguments() {
+    let args = vec![
+      r"C:\Program Files\App\app.exe".to_string(),
+      "--title".to_string(),
+      "my term".to_string(),
+    ];
+    assert_eq!(
+      join_shell_args(&args),
+      r#""C:\Program Files\App\app.exe" --title "my term""#
+    );
   }
 }

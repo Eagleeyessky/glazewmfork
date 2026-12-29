@@ -1,5 +1,5 @@
 use anyhow::Context;
-use wm_common::{WindowState, WmEvent};
+use wm_common::{TilingDirection, TilingLayout, WindowState, WmEvent};
 
 use crate::{
   commands::{
@@ -10,7 +10,7 @@ use crate::{
     general::cancel_window_animation,
   },
   models::WindowContainer,
-  traits::{CommonGetters, WindowGetters},
+  traits::{CommonGetters, TilingDirectionGetters, WindowGetters},
   wm_state::WmState,
 };
 
@@ -25,6 +25,8 @@ pub fn unmanage_window(
   // Get container to switch focus to after the window has been removed.
   let focus_target = state.focus_target_after_removal(&window.clone());
 
+  let workspace = window.workspace();
+
   let window_id = window.id();
   let native_id = window.native().id();
   if window.active_drag().is_some() {
@@ -36,6 +38,7 @@ pub fn unmanage_window(
   state.initialized_effect_windows.remove(&native_id);
   state.title_bar_hidden_windows.remove(&native_id);
   state.hidden_scratchpads.remove(&window_id);
+  state.sticky_windows.remove(&window_id);
   state.scratchpads.retain(|_, id| *id != window_id);
 
   detach_container(window.clone().into())?;
@@ -45,6 +48,20 @@ pub fn unmanage_window(
   // become V[H[2]], this will then need to be flattened to V[2].
   for ancestor in ancestors.iter().rev() {
     flatten_child_split_containers(ancestor)?;
+  }
+
+  // In `MasterStack` layout, closing the master pane collapses the
+  // perpendicular stack split into the workspace and would invert the
+  // workspace axis; preserve the workspace's primary direction cleanly.
+  if let Some(ws) = &workspace {
+    if ws.effective_layout(TilingLayout::Manual) == TilingLayout::MasterStack
+    {
+      let master_dir = ws
+        .config()
+        .default_tiling_direction
+        .unwrap_or(TilingDirection::Horizontal);
+      ws.set_tiling_direction(master_dir);
+    }
   }
 
   state.emit_event(WmEvent::WindowUnmanaged {

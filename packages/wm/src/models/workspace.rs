@@ -7,7 +7,8 @@ use std::{
 use anyhow::Context;
 use uuid::Uuid;
 use wm_common::{
-  ContainerDto, GapsConfig, TilingDirection, WorkspaceConfig, WorkspaceDto,
+  ContainerDto, GapsConfig, TilingDirection, TilingLayout,
+  WorkspaceConfig, WorkspaceDto,
 };
 use wm_platform::{Rect, RectDelta};
 
@@ -32,6 +33,9 @@ struct WorkspaceInner {
   config: WorkspaceConfig,
   gaps_config: GapsConfig,
   tiling_direction: TilingDirection,
+  active_layout: Option<TilingLayout>,
+  active_master_ratio: Option<f32>,
+  prev_layout_before_monocle: Option<TilingLayout>,
 }
 
 impl Workspace {
@@ -40,6 +44,12 @@ impl Workspace {
     gaps_config: GapsConfig,
     tiling_direction: TilingDirection,
   ) -> Self {
+    let active_layout = config.layout;
+    let active_master_ratio = config
+      .master_ratio
+      .filter(|r| r.is_finite())
+      .map(|r| r.clamp(0.1, 0.9));
+
     let workspace = WorkspaceInner {
       id: Uuid::new_v4(),
       parent: None,
@@ -48,6 +58,9 @@ impl Workspace {
       config,
       gaps_config,
       tiling_direction,
+      active_layout,
+      active_master_ratio,
+      prev_layout_before_monocle: None,
     };
 
     Self(Rc::new(RefCell::new(workspace)))
@@ -92,16 +105,59 @@ impl Workspace {
   #[must_use]
   pub fn effective_layout(
     &self,
-    global_layout: wm_common::TilingLayout,
-  ) -> wm_common::TilingLayout {
-    self.0.borrow().config.layout.unwrap_or(global_layout)
+    global_layout: TilingLayout,
+  ) -> TilingLayout {
+    let inner = self.0.borrow();
+    inner
+      .active_layout
+      .or(inner.config.layout)
+      .unwrap_or(global_layout)
+  }
+
+  /// Sets a runtime tiling layout override on this workspace.
+  pub fn set_active_layout(&self, layout: TilingLayout) {
+    self.0.borrow_mut().active_layout = Some(layout);
+  }
+
+  /// Whether this workspace is currently displaying in `Monocle` mode.
+  #[must_use]
+  pub fn is_monocle(&self) -> bool {
+    let inner = self.0.borrow();
+    inner.active_layout.or(inner.config.layout)
+      == Some(TilingLayout::Monocle)
+  }
+
+  /// Gets the saved layout from before `toggle-monocle` was activated.
+  #[must_use]
+  pub fn prev_layout_before_monocle(&self) -> Option<TilingLayout> {
+    self.0.borrow().prev_layout_before_monocle
+  }
+
+  /// Stores the layout to restore when exiting `toggle-monocle`.
+  pub fn set_prev_layout_before_monocle(
+    &self,
+    layout: Option<TilingLayout>,
+  ) {
+    self.0.borrow_mut().prev_layout_before_monocle = layout;
+  }
+
+  /// Sets a runtime master ratio override (`0.1..=0.9`) on this workspace.
+  pub fn set_active_master_ratio(&self, ratio: f32) {
+    if ratio.is_finite() {
+      self.0.borrow_mut().active_master_ratio =
+        Some(ratio.clamp(0.1, 0.9));
+    }
   }
 
   /// Resolves the effective master ratio (`0.1..=0.9`) for `master_stack`
   /// layouts, guarding against non-finite (`NaN`/`inf`) YAML values.
   #[must_use]
   pub fn effective_master_ratio(&self, global_ratio: f32) -> f32 {
-    let raw = self.0.borrow().config.master_ratio.unwrap_or(global_ratio);
+    let inner = self.0.borrow();
+    let raw = inner
+      .active_master_ratio
+      .or(inner.config.master_ratio)
+      .unwrap_or(global_ratio);
     if raw.is_finite() {
       raw.clamp(0.1, 0.9)
     } else {
@@ -212,6 +268,8 @@ impl Workspace {
       x: rect.x(),
       y: rect.y(),
       tiling_direction: self.tiling_direction(),
+      layout: self.effective_layout(TilingLayout::Manual),
+      master_ratio: self.effective_master_ratio(0.55),
     }))
   }
 }

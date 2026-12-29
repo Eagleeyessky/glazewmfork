@@ -72,9 +72,88 @@ impl UserConfig {
 
     // TODO: Improve error formatting of serde_yaml errors. Something
     // similar to https://github.com/AlexanderThaller/format_serde_error
-    let config_value = serde_yaml::from_str(&config_str)?;
+    let config_value: ParsedConfig = serde_yaml::from_str(&config_str)?;
+
+    for warning in Self::validate(&config_value) {
+      tracing::warn!("Config validation warning: {warning}");
+    }
 
     Ok((config_value, config_str))
+  }
+
+  /// Validates parsed configuration semantics and returns actionable
+  /// warning messages (non-fatal so partial configs still start).
+  #[must_use]
+  pub fn validate(config: &ParsedConfig) -> Vec<String> {
+    let mut warnings = Vec::new();
+
+    if config.workspaces.is_empty() {
+      warnings.push("`workspaces` list is empty.".to_string());
+    }
+
+    let mut seen_workspaces = std::collections::HashSet::new();
+    for ws in &config.workspaces {
+      if !seen_workspaces.insert(ws.name.as_str()) {
+        warnings
+          .push(format!("Duplicate workspace name '{}' in config.", ws.name));
+      }
+      if let Some(ratio) = ws.master_ratio {
+        if !ratio.is_finite() || !(0.1..=0.9).contains(&ratio) {
+          warnings.push(format!(
+            "Workspace '{}' has `master_ratio` {ratio} outside 0.1..=0.9.",
+            ws.name
+          ));
+        }
+      }
+    }
+
+    let global_ratio = config.window_behavior.master_ratio;
+    if !global_ratio.is_finite() || !(0.1..=0.9).contains(&global_ratio) {
+      warnings.push(format!(
+        "`window_behavior.master_ratio` ({global_ratio}) is outside 0.1..=0.9."
+      ));
+    }
+
+    if config.animations.duration_ms > 2000 {
+      warnings.push(format!(
+        "`animations.duration_ms` ({}) exceeds 2000ms and will be clamped.",
+        config.animations.duration_ms
+      ));
+    }
+
+    let mut seen_scratchpads = std::collections::HashSet::new();
+    for sp in &config.scratchpads {
+      if !seen_scratchpads.insert(sp.name.as_str()) {
+        warnings
+          .push(format!("Duplicate scratchpad name '{}' in config.", sp.name));
+      }
+      Self::validate_match_list(&sp.match_window, &mut warnings);
+    }
+
+    for rule in &config.window_rules {
+      Self::validate_match_list(&rule.match_window, &mut warnings);
+    }
+
+    warnings
+  }
+
+  fn validate_match_list(
+    matches: &[WindowMatchConfig],
+    warnings: &mut Vec<String>,
+  ) {
+    let check = |field: &str, m: &Option<MatchType>, out: &mut Vec<String>| {
+      if let Some(match_type) = m {
+        if let Err(err) = match_type.validate_regex() {
+          out.push(format!("Invalid regex in `{field}`: {err}"));
+        }
+      }
+    };
+
+    for m in matches {
+      check("window_process", &m.window_process, warnings);
+      check("window_class", &m.window_class, warnings);
+      check("window_title", &m.window_title, warnings);
+    }
   }
 
   /// Initializes a new config file from the sample config resource.
@@ -104,6 +183,7 @@ impl UserConfig {
     Ok(())
   }
 
+  #[allow(clippy::too_many_lines)]
   fn default_window_rules(
     config_value: &ParsedConfig,
   ) -> Vec<WindowRuleConfig> {
@@ -142,7 +222,7 @@ impl UserConfig {
       run_once: true,
     });
 
-    // Default ignore rules.
+    // Default ignore rules (built-in Windows compatibility preset).
     window_rules.push(WindowRuleConfig {
       commands: vec![InvokeCommand::Ignore],
       match_window: vec![
@@ -185,6 +265,103 @@ impl UserConfig {
           }),
           ..WindowMatchConfig::default()
         },
+        WindowMatchConfig {
+          window_process: Some(MatchType::Equals {
+            // Xbox Game Bar overlay.
+            equals: "GameBar".to_string(),
+          }),
+          ..WindowMatchConfig::default()
+        },
+        WindowMatchConfig {
+          window_process: Some(MatchType::Equals {
+            // Status bars: Zebar and YASB.
+            equals: "zebar".to_string(),
+          }),
+          ..WindowMatchConfig::default()
+        },
+        WindowMatchConfig {
+          window_process: Some(MatchType::Equals {
+            equals: "yasb".to_string(),
+          }),
+          ..WindowMatchConfig::default()
+        },
+        WindowMatchConfig {
+          // Browser Picture-in-Picture popups.
+          window_title: Some(MatchType::Regex {
+            regex: "[Pp]icture.in.[Pp]icture".to_string(),
+          }),
+          window_class: Some(MatchType::Regex {
+            regex: "Chrome_WidgetWin_1|MozillaDialogClass".to_string(),
+          }),
+          ..WindowMatchConfig::default()
+        },
+        WindowMatchConfig {
+          // PowerToys Peek, PowerAccent, ColorPicker, CropAndLock.
+          window_process: Some(MatchType::Equals {
+            equals: "PowerToys".to_string(),
+          }),
+          window_title: Some(MatchType::Regex {
+            regex: ".*? - Peek|Color Picker|Crop And Lock".to_string(),
+          }),
+          ..WindowMatchConfig::default()
+        },
+        WindowMatchConfig {
+          window_process: Some(MatchType::Equals {
+            equals: "PowerToys".to_string(),
+          }),
+          window_class: Some(MatchType::Regex {
+            regex: r"HwndWrapper\[PowerToys\.PowerAccent.*?\]".to_string(),
+          }),
+          ..WindowMatchConfig::default()
+        },
+        WindowMatchConfig {
+          // Microsoft Office splash/helper windows (non-main).
+          window_process: Some(MatchType::Equals {
+            equals: "EXCEL".to_string(),
+          }),
+          window_class: Some(MatchType::NotRegex {
+            not_regex: "XLMAIN".to_string(),
+          }),
+          ..WindowMatchConfig::default()
+        },
+        WindowMatchConfig {
+          window_process: Some(MatchType::Equals {
+            equals: "WINWORD".to_string(),
+          }),
+          window_class: Some(MatchType::NotRegex {
+            not_regex: "OpusApp".to_string(),
+          }),
+          ..WindowMatchConfig::default()
+        },
+        WindowMatchConfig {
+          window_process: Some(MatchType::Equals {
+            equals: "POWERPNT".to_string(),
+          }),
+          window_class: Some(MatchType::NotRegex {
+            not_regex: "PPTFrameClass".to_string(),
+          }),
+          ..WindowMatchConfig::default()
+        },
+        WindowMatchConfig {
+          // Steam small notification / overlay popups.
+          window_process: Some(MatchType::Equals {
+            equals: "steamwebhelper".to_string(),
+          }),
+          window_title: Some(MatchType::Equals {
+            equals: "notificationtoasts".to_string(),
+          }),
+          ..WindowMatchConfig::default()
+        },
+        WindowMatchConfig {
+          // Discord updater splash.
+          window_process: Some(MatchType::Equals {
+            equals: "Update".to_string(),
+          }),
+          window_title: Some(MatchType::Equals {
+            equals: "Discord Updater".to_string(),
+          }),
+          ..WindowMatchConfig::default()
+        },
       ],
       on: vec![WindowRuleEvent::Manage],
       run_once: true,
@@ -198,8 +375,14 @@ impl UserConfig {
   ) -> HashMap<WindowRuleEvent, Vec<WindowRuleConfig>> {
     let mut window_rules_by_event = HashMap::new();
 
-    // Combine user-defined window rules with the default ones.
-    let default_window_rules = Self::default_window_rules(config_value);
+    // Combine user-defined window rules with the built-in compatibility
+    // ruleset (unless disabled via `general.use_default_window_rules`).
+    let default_window_rules = if config_value.general.use_default_window_rules
+    {
+      Self::default_window_rules(config_value)
+    } else {
+      Vec::new()
+    };
     let all_window_rules = config_value
       .window_rules
       .iter()
@@ -483,5 +666,30 @@ scratchpads:
       .resolve(&parsed.gaps);
     assert_eq!(resolved_gaps.inner_gap.amount, 8.0);
     assert_eq!(resolved_gaps.outer_gap, parsed.gaps.outer_gap);
+  }
+
+  #[test]
+  fn validator_flags_duplicates_bad_regex_and_out_of_range_values() {
+    let yaml = r"
+animations:
+  duration_ms: 5000
+window_behavior:
+  master_ratio: 1.5
+workspaces:
+  - name: '1'
+  - name: '1'
+scratchpads:
+  - name: 'term'
+    match:
+      - window_title: { regex: '[unclosed' }
+  - name: 'term'
+";
+    let parsed: ParsedConfig = serde_yaml::from_str(yaml).unwrap();
+    let warnings = UserConfig::validate(&parsed);
+    assert!(warnings.iter().any(|w| w.contains("Duplicate workspace")));
+    assert!(warnings.iter().any(|w| w.contains("Duplicate scratchpad")));
+    assert!(warnings.iter().any(|w| w.contains("Invalid regex")));
+    assert!(warnings.iter().any(|w| w.contains("master_ratio")));
+    assert!(warnings.iter().any(|w| w.contains("duration_ms")));
   }
 }

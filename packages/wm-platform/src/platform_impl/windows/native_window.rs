@@ -34,7 +34,8 @@ use windows::{
     },
     UI::{
       Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT,
+        GetAsyncKeyState, ReleaseCapture, SendInput, INPUT, INPUT_0,
+        INPUT_MOUSE, MOUSEINPUT,
       },
       WindowsAndMessaging::{
         BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos,
@@ -42,18 +43,18 @@ use windows::{
         GetForegroundWindow, GetLayeredWindowAttributes, GetShellWindow,
         GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
         GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-        IsZoomed, SendNotifyMessageW, SetForegroundWindow,
+        IsZoomed, PostMessageW, SendNotifyMessageW, SetForegroundWindow,
         SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPlacement,
         SetWindowPos, ShowWindowAsync, WindowFromPoint, GA_ROOT,
         GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_NOTOPMOST, HWND_TOP,
         HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
-        LWA_COLORKEY, SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
-        SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
-        SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA,
-        WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-        WPF_ASYNCWINDOWPLACEMENT, WS_DLGFRAME, WS_EX_LAYERED,
-        WS_THICKFRAME,
+        LWA_COLORKEY, SC_MOVE, SC_SIZE, SET_WINDOW_POS_FLAGS,
+        SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
+        SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
+        SW_RESTORE, SW_SHOWNA, WINDOWPLACEMENT, WINDOW_EX_STYLE,
+        WINDOW_STYLE, WM_CLOSE, WM_SYSCOMMAND, WPF_ASYNCWINDOWPLACEMENT,
+        WS_DLGFRAME, WS_EX_LAYERED, WS_THICKFRAME,
       },
     },
   },
@@ -62,7 +63,8 @@ use windows::{
 use super::com::{IApplicationView, COM_INIT};
 use crate::{
   BackdropStyle, Color, CornerStyle, Delta, Dispatcher, LengthValue,
-  OpacityValue, Point, Rect, RectDelta, WindowId, WindowZOrder,
+  OpacityValue, Point, Rect, RectDelta, ResizeEdge, WindowId,
+  WindowZOrder,
 };
 
 /// Magic number used to identify programmatic mouse inputs from our own
@@ -1075,6 +1077,48 @@ impl NativeWindow {
     self.set_transparency(&OpacityValue::from_alpha(target_alpha))
   }
 
+  /// Implements [`NativeWindowWindowsExt::begin_interactive_move`].
+  pub(crate) fn begin_interactive_move(&self) -> crate::Result<()> {
+    unsafe {
+      let _ = ReleaseCapture();
+      PostMessageW(
+        self.hwnd(),
+        WM_SYSCOMMAND,
+        windows::Win32::Foundation::WPARAM((SC_MOVE | 0x0002) as usize),
+        LPARAM(0),
+      )?;
+    }
+    Ok(())
+  }
+
+  /// Implements [`NativeWindowWindowsExt::begin_interactive_resize`].
+  pub(crate) fn begin_interactive_resize(
+    &self,
+    edge: ResizeEdge,
+  ) -> crate::Result<()> {
+    let wmsz: u32 = match edge {
+      ResizeEdge::Left => 1,
+      ResizeEdge::Right => 2,
+      ResizeEdge::Top => 3,
+      ResizeEdge::TopLeft => 4,
+      ResizeEdge::TopRight => 5,
+      ResizeEdge::Bottom => 6,
+      ResizeEdge::BottomLeft => 7,
+      ResizeEdge::BottomRight => 8,
+    };
+
+    unsafe {
+      let _ = ReleaseCapture();
+      PostMessageW(
+        self.hwnd(),
+        WM_SYSCOMMAND,
+        windows::Win32::Foundation::WPARAM((SC_SIZE | wmsz) as usize),
+        LPARAM(0),
+      )?;
+    }
+    Ok(())
+  }
+
   /// Whether the window is cloaked. For some UWP apps, `WS_VISIBLE` will
   /// be present even if the window isn't actually visible. The
   /// `DWMWA_CLOAKED` attribute is used to check whether these apps are
@@ -1248,6 +1292,14 @@ pub(crate) fn defer_window_positions(
   }
 
   Ok(())
+}
+
+/// Implements [`crate::is_virtual_key_down`].
+#[must_use]
+pub(crate) fn is_virtual_key_down(vk: u16) -> bool {
+  #[allow(clippy::cast_sign_loss)]
+  let state = unsafe { GetAsyncKeyState(i32::from(vk)) } as u16;
+  (state & 0x8000) != 0
 }
 
 /// Gets the `NativeWindow` instance of the desktop window.

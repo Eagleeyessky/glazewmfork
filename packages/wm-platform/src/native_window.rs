@@ -397,6 +397,52 @@ pub trait NativeWindowWindowsExt {
   ///
   /// This method is only available on Windows.
   fn opacity(&self) -> crate::Result<OpacityValue>;
+
+  /// Initiates a native OS interactive drag move on this window from
+  /// anywhere inside its bounds (Hyprland/Astur-style `Alt`+LMB move).
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn begin_interactive_move(&self) -> crate::Result<()>;
+
+  /// Initiates a native OS interactive resize on this window from the
+  /// specified edge or corner (Hyprland/Astur-style `Alt`+RMB resize).
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn begin_interactive_resize(
+    &self,
+    edge: ResizeEdge,
+  ) -> crate::Result<()>;
+}
+
+/// Target edge or corner for native interactive resizing via
+/// `WM_SYSCOMMAND (SC_SIZE)`.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResizeEdge {
+  Left,
+  Right,
+  Top,
+  TopLeft,
+  TopRight,
+  Bottom,
+  BottomLeft,
+  BottomRight,
+}
+
+/// Returns whether the given Win32 virtual-key code is currently held
+/// down.
+///
+/// # Platform-specific
+///
+/// This function is only available on Windows.
+#[cfg(target_os = "windows")]
+#[must_use]
+pub fn is_virtual_key_down(vk: u16) -> bool {
+  platform_impl::is_virtual_key_down(vk)
 }
 
 #[cfg(target_os = "windows")]
@@ -540,6 +586,17 @@ impl NativeWindowWindowsExt for NativeWindow {
 
   fn opacity(&self) -> crate::Result<OpacityValue> {
     self.inner.opacity()
+  }
+
+  fn begin_interactive_move(&self) -> crate::Result<()> {
+    self.inner.begin_interactive_move()
+  }
+
+  fn begin_interactive_resize(
+    &self,
+    edge: ResizeEdge,
+  ) -> crate::Result<()> {
+    self.inner.begin_interactive_resize(edge)
   }
 }
 

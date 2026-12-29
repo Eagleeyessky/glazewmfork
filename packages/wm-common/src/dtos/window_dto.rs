@@ -29,4 +29,8 @@ pub struct WindowDto {
   pub class_name: String,
   pub process_name: String,
   pub active_drag: Option<ActiveDrag>,
+  #[serde(default)]
+  pub is_sticky: bool,
+  #[serde(default)]
+  pub is_title_bar_hidden: bool,
 }

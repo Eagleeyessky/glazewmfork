@@ -38,13 +38,20 @@ pub fn update_workspace_config(
       .bind_to_monitor
       .or(current_config.bind_to_monitor),
     keep_alive: new_config.keep_alive.unwrap_or(current_config.keep_alive),
-    layout: current_config.layout,
-    master_ratio: current_config.master_ratio,
+    layout: new_config.layout.or(current_config.layout),
+    master_ratio: new_config.master_ratio.or(current_config.master_ratio),
     default_tiling_direction: current_config.default_tiling_direction,
     gaps: current_config.gaps,
   };
 
   workspace.set_config(updated_config);
+
+  if let Some(layout) = new_config.layout {
+    workspace.set_active_layout(layout);
+  }
+  if let Some(ratio) = new_config.master_ratio {
+    workspace.set_active_master_ratio(ratio);
+  }
 
   sort_workspaces(
     &workspace.monitor().context("No displayed workspace.")?,

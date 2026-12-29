@@ -6,7 +6,7 @@ use tracing::Level;
 use uuid::Uuid;
 use wm_platform::{Delta, Direction, LengthValue, OpacityValue};
 
-use crate::TilingDirection;
+use crate::{TilingDirection, TilingLayout};
 
 const VERSION: &str = env!("VERSION_NUMBER");
 
@@ -126,6 +126,8 @@ pub enum QueryCommand {
   TilingDirection,
   /// Outputs all monitors.
   Monitors,
+  /// Outputs all configured and active dropdown scratchpads.
+  Scratchpads,
   /// Outputs all windows.
   Windows,
   /// Outputs all active workspaces.
@@ -160,10 +162,19 @@ pub enum SubscribableEvent {
 #[derive(Clone, Debug, Parser, PartialEq, Serialize)]
 pub enum InvokeCommand {
   AdjustBorders(InvokeAdjustBordersCommand),
+  /// Adjusts the focused workspace's `master_stack` master ratio by a
+  /// relative delta (e.g. `--delta +0.05` or `--delta -0.05`).
+  AdjustMasterRatio {
+    #[clap(long, allow_hyphen_values = true)]
+    delta: f32,
+  },
   /// Equalizes the tiling sizes of all tiling containers in the focused
   /// workspace.
   BalanceSizes,
   Close,
+  /// Cycles the focused workspace through layouts (`manual` -> `dwindle`
+  /// -> `master_stack` -> `columns` -> `monocle`).
+  CycleLayout,
   Focus(InvokeFocusCommand),
   Ignore,
   Move(InvokeMoveCommand),
@@ -224,6 +235,11 @@ pub enum InvokeCommand {
     #[clap(long, default_missing_value = "true", require_equals = true, num_args = 0..=1)]
     maximized: Option<bool>,
   },
+  /// Sets the focused workspace's tiling layout at runtime.
+  SetLayout {
+    #[clap(long, value_enum)]
+    layout: TilingLayout,
+  },
   SetMinimized,
   SetTiling,
   SetTitleBarVisibility {
@@ -255,6 +271,12 @@ pub enum InvokeCommand {
     maximized: Option<bool>,
   },
   ToggleMinimized,
+  /// Toggles `monocle` mode on the focused workspace, remembering its
+  /// previous layout.
+  ToggleMonocle,
+  /// Pins or unpins the focused window as sticky so it follows across
+  /// workspace switches on its monitor.
+  ToggleSticky,
   ToggleTiling,
   ToggleTilingDirection,
   SetTilingDirection {
@@ -512,6 +534,12 @@ pub struct InvokeUpdateWorkspaceConfig {
 
   #[clap(long)]
   pub keep_alive: Option<bool>,
+
+  #[clap(long, value_enum)]
+  pub layout: Option<TilingLayout>,
+
+  #[clap(long)]
+  pub master_ratio: Option<f32>,
 }
 
 #[cfg(test)]

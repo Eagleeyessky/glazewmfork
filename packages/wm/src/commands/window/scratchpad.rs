@@ -275,6 +275,7 @@ fn show_scratchpad_window(
   }
   #[cfg(not(target_os = "windows"))]
   {
+    let _ = window.native().focus();
     if let Ok(rect) = window.to_rect() {
       let _ = window.native().set_frame(&rect);
     }

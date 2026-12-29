@@ -4,7 +4,7 @@ use wm_common::{
   FloatingStateConfig, FullscreenStateConfig, HideMethod, WindowState,
 };
 #[cfg(target_os = "windows")]
-use wm_platform::{NativeWindowWindowsExt, OverlayStyle};
+use wm_platform::{NativeWindowWindowsExt, OverlayStyle, OverlayZOrder};
 #[cfg(target_os = "macos")]
 use wm_platform::{LengthValue, MouseButton, RectDelta};
 use wm_platform::{NativeWindow, Rect};
@@ -568,8 +568,16 @@ fn update_drag_state(
             * scale_factor)
             .round()
             .max(0.0) as u32,
+          glow_radius: 0,
+          glow_intensity: 0.0,
         };
-        state.drag_preview_overlay.show(&preview_rect, &style, None);
+        // Place the translucent drop-zone preview cleanly *underneath*
+        // the dragged window (like Win11 Snap Assist / Hyprland).
+        state.drag_preview_overlay.show(
+          &preview_rect,
+          &style,
+          OverlayZOrder::Below(current_window.native().id()),
+        );
       } else {
         state.drag_preview_overlay.hide();
       }

@@ -1,5 +1,17 @@
 use crate::{platform_impl, Color, Dispatcher, Rect, WindowId};
 
+/// Z-order placement policy for a click-through layered overlay window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OverlayZOrder {
+  /// Always above all normal and topmost windows.
+  TopMost,
+  /// Directly above the specified window, matching its topmost band.
+  Above(WindowId),
+  /// Directly beneath the specified window, matching its topmost band
+  /// (ideal for drag drop-zone previews underneath the dragged window).
+  Below(WindowId),
+}
+
 /// Visual styling specification for a click-through layered overlay window.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OverlayStyle {
@@ -21,6 +33,16 @@ pub struct OverlayStyle {
 
   /// Rounded corner radius in pixels.
   pub corner_radius: u32,
+
+  /// Optional soft outer glow/halo radius in pixels (`0` disables glow).
+  ///
+  /// When non-zero, the caller should expand the overlay `Rect` outward
+  /// by `glow_radius` on all four sides so the crisp border ring sits
+  /// flush with the target window while the halo radiates cleanly outside.
+  pub glow_radius: u32,
+
+  /// Peak opacity multiplier (`0.0..=1.0`) for the soft outer glow halo.
+  pub glow_intensity: f32,
 }
 
 /// Click-through, non-activating layered overlay window used for custom
@@ -33,7 +55,8 @@ pub struct OverlayStyle {
 /// # Platform-specific
 ///
 /// - **Windows**: Uses a `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
-///   | WS_EX_TOOLWINDOW` popup window rendered via `UpdateLayeredWindow`.
+///   | WS_EX_TOOLWINDOW` popup window rendered via `UpdateLayeredWindow`
+///   with a persistent reusable DIB surface.
 /// - **macOS**: Currently a no-op stub.
 #[derive(Clone)]
 pub struct OverlayWindow {
@@ -49,17 +72,14 @@ impl OverlayWindow {
     }
   }
 
-  /// Shows or updates the overlay at `rect` with `style`.
-  ///
-  /// When `above_window` is `Some` and the overlay is not `topmost`, the
-  /// overlay is stacked directly above that window in z-order.
+  /// Shows or updates the overlay at `rect` with `style` and `z_order`.
   pub fn show(
     &self,
     rect: &Rect,
     style: &OverlayStyle,
-    above_window: Option<WindowId>,
+    z_order: OverlayZOrder,
   ) {
-    self.inner.show(rect, style, above_window);
+    self.inner.show(rect, style, z_order);
   }
 
   /// Hides the overlay without destroying its underlying handle.
@@ -75,13 +95,14 @@ pub fn dwm_flush() {
 }
 
 /// Rasterizes an anti-aliased rounded rectangle (solid or 2-stop linear
-/// gradient border, with optional translucent fill) into a 32-bit
-/// premultiplied BGRA buffer of size `width * height * 4`.
+/// gradient border, optional soft outer glow halo, and optional
+/// translucent fill) into a 32-bit premultiplied BGRA buffer of size
+/// `width * height * 4`.
 ///
-/// Only runs per-pixel SDF evaluation along the outer border/corner strips:
-/// - In hollow mode (`fill_color.is_none()`), interior pixels are untouched
-///   (or skipped when `already_zeroed` is `true`, avoiding unnecessary
-///   page faults on freshly created `CreateDIBSection` buffers).
+/// Only runs per-pixel SDF evaluation along the outer border/corner/glow
+/// strips:
+/// - In hollow mode (`fill_color.is_none()`), interior pixels are skipped
+///   when `already_zeroed` is `true`, avoiding unnecessary page faults.
 /// - In filled mode (`fill_color.is_some()`), the uniform interior is
 ///   bulk-filled directly with the precomputed premultiplied BGRA pixel.
 #[cfg(any(target_os = "windows", test))]
@@ -107,8 +128,16 @@ pub(crate) fn rasterize_overlay_bgra(
   let wf = width as f32;
   #[allow(clippy::cast_precision_loss)]
   let hf = height as f32;
-  let hx = wf * 0.5;
-  let hy = hf * 0.5;
+  let cx = wf * 0.5;
+  let cy = hf * 0.5;
+
+  #[allow(clippy::cast_precision_loss)]
+  let glow_pad = (style.glow_radius as f32).min((cx - 1.0).min(cy - 1.0).max(0.0));
+  let glow_intensity = style.glow_intensity.clamp(0.0, 1.0);
+
+  // Half-extents of the crisp rounded rectangle (inset by `glow_pad`).
+  let hx = (cx - glow_pad).max(1.0);
+  let hy = (cy - glow_pad).max(1.0);
 
   #[allow(clippy::cast_precision_loss)]
   let radius = (style.corner_radius as f32).min(hx.min(hy));
@@ -121,23 +150,34 @@ pub(crate) fn rasterize_overlay_bgra(
   let proj_extent = (hx * dir_x.abs() + hy * dir_y.abs()).max(1.0);
 
   let margin = style
-    .border_width
+    .glow_radius
+    .saturating_add(style.border_width)
     .saturating_add(style.corner_radius)
     .saturating_add(2) as usize;
 
   let write_pixel = |buf: &mut [u8], x: usize, y: usize| {
     #[allow(clippy::cast_precision_loss)]
-    let dx = (x as f32 + 0.5) - hx;
+    let dx = (x as f32 + 0.5) - cx;
     #[allow(clippy::cast_precision_loss)]
-    let dy = (y as f32 + 0.5) - hy;
+    let dy = (y as f32 + 0.5) - cy;
 
     let qx = dx.abs() - (hx - radius);
     let qy = dy.abs() - (hy - radius);
     let sd = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius;
 
-    // 1px smooth anti-aliased edge coverage.
+    // 1px smooth anti-aliased edge coverage for the crisp rounded rect.
     let outer_cov = (0.5 - sd).clamp(0.0, 1.0);
-    if outer_cov <= 0.0 {
+
+    // Smooth soft outer glow falloff radiating outward from `sd > 0`.
+    let glow_cov = if glow_pad > 0.5 && glow_intensity > 0.0 && sd > -0.5 {
+      let norm = ((sd + 0.5) / glow_pad).clamp(0.0, 1.0);
+      let falloff = (1.0 - norm).powi(2) * (-1.8 * norm).exp();
+      (falloff * glow_intensity * (1.0 - outer_cov)).clamp(0.0, 1.0)
+    } else {
+      0.0
+    };
+
+    if outer_cov <= 0.0 && glow_cov <= 0.0 {
       return;
     }
 
@@ -147,6 +187,7 @@ pub(crate) fn rasterize_overlay_bgra(
       outer_cov
     };
     let border_cov = (outer_cov - inner_cov).clamp(0.0, 1.0);
+    let stroke_cov = (border_cov + glow_cov).clamp(0.0, 1.0);
 
     let (br, bg, bb, ba) = if let Some(grad) = &style.gradient_color {
       let t = (((dx * dir_x + dy * dir_y) / proj_extent) * 0.5 + 0.5)
@@ -166,7 +207,7 @@ pub(crate) fn rasterize_overlay_bgra(
       )
     };
 
-    let border_alpha = (ba / 255.0) * border_cov;
+    let border_alpha = (ba / 255.0) * stroke_cov;
 
     let (mut out_r, mut out_g, mut out_b, mut out_a) = (
       br * border_alpha,
@@ -200,7 +241,7 @@ pub(crate) fn rasterize_overlay_bgra(
   };
 
   if margin.saturating_mul(2) < w && margin.saturating_mul(2) < h {
-    // Top and bottom full-width border/corner strips.
+    // Top and bottom full-width border/corner/glow strips.
     for y in 0..margin {
       for x in 0..w {
         write_pixel(pixels, x, y);
@@ -288,6 +329,8 @@ mod tests {
       gradient_angle_deg: 0.0,
       border_width: 4,
       corner_radius: 6,
+      glow_radius: 0,
+      glow_intensity: 0.0,
     };
 
     let (w, h) = (64u32, 64u32);
@@ -332,6 +375,8 @@ mod tests {
       gradient_angle_deg: 0.0,
       border_width: 2,
       corner_radius: 4,
+      glow_radius: 0,
+      glow_intensity: 0.0,
     };
 
     // Use a size large enough to exercise the fast interior bulk-fill path.
@@ -342,6 +387,51 @@ mod tests {
     assert_eq!(buf[center + 3], 64);
 
     // Premultiplied alpha invariant must hold across all pixels.
+    for px in buf.chunks_exact(4) {
+      assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
+    }
+  }
+
+  #[test]
+  fn glow_border_renders_soft_outer_halo_with_valid_premultiplied_alpha() {
+    let style = OverlayStyle {
+      fill_color: None,
+      border_color: Color {
+        r: 137,
+        g: 180,
+        b: 250,
+        a: 255,
+      },
+      gradient_color: Some(Color {
+        r: 203,
+        g: 166,
+        b: 247,
+        a: 255,
+      }),
+      gradient_angle_deg: 45.0,
+      border_width: 3,
+      corner_radius: 8,
+      glow_radius: 10,
+      glow_intensity: 0.55,
+    };
+
+    let (w, h) = (96u32, 96u32);
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    rasterize_overlay_bgra(w, h, &style, &mut buf, true);
+
+    // Center stays transparent.
+    let center = ((48 * 96 + 48) * 4) as usize;
+    assert_eq!(buf[center + 3], 0);
+
+    // Outer glow halo just outside the inset border (y=6, x=48) is softly
+    // translucent (>0 and <255), while the border itself (y=11, x=48) is
+    // fully opaque.
+    let halo = ((6 * 96 + 48) * 4) as usize;
+    let ring = ((11 * 96 + 48) * 4) as usize;
+    assert!(buf[halo + 3] > 0 && buf[halo + 3] < 200);
+    assert_eq!(buf[ring + 3], 255);
+
+    // Premultiplied alpha invariant holds across every pixel.
     for px in buf.chunks_exact(4) {
       assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
     }

@@ -44,6 +44,18 @@ general:
   # (Windows-only) without modifying the global OS animation setting.
   disable_window_transitions: false
 
+  # Hyprland/Astur-style modifier + mouse controls (Windows-only):
+  # Hold the modifier and left-drag anywhere on a window to move/swap, or
+  # right-drag anywhere on a window to resize from the nearest edge/corner.
+  mouse_controls:
+    enabled: false
+    # Allowed values: 'alt', 'win', 'ctrl_alt', 'alt_shift'.
+    modifier: 'alt'
+
+  # Include built-in compatibility ignore/float rules for common Windows
+  # apps (PowerToys, Zebar/YASB, dialogs, PiP, Steam/Discord/Office popups).
+  use_default_window_rules: true
+
 animations:
   # Enable smooth DWM-paced window layout animations (Windows-only).
   enabled: false
@@ -88,8 +100,10 @@ window_effects:
     border:
       enabled: true
       color: '#8dbcff'
-      # Optional distinct border color for floating windows.
+      # Optional distinct border colors by window/layout state.
       # floating_color: '#f5a97f'
+      # monocle_color: '#a6e3a1'
+      # sticky_color: '#f9e2af'
       # Smart borders: hide border when only one tiling window is open.
       hide_on_single_window: false
       # Use a click-through layered overlay border (works on Win10 & Win11).
@@ -100,6 +114,9 @@ window_effects:
       # Optional 2-stop linear gradient border (when `use_overlay: true`).
       # gradient_color: '#cba6f7'
       # gradient_angle_deg: 45.0
+      # Optional Hyprland-style soft outer glow halo (when `use_overlay: true`).
+      glow_radius_px: 0
+      glow_intensity: 0.45
 
     # Tint the window's title bar background (Windows 11).
     caption_color:
@@ -186,6 +203,8 @@ window_behavior:
   # - 'manual': Classic i3-style explicit split direction (default).
   # - 'dwindle': Automatically split the focused window along its longer axis.
   # - 'master_stack': Keep the first pane as master and stack additional panes.
+  # - 'columns': Side-by-side balanced columns (ideal for ultrawides).
+  # - 'monocle': Focused tiling window fills 100% of the workspace area.
   layout: 'manual'
 
   # Master pane width/height ratio (0.1..0.9) when `layout: 'master_stack'`.
@@ -313,6 +332,16 @@ keybindings:
   #   bindings: ['alt+ctrl+l']
   # - commands: ['promote-master']
   #   bindings: ['alt+shift+enter']
+  # - commands: ['toggle-monocle']
+  #   bindings: ['alt+z']
+  # - commands: ['cycle-layout']
+  #   bindings: ['alt+shift+l']
+  # - commands: ['adjust-master-ratio --delta +0.05']
+  #   bindings: ['alt+ctrl+equal']
+  # - commands: ['adjust-master-ratio --delta -0.05']
+  #   bindings: ['alt+ctrl+minus']
+  # - commands: ['toggle-sticky']
+  #   bindings: ['alt+shift+s']
   # - commands: ['toggle-scratchpad --name term']
   #   bindings: ['alt+grave']
 

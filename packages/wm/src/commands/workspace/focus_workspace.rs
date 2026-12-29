@@ -5,6 +5,7 @@ use super::activate_workspace;
 use crate::{
   commands::{
     container::{move_container_within_tree, set_focused_descendant},
+    window::relocate_sticky_windows,
     workspace::deactivate_workspace,
   },
   models::WorkspaceTarget,
@@ -59,6 +60,10 @@ pub fn focus_workspace(
       .monitor()
       .and_then(|monitor| monitor.displayed_workspace())
       .context("No workspace is currently displayed.")?;
+
+    // Relocate any sticky windows pinned on `displayed_workspace` onto
+    // `target_workspace` so they stay visible across workspace switches.
+    relocate_sticky_windows(&displayed_workspace, &target_workspace, state);
 
     // Set focus to whichever visible window last had focus in workspace
     // (skipping hidden scratchpads). If the workspace has no visible

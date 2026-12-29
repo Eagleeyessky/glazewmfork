@@ -1,4 +1,4 @@
-use crate::{Dispatcher, OverlayStyle, Rect, WindowId};
+use crate::{Dispatcher, OverlayStyle, OverlayZOrder, Rect};
 
 /// macOS no-op stub for [`crate::OverlayWindow`].
 #[derive(Clone)]
@@ -16,7 +16,7 @@ impl OverlayWindow {
     &self,
     _rect: &Rect,
     _style: &OverlayStyle,
-    _above_window: Option<WindowId>,
+    _z_order: OverlayZOrder,
   ) {
   }
 

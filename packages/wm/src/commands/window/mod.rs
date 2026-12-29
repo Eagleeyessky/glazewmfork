@@ -8,6 +8,7 @@ mod scratchpad;
 mod set_window_position;
 mod set_window_size;
 mod swap_window_in_direction;
+mod toggle_sticky;
 mod unmanage_window;
 mod update_window_state;
 
@@ -21,5 +22,6 @@ pub use scratchpad::*;
 pub use set_window_position::*;
 pub use set_window_size::*;
 pub use swap_window_in_direction::*;
+pub use toggle_sticky::*;
 pub use unmanage_window::*;
 pub use update_window_state::*;

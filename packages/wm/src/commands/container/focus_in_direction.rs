@@ -19,6 +19,25 @@ pub fn focus_in_direction(
 ) -> anyhow::Result<()> {
   let focus_target = match origin_container {
     Container::TilingWindow(_) => {
+      // In Monocle layout, cycle cleanly through all tiling windows on the
+      // workspace (wrapping around) and bring the newly focused pane on top.
+      if let Some(workspace) = origin_container
+        .workspace()
+        .filter(crate::models::Workspace::is_monocle)
+      {
+        let monocle_target =
+          monocle_focus_target(origin_container, &workspace, direction);
+        if let Some(target) = monocle_target {
+          set_focused_descendant(&target, None);
+          state
+            .pending_sync
+            .queue_focus_change()
+            .queue_cursor_jump()
+            .queue_workspace_to_reorder(workspace);
+          return Ok(());
+        }
+      }
+
       // If a suitable focus target isn't found in the current workspace,
       // attempt to find a workspace in the given direction.
       tiling_focus_target(origin_container, direction)?.map_or_else(
@@ -52,6 +71,34 @@ pub fn focus_in_direction(
   }
 
   Ok(())
+}
+
+fn monocle_focus_target(
+  origin_container: &Container,
+  workspace: &crate::models::Workspace,
+  direction: &Direction,
+) -> Option<Container> {
+  let tiling_windows: Vec<Container> = workspace
+    .descendants()
+    .filter(Container::is_tiling_window)
+    .collect();
+
+  if tiling_windows.len() <= 1 {
+    return None;
+  }
+
+  let idx = tiling_windows
+    .iter()
+    .position(|c| c.id() == origin_container.id())?;
+
+  let next_idx = match direction {
+    Direction::Right | Direction::Down => (idx + 1) % tiling_windows.len(),
+    Direction::Left | Direction::Up => {
+      (idx + tiling_windows.len() - 1) % tiling_windows.len()
+    }
+  };
+
+  tiling_windows.get(next_idx).cloned()
 }
 
 fn floating_focus_target(
@@ -238,6 +285,42 @@ mod tests {
         .unwrap()
         .id(),
       f3.id()
+    );
+  }
+
+  #[test]
+  fn monocle_focus_cycles_and_wraps_all_tiling_windows() {
+    use crate::models::TilingWindow;
+
+    let w1 = TilingWindow::mock().call();
+    let w2 = TilingWindow::mock().call();
+    let w3 = TilingWindow::mock().call();
+    let ws = Workspace::mock()
+      .tiling_containers(vec![
+        w1.clone().into(),
+        w2.clone().into(),
+        w3.clone().into(),
+      ])
+      .call();
+    let _monitor = Monitor::mock().workspaces(vec![ws.clone()]).call();
+
+    assert_eq!(
+      monocle_focus_target(&w1.clone().into(), &ws, &Direction::Right)
+        .unwrap()
+        .id(),
+      w2.id()
+    );
+    assert_eq!(
+      monocle_focus_target(&w3.clone().into(), &ws, &Direction::Right)
+        .unwrap()
+        .id(),
+      w1.id()
+    );
+    assert_eq!(
+      monocle_focus_target(&w1.clone().into(), &ws, &Direction::Left)
+        .unwrap()
+        .id(),
+      w3.id()
     );
   }
 }

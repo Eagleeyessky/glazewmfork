@@ -19,17 +19,20 @@ use wm_platform::{
 
 use crate::{
   commands::{
-    container::set_focused_descendant,
+    container::{enforce_master_ratio, set_focused_descendant},
     general::platform_sync,
     monitor::{add_monitor, move_bounded_workspaces_to_new_monitor},
     window::{manage_window, unmanage_window},
+    workspace::reorganize_as_master_stack,
   },
   models::{
     Container, Monitor, NativeMonitorProperties, RootContainer,
     WindowContainer, Workspace, WorkspaceTarget,
   },
   pending_sync::PendingSync,
-  traits::{CommonGetters, PositionGetters, WindowGetters},
+  traits::{
+    CommonGetters, PositionGetters, TilingDirectionGetters, WindowGetters,
+  },
   user_config::UserConfig,
 };
 
@@ -72,6 +75,10 @@ pub struct WmState {
 
   /// Container IDs of scratchpad windows that are currently hidden.
   pub hidden_scratchpads: HashSet<Uuid>,
+
+  /// Container IDs of sticky windows pinned across workspace switches on
+  /// their monitor.
+  pub sticky_windows: HashSet<Uuid>,
 
   /// Per-window visual effect overrides preserved across focus changes.
   pub window_effect_overrides: HashMap<WindowId, WindowEffectOverrides>,
@@ -139,7 +146,9 @@ impl WmState {
     exit_tx: mpsc::UnboundedSender<()>,
   ) -> Self {
     let border_overlay = OverlayWindow::new(false, dispatcher.clone());
-    let drag_preview_overlay = OverlayWindow::new(true, dispatcher.clone());
+    // Non-topmost so `OverlayZOrder::Below(dragged_window)` places the
+    // drop-zone preview cleanly underneath the window being dragged.
+    let drag_preview_overlay = OverlayWindow::new(false, dispatcher.clone());
 
     Self {
       root_container: RootContainer::new(),
@@ -150,6 +159,7 @@ impl WmState {
       last_rendered_rects: HashMap::new(),
       scratchpads: HashMap::new(),
       hidden_scratchpads: HashSet::new(),
+      sticky_windows: HashSet::new(),
       window_effect_overrides: HashMap::new(),
       initialized_effect_windows: HashSet::new(),
       title_bar_hidden_windows: HashSet::new(),
@@ -224,7 +234,24 @@ impl WmState {
       .queue_all_effects_update();
 
     for workspace in self.workspaces() {
-      self.pending_sync.queue_workspace_to_reorder(workspace);
+      let layout =
+        workspace.effective_layout(config.value.window_behavior.layout);
+      workspace.set_active_layout(layout);
+      workspace.set_active_master_ratio(workspace.effective_master_ratio(
+        config.value.window_behavior.master_ratio,
+      ));
+
+      if layout == wm_common::TilingLayout::MasterStack {
+        let _ = reorganize_as_master_stack(&workspace, config);
+        enforce_master_ratio(&workspace, config);
+      } else if layout == wm_common::TilingLayout::Columns {
+        workspace.set_tiling_direction(wm_common::TilingDirection::Horizontal);
+      }
+
+      self
+        .pending_sync
+        .queue_container_to_redraw(workspace.clone())
+        .queue_workspace_to_reorder(workspace);
     }
 
     platform_sync(self, config)?;

@@ -55,6 +55,7 @@ pub fn ignore_window(
   state.initialized_effect_windows.remove(&native_id);
   state.title_bar_hidden_windows.remove(&native_id);
   state.hidden_scratchpads.remove(&window_id);
+  state.sticky_windows.remove(&window_id);
   state.scratchpads.retain(|_, id| *id != window_id);
 
   state.ignored_windows.push(window.native().clone());

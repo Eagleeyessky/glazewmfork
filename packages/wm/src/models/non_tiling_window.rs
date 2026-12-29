@@ -141,6 +141,8 @@ impl NonTilingWindow {
       class_name: self.native_properties().class_name,
       process_name: self.native_properties().process_name,
       active_drag: self.active_drag(),
+      is_sticky: false,
+      is_title_bar_hidden: false,
     }))
   }
 }

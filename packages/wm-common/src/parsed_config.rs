@@ -211,6 +211,38 @@ pub struct GeneralConfig {
   /// Suppresses per-window DWM transition animations on managed windows
   /// without modifying the global Windows animation setting.
   pub disable_window_transitions: bool,
+
+  /// Hyprland/Astur-style modifier + mouse drag/resize anywhere on a
+  /// window (Windows-only).
+  pub mouse_controls: MouseControlsConfig,
+
+  /// Whether to include the built-in Windows application compatibility
+  /// ruleset (`PowerToys`, dialogs, `PiP`, Steam/Discord/Office popups, etc.).
+  pub use_default_window_rules: bool,
+}
+
+/// Modifier key required for Hyprland/Astur-style anywhere move/resize.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseControlModifier {
+  #[default]
+  Alt,
+  Win,
+  CtrlAlt,
+  AltShift,
+}
+
+/// Hyprland/Astur-style modifier + LMB move / RMB resize anywhere on a
+/// window.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all(serialize = "camelCase"))]
+pub struct MouseControlsConfig {
+  /// Whether modifier + LMB/RMB anywhere drag/resize is enabled.
+  pub enabled: bool,
+
+  /// Modifier key held while pressing left (move) or right (resize) mouse
+  /// button (`alt`, `win`, `ctrl_alt`, or `alt_shift`).
+  pub modifier: MouseControlModifier,
 }
 
 impl Default for GeneralConfig {
@@ -234,6 +266,8 @@ impl Default for GeneralConfig {
       },
       show_all_in_taskbar: false,
       disable_window_transitions: false,
+      mouse_controls: MouseControlsConfig::default(),
+      use_default_window_rules: true,
     }
   }
 }
@@ -279,8 +313,12 @@ pub struct KeybindingConfig {
   pub commands: Vec<InvokeCommand>,
 }
 
-/// Automatic tiling layout strategy for new tiling windows.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+/// Automatic tiling layout strategy for a workspace.
+#[derive(
+  Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize,
+  clap::ValueEnum,
+)]
+#[clap(rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum TilingLayout {
   /// Standard manual split direction (i3-style).
@@ -294,6 +332,29 @@ pub enum TilingLayout {
   /// Keeps slot 0 as the master pane and stacks additional windows in a
   /// perpendicular secondary container.
   MasterStack,
+
+  /// Arranges tiling windows side-by-side in balanced columns (ideal for
+  /// ultrawide monitors).
+  Columns,
+
+  /// Maximizes the focused tiling window to fill 100% of the workspace
+  /// area while preserving the underlying split tree intact.
+  Monocle,
+}
+
+impl TilingLayout {
+  /// Returns the next layout in the standard cycle order
+  /// (`Manual -> Dwindle -> MasterStack -> Columns -> Monocle -> Manual`).
+  #[must_use]
+  pub const fn next(self) -> Self {
+    match self {
+      Self::Manual => Self::Dwindle,
+      Self::Dwindle => Self::MasterStack,
+      Self::MasterStack => Self::Columns,
+      Self::Columns => Self::Monocle,
+      Self::Monocle => Self::Manual,
+    }
+  }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -477,13 +538,22 @@ pub struct BorderEffectConfig {
   /// Optional distinct border color for floating windows.
   pub floating_color: Option<Color>,
 
+  /// Optional distinct border color when the workspace is in `monocle`
+  /// layout (Komorebi-style state indicator).
+  pub monocle_color: Option<Color>,
+
+  /// Optional distinct border color for sticky windows pinned across all
+  /// workspaces.
+  pub sticky_color: Option<Color>,
+
   /// Smart borders: hide the border when only a single tiling window is
   /// present on the workspace.
   pub hide_on_single_window: bool,
 
   /// Render a custom layered overlay border instead of the native 1px
   /// Windows 11 DWM border. Unlocks configurable thickness, corner radius,
-  /// gradients, Windows 10 support, and borderless app compatibility.
+  /// gradients, soft outer glow, Windows 10 support, and borderless app
+  /// compatibility.
   pub use_overlay: bool,
 
   /// Border stroke thickness in pixels when `use_overlay` is enabled.
@@ -502,6 +572,13 @@ pub struct BorderEffectConfig {
 
   /// Gradient angle in degrees when `gradient_color` is set.
   pub gradient_angle_deg: f32,
+
+  /// Optional Hyprland-style soft outer glow radius in pixels around the
+  /// border ring when `use_overlay` is enabled (`0` disables glow).
+  pub glow_radius_px: u32,
+
+  /// Peak opacity multiplier (`0.0..=1.0`) for the soft outer glow halo.
+  pub glow_intensity: f32,
 }
 
 impl Default for BorderEffectConfig {
@@ -515,6 +592,8 @@ impl Default for BorderEffectConfig {
         a: 255,
       },
       floating_color: None,
+      monocle_color: None,
+      sticky_color: None,
       hide_on_single_window: false,
       use_overlay: false,
       width_px: 3,
@@ -522,6 +601,8 @@ impl Default for BorderEffectConfig {
       offset_px: 0,
       gradient_color: None,
       gradient_angle_deg: 45.0,
+      glow_radius_px: 0,
+      glow_intensity: 0.45,
     }
   }
 }
@@ -668,6 +749,20 @@ pub enum MatchType {
 }
 
 impl MatchType {
+  /// Validates any regex pattern in this `MatchType`, returning an error
+  /// message if the regex fails to compile.
+  pub fn validate_regex(&self) -> Result<(), String> {
+    match self {
+      MatchType::Regex { regex }
+      | MatchType::NotRegex { not_regex: regex } => {
+        Regex::new(regex).map(|_| ()).map_err(|err| err.to_string())
+      }
+      MatchType::Equals { .. }
+      | MatchType::Includes { .. }
+      | MatchType::NotEquals { .. } => Ok(()),
+    }
+  }
+
   /// Whether the given value is a match for the match type.
   ///
   /// Compiled regular expressions are cached in-memory so frequent window

@@ -152,21 +152,32 @@ async fn start_wm(
     update_path_env();
   }
 
-  // On Windows, `LeftButtonUp` is not used by `handle_mouse_move`, so only
-  // register raw mouse input when `focus_follows_cursor` is enabled to
-  // avoid processing high-polling-rate mouse packets on the hook thread.
+  // On Windows, only register raw mouse input events actually required by
+  // `focus_follows_cursor` and/or `mouse_controls` to avoid unnecessary
+  // hook-thread work when both are disabled.
   let enabled_mouse_events =
-    |focus_follows_cursor: bool| -> &'static [MouseEventKind] {
+    |focus_follows_cursor: bool,
+     mouse_controls_enabled: bool|
+     -> &'static [MouseEventKind] {
       #[cfg(target_os = "windows")]
       {
-        if focus_follows_cursor {
-          &[MouseEventKind::Move]
-        } else {
-          &[]
+        match (focus_follows_cursor, mouse_controls_enabled) {
+          (true, true) => &[
+            MouseEventKind::Move,
+            MouseEventKind::LeftButtonDown,
+            MouseEventKind::RightButtonDown,
+          ],
+          (true, false) => &[MouseEventKind::Move],
+          (false, true) => &[
+            MouseEventKind::LeftButtonDown,
+            MouseEventKind::RightButtonDown,
+          ],
+          (false, false) => &[],
         }
       }
       #[cfg(not(target_os = "windows"))]
       {
+        let _ = mouse_controls_enabled;
         if focus_follows_cursor {
           &[MouseEventKind::Move, MouseEventKind::LeftButtonUp]
         } else {
@@ -178,8 +189,10 @@ async fn start_wm(
   // Start listening for platform events after populating initial state.
   let mut window_listener = WindowListener::new(dispatcher)?;
   let mut display_listener = DisplayListener::new(dispatcher)?;
-  let initial_mouse_events =
-    enabled_mouse_events(config.value.general.focus_follows_cursor);
+  let initial_mouse_events = enabled_mouse_events(
+    config.value.general.focus_follows_cursor,
+    config.value.general.mouse_controls.enabled,
+  );
   let mut mouse_listener =
     MouseListener::new(initial_mouse_events, dispatcher)?;
   if initial_mouse_events.is_empty() {
@@ -291,15 +304,19 @@ async fn start_wm(
         }
 
         if matches!(wm_event, WmEvent::UserConfigChanged { .. }) {
-          let mouse_events =
-            enabled_mouse_events(config.value.general.focus_follows_cursor);
+          let mouse_events = enabled_mouse_events(
+            config.value.general.focus_follows_cursor,
+            config.value.general.mouse_controls.enabled,
+          );
           mouse_listener.set_enabled_events(mouse_events)?;
           if wm.state.is_paused || mouse_events.is_empty() {
             let _ = mouse_listener.enable(false);
           }
         } else if let WmEvent::PauseChanged { is_paused } = wm_event {
-          let mouse_events =
-            enabled_mouse_events(config.value.general.focus_follows_cursor);
+          let mouse_events = enabled_mouse_events(
+            config.value.general.focus_follows_cursor,
+            config.value.general.mouse_controls.enabled,
+          );
           let _ = mouse_listener.enable(!is_paused && !mouse_events.is_empty());
         }
 

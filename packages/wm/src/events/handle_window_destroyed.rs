@@ -25,10 +25,14 @@ pub fn handle_window_destroyed(
     unmanage_window(window, state)?;
 
     // Destroy parent workspace if window was killed while its workspace
-    // was not displayed (e.g. via task manager).
+    // was not displayed (e.g. via task manager). Treat workspaces whose
+    // only remaining children are hidden scratchpads as empty.
     if !workspace.config().keep_alive
-      && !workspace.has_children()
       && !workspace.is_displayed()
+      && !workspace
+        .children()
+        .iter()
+        .any(|c| !state.hidden_scratchpads.contains(&c.id()))
     {
       deactivate_workspace(workspace, state)?;
     }

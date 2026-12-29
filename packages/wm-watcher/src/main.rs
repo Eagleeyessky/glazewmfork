@@ -49,8 +49,10 @@ async fn main() -> anyhow::Result<()> {
   };
 
   // Subscribe to manage/unmanage/exit events FIRST, then query initial
-  // windows so no window created between query and subscribe is missed.
+  // windows and config so no window created between query and subscribe is
+  // missed, and so we know whether `hide_title_bar` needs restoration.
   let sub_data = subscribe_to_window_events(&mut client).await?;
+  let restore_title_bars = query_should_restore_title_bars(&mut client).await;
 
   let mut managed_handles = query_initial_windows(&mut client)
     .await?
@@ -86,6 +88,9 @@ async fn main() -> anyhow::Result<()> {
           tracing::warn!("Failed to show window: {:?}", err);
         }
 
+        if restore_title_bars {
+          let _ = window.set_title_bar_visibility(true);
+        }
         let _ = window.set_taskbar_visibility(true);
         let _ = window.set_border_color(None);
         let _ = window.set_caption_color(None);
@@ -100,6 +105,30 @@ async fn main() -> anyhow::Result<()> {
   }
 
   Ok(())
+}
+
+async fn query_should_restore_title_bars(client: &mut IpcClient) -> bool {
+  let query_message = "query config";
+  if client.send(query_message).await.is_err() {
+    return false;
+  }
+
+  client
+    .client_response(query_message)
+    .await
+    .and_then(|response| match response.data {
+      Some(ClientResponseData::Config(data)) => Some(
+        data.parsed_config.window_effects.focused_window.hide_title_bar.enabled
+          || data
+            .parsed_config
+            .window_effects
+            .other_windows
+            .hide_title_bar
+            .enabled,
+      ),
+      _ => None,
+    })
+    .unwrap_or(false)
 }
 
 async fn query_initial_windows(

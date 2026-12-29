@@ -34,6 +34,7 @@ pub enum ClientResponseData {
   EventUnsubscribe,
   Focused(FocusedData),
   Monitors(MonitorsData),
+  Scratchpads(ScratchpadsData),
   TilingDirection(TilingDirectionData),
   Windows(WindowsData),
   Workspaces(WorkspacesData),
@@ -81,6 +82,21 @@ pub struct FocusedData {
 #[serde(rename_all = "camelCase")]
 pub struct MonitorsData {
   pub monitors: Vec<ContainerDto>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScratchpadStatus {
+  pub name: String,
+  pub window_id: Option<Uuid>,
+  pub is_hidden: bool,
+  pub workspace_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScratchpadsData {
+  pub scratchpads: Vec<ScratchpadStatus>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

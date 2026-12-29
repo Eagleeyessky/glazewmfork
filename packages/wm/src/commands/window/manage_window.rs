@@ -399,6 +399,10 @@ pub(crate) fn layout_insertion_target(
     TilingLayout::MasterStack => {
       master_stack_insertion_target(workspace, &effective_gaps)
     }
+    TilingLayout::Columns => {
+      workspace.set_tiling_direction(TilingDirection::Horizontal);
+      Ok((workspace.clone().into(), workspace.child_count()))
+    }
     TilingLayout::Dwindle => {
       let sibling = focused_container
         .filter(|c| c.is_tiling_window())
@@ -415,7 +419,7 @@ pub(crate) fn layout_insertion_target(
         Ok((workspace.clone().into(), workspace.child_count()))
       }
     }
-    TilingLayout::Manual => {
+    TilingLayout::Manual | TilingLayout::Monocle => {
       let sibling = focused_container
         .filter(|c| c.is_tiling_window())
         .cloned()

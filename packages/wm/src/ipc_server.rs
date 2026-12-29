@@ -22,8 +22,9 @@ use wm_common::{
   split_command_args, AppCommand, AppMetadataData, BindingModesData,
   ClientResponseData, ClientResponseMessage, CommandData, ConfigData,
   EventSubscribeData, EventSubscriptionMessage, FocusedData, MonitorsData,
-  QueryCommand, ServerMessage, SubscribableEvent, TilingDirectionData,
-  WindowsData, WmEvent, WorkspacesData, DEFAULT_IPC_PORT,
+  QueryCommand, ScratchpadStatus, ScratchpadsData, ServerMessage,
+  SubscribableEvent, TilingDirectionData, WindowsData, WmEvent,
+  WorkspacesData, DEFAULT_IPC_PORT,
 };
 
 use crate::{
@@ -237,6 +238,49 @@ impl IpcServer {
               .map(|monitor| monitor.to_dto())
               .try_collect()?,
           })
+        }
+        QueryCommand::Scratchpads => {
+          let mut seen = std::collections::HashSet::new();
+          let mut scratchpads = Vec::new();
+
+          for cfg in &config.value.scratchpads {
+            seen.insert(cfg.name.clone());
+            let window_id = wm.state.scratchpads.get(&cfg.name).copied();
+            let is_hidden = window_id
+              .is_some_and(|id| wm.state.hidden_scratchpads.contains(&id));
+            let workspace_name = window_id
+              .and_then(|id| wm.state.container_by_id(id))
+              .and_then(|c| c.workspace())
+              .map(|ws| ws.config().name);
+
+            scratchpads.push(ScratchpadStatus {
+              name: cfg.name.clone(),
+              window_id,
+              is_hidden,
+              workspace_name,
+            });
+          }
+
+          for (name, &window_id) in &wm.state.scratchpads {
+            if seen.contains(name) {
+              continue;
+            }
+            let is_hidden = wm.state.hidden_scratchpads.contains(&window_id);
+            let workspace_name = wm
+              .state
+              .container_by_id(window_id)
+              .and_then(|c| c.workspace())
+              .map(|ws| ws.config().name);
+
+            scratchpads.push(ScratchpadStatus {
+              name: name.clone(),
+              window_id: Some(window_id),
+              is_hidden,
+              workspace_name,
+            });
+          }
+
+          ClientResponseData::Scratchpads(ScratchpadsData { scratchpads })
         }
         QueryCommand::BindingModes => {
           ClientResponseData::BindingModes(BindingModesData {
