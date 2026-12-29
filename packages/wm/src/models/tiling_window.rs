@@ -30,6 +30,7 @@ use crate::{
 #[derive(Clone)]
 pub struct TilingWindow(Rc<RefCell<TilingWindowInner>>);
 
+#[allow(clippy::struct_excessive_bools)]
 struct TilingWindowInner {
   id: Uuid,
   parent: Option<Container>,
@@ -48,6 +49,8 @@ struct TilingWindowInner {
   gaps_config: GapsConfig,
   done_window_rules: Vec<WindowRuleConfig>,
   active_drag: Option<ActiveDrag>,
+  is_sticky: bool,
+  is_title_bar_hidden: bool,
 }
 
 impl TilingWindow {
@@ -82,6 +85,8 @@ impl TilingWindow {
       gaps_config,
       done_window_rules,
       active_drag,
+      is_sticky: false,
+      is_title_bar_hidden: false,
     };
 
     Self(Rc::new(RefCell::new(window)))
@@ -108,6 +113,8 @@ impl TilingWindow {
     converted.set_display_state(self.display_state());
     converted
       .set_has_pending_dpi_adjustment(self.has_pending_dpi_adjustment());
+    converted.set_is_sticky(self.is_sticky());
+    converted.set_is_title_bar_hidden(self.is_title_bar_hidden());
     converted
   }
 
@@ -135,8 +142,8 @@ impl TilingWindow {
       class_name: self.native_properties().class_name,
       process_name: self.native_properties().process_name,
       active_drag: self.active_drag(),
-      is_sticky: false,
-      is_title_bar_hidden: false,
+      is_sticky: self.is_sticky(),
+      is_title_bar_hidden: self.is_title_bar_hidden(),
     }))
   }
 }
@@ -146,3 +153,41 @@ impl_common_getters!(TilingWindow);
 impl_tiling_size_getters!(TilingWindow);
 impl_position_getters_as_resizable!(TilingWindow);
 impl_window_getters!(TilingWindow);
+
+#[cfg(test)]
+mod tests {
+  use wm_common::{ContainerDto, FloatingStateConfig, GapsConfig};
+
+  use super::*;
+  use crate::models::{Monitor, Workspace};
+
+  #[test]
+  fn window_dto_exposes_and_preserves_sticky_and_title_bar_hidden() {
+    let w = TilingWindow::mock().call();
+    let ws = Workspace::mock()
+      .tiling_containers(vec![w.clone().into()])
+      .call();
+    let _monitor = Monitor::mock().workspaces(vec![ws]).call();
+
+    w.set_is_sticky(true);
+    w.set_is_title_bar_hidden(true);
+
+    let ContainerDto::Window(dto) = w.to_dto().unwrap() else {
+      panic!("expected WindowDto");
+    };
+    assert!(dto.is_sticky);
+    assert!(dto.is_title_bar_hidden);
+
+    // Preserved across tiling -> non-tiling -> tiling conversions.
+    let floating = w.to_non_tiling(
+      WindowState::Floating(FloatingStateConfig::default()),
+      None,
+    );
+    assert!(floating.is_sticky());
+    assert!(floating.is_title_bar_hidden());
+
+    let back_to_tiling = floating.to_tiling(GapsConfig::default());
+    assert!(back_to_tiling.is_sticky());
+    assert!(back_to_tiling.is_title_bar_hidden());
+  }
+}

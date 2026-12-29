@@ -159,6 +159,14 @@ pub trait WindowGetters: CommonGetters {
 
   fn set_active_drag(&self, active_drag: Option<ActiveDrag>);
 
+  fn is_sticky(&self) -> bool;
+
+  fn set_is_sticky(&self, is_sticky: bool);
+
+  fn is_title_bar_hidden(&self) -> bool;
+
+  fn set_is_title_bar_hidden(&self, is_title_bar_hidden: bool);
+
   /// Gets the cached native window properties.
   fn native_properties(&self) -> NativeWindowProperties;
 
@@ -264,6 +272,22 @@ macro_rules! impl_window_getters {
 
       fn set_active_drag(&self, active_drag: Option<ActiveDrag>) {
         self.0.borrow_mut().active_drag = active_drag;
+      }
+
+      fn is_sticky(&self) -> bool {
+        self.0.borrow().is_sticky
+      }
+
+      fn set_is_sticky(&self, is_sticky: bool) {
+        self.0.borrow_mut().is_sticky = is_sticky;
+      }
+
+      fn is_title_bar_hidden(&self) -> bool {
+        self.0.borrow().is_title_bar_hidden
+      }
+
+      fn set_is_title_bar_hidden(&self, is_title_bar_hidden: bool) {
+        self.0.borrow_mut().is_title_bar_hidden = is_title_bar_hidden;
       }
 
       fn native_properties(&self) -> NativeWindowProperties {

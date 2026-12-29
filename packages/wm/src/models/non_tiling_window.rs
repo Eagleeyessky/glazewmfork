@@ -25,6 +25,7 @@ use crate::{
 #[derive(Clone)]
 pub struct NonTilingWindow(Rc<RefCell<NonTilingWindowInner>>);
 
+#[allow(clippy::struct_excessive_bools)]
 struct NonTilingWindowInner {
   id: Uuid,
   parent: Option<Container>,
@@ -42,6 +43,8 @@ struct NonTilingWindowInner {
   has_custom_floating_placement: bool,
   done_window_rules: Vec<WindowRuleConfig>,
   active_drag: Option<ActiveDrag>,
+  is_sticky: bool,
+  is_title_bar_hidden: bool,
 }
 
 impl NonTilingWindow {
@@ -76,6 +79,8 @@ impl NonTilingWindow {
       has_custom_floating_placement,
       done_window_rules,
       active_drag,
+      is_sticky: false,
+      is_title_bar_hidden: false,
     };
 
     Self(Rc::new(RefCell::new(window)))
@@ -114,6 +119,8 @@ impl NonTilingWindow {
     converted.set_display_state(self.display_state());
     converted
       .set_has_pending_dpi_adjustment(self.has_pending_dpi_adjustment());
+    converted.set_is_sticky(self.is_sticky());
+    converted.set_is_title_bar_hidden(self.is_title_bar_hidden());
     converted
   }
 
@@ -141,8 +148,8 @@ impl NonTilingWindow {
       class_name: self.native_properties().class_name,
       process_name: self.native_properties().process_name,
       active_drag: self.active_drag(),
-      is_sticky: false,
-      is_title_bar_hidden: false,
+      is_sticky: self.is_sticky(),
+      is_title_bar_hidden: self.is_title_bar_hidden(),
     }))
   }
 }

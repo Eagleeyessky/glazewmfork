@@ -12,7 +12,7 @@ use wm_platform::{NativeWindow, Rect};
 use crate::{
   commands::{
     container::{flatten_split_container, move_container_within_tree},
-    general::cancel_window_animation,
+    general::{cancel_window_animation, clear_border_overlay_follower},
     window::update_window_state,
   },
   events::handle_window_moved_or_resized_end,
@@ -37,6 +37,17 @@ pub fn handle_window_moved_or_resized(
   let found_window = state.window_from_native(native_window);
 
   if let Some(window) = found_window {
+    // Ignore OS `EVENT_OBJECT_LOCATIONCHANGE` echoes while a manual
+    // modifier + mouse drag/resize owns this window.
+    #[cfg(target_os = "windows")]
+    if state
+      .active_mouse_control
+      .as_ref()
+      .is_some_and(|mc| mc.window_id == window.id())
+    {
+      return Ok(());
+    }
+
     let old_frame_position = window.native_properties().frame;
     let frame_position = try_warn!(window.native().frame());
 
@@ -172,6 +183,7 @@ pub fn handle_window_moved_or_resized(
       // Cancel any running animation for this window and hide the focus
       // border overlay while the user moves or resizes it.
       cancel_window_animation(window.native().id());
+      clear_border_overlay_follower();
       state.border_overlay.hide();
 
       window.set_active_drag(Some(ActiveDrag {
@@ -375,10 +387,20 @@ pub fn update_floating_window_position(
   );
 
   // Update state with the new location of the floating window and keep
-  // `last_rendered_rects` + focus border overlay synchronized.
+  // `last_rendered_rects` (Win32 outer rect with shadow borders on
+  // Windows) + focus border overlay synchronized so subsequent animations
+  // start from the exact on-screen rect without a shadow-border jump.
+  #[cfg(target_os = "windows")]
+  let rendered_rect = window.total_border_delta().map_or_else(
+    |_| frame_position.clone(),
+    |delta| frame_position.apply_delta(&delta, None),
+  );
+  #[cfg(not(target_os = "windows"))]
+  let rendered_rect = frame_position.clone();
+
   state
     .last_rendered_rects
-    .insert(window.native().id(), frame_position.clone());
+    .insert(window.native().id(), rendered_rect);
   window.set_floating_placement(frame_position);
   window.set_has_custom_floating_placement(true);
   state.pending_sync.queue_focused_effect_update();
@@ -415,7 +437,7 @@ pub fn update_floating_window_position(
 /// updates its operation state accordingly. If the window is being moved,
 /// it's set to floating mode.
 #[allow(clippy::too_many_lines)]
-fn update_drag_state(
+pub(crate) fn update_drag_state(
   window: &WindowContainer,
   frame_position: &Rect,
   state: &mut WmState,
@@ -533,6 +555,7 @@ fn update_drag_state(
       && matches!(current_window.state(), WindowState::Floating(_))
       && preview_cfg.enabled
     {
+      clear_border_overlay_follower();
       state.border_overlay.hide();
 
       if let Some((preview_rect, scale_factor)) = state

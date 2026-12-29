@@ -1,5 +1,5 @@
 use anyhow::Context;
-use wm_common::{WindowState, WmEvent};
+use wm_common::{TilingLayout, WindowState, WmEvent};
 #[cfg(target_os = "windows")]
 use wm_platform::{
   BackdropStyle, CornerStyle, NativeWindowWindowsExt, OpacityValue,
@@ -9,6 +9,7 @@ use crate::{
   commands::{
     container::{detach_container, flatten_child_split_containers},
     general::cancel_window_animation,
+    workspace::repair_master_stack_after_removal,
   },
   models::WindowContainer,
   traits::{CommonGetters, WindowGetters},
@@ -22,6 +23,7 @@ pub fn ignore_window(
 ) -> anyhow::Result<()> {
   // Create iterator of parent, grandparent, and great-grandparent.
   let ancestors = window.ancestors().take(3).collect::<Vec<_>>();
+  let workspace = window.workspace();
   let was_focused = state
     .focused_container()
     .is_some_and(|focused| focused.id() == window.id());
@@ -33,6 +35,7 @@ pub fn ignore_window(
     if state.title_bar_hidden_windows.remove(&native.id()) {
       let _ = native.set_title_bar_visibility(true);
     }
+    window.set_is_title_bar_hidden(false);
     let _ = native.set_border_color(None);
     let _ = native.set_caption_color(None);
     let _ = native.set_text_color(None);
@@ -46,6 +49,16 @@ pub fn ignore_window(
 
   let window_id = window.id();
   let native_id = window.native().id();
+  #[cfg(target_os = "windows")]
+  if state
+    .active_mouse_control
+    .as_ref()
+    .is_some_and(|mc| mc.window_id == window_id)
+  {
+    state.active_mouse_control = None;
+    state.drag_preview_overlay.hide();
+  }
+  window.set_is_sticky(false);
   if window.active_drag().is_some() {
     state.drag_preview_overlay.hide();
   }
@@ -68,16 +81,35 @@ pub fn ignore_window(
     flatten_child_split_containers(ancestor)?;
   }
 
+  let repaired_master_stack = if let Some(ws) = &workspace {
+    if ws.effective_layout_with_default() == TilingLayout::MasterStack {
+      repair_master_stack_after_removal(ws)?;
+      true
+    } else {
+      false
+    }
+  } else {
+    false
+  };
+
   // Sibling containers need to be redrawn if the window was tiling.
   if window.state() == WindowState::Tiling {
-    let ancestor_to_redraw = ancestors
-      .into_iter()
-      .find(|ancestor| !ancestor.is_detached())
-      .context("No ancestor to redraw.")?;
+    if repaired_master_stack {
+      if let Some(ws) = workspace {
+        state
+          .pending_sync
+          .queue_containers_to_redraw(ws.tiling_children());
+      }
+    } else {
+      let ancestor_to_redraw = ancestors
+        .into_iter()
+        .find(|ancestor| !ancestor.is_detached())
+        .context("No ancestor to redraw.")?;
 
-    state
-      .pending_sync
-      .queue_containers_to_redraw(ancestor_to_redraw.tiling_children());
+      state
+        .pending_sync
+        .queue_containers_to_redraw(ancestor_to_redraw.tiling_children());
+    }
   }
 
   if was_focused {

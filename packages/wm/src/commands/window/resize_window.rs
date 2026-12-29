@@ -13,6 +13,14 @@ pub fn resize_window(
   height_delta: Option<LengthValue>,
   state: &mut WmState,
 ) -> anyhow::Result<()> {
+  // Ignore tiling resize requests in Monocle layout so hidden underlying
+  // split proportions are preserved cleanly.
+  if window.is_tiling_window()
+    && window.workspace().is_some_and(|ws| ws.is_monocle())
+  {
+    return Ok(());
+  }
+
   let window_rect = window.to_rect()?;
 
   let target_width = match width_delta {

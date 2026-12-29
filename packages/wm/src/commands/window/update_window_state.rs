@@ -1,14 +1,15 @@
 use anyhow::Context;
 use tracing::{info, warn};
-use wm_common::{WindowState, WmEvent};
+use wm_common::{TilingLayout, WindowState, WmEvent};
 
 use crate::{
   commands::{
     container::{
-      move_container_within_tree, replace_container,
+      enforce_master_ratio, move_container_within_tree, replace_container,
       resize_tiling_container,
     },
     window::layout_insertion_target,
+    workspace::repair_master_stack_after_removal,
   },
   models::{InsertionTarget, WindowContainer},
   traits::{CommonGetters, TilingSizeGetters, WindowGetters},
@@ -61,16 +62,24 @@ fn set_tiling(
   let workspace =
     window.workspace().context("Window has no workspace.")?;
 
-  // Check whether insertion target is still valid and belongs to the same
-  // workspace (prevents snapping back to another monitor on multi-monitor
-  // setups).
-  let insertion_target =
+  // Check whether insertion target is still valid, belongs to the same
+  // workspace, and the workspace is in `Manual` layout (in autotiling
+  // layouts like `MasterStack`/`Dwindle`/`Columns`, always re-insert
+  // cleanly according to the active layout).
+  let is_manual_layout =
+    workspace.effective_layout(config.value.window_behavior.layout)
+      == TilingLayout::Manual;
+
+  let insertion_target = if is_manual_layout {
     window.insertion_target().filter(|insertion_target| {
       insertion_target
         .target_parent
         .workspace()
         .is_some_and(|w| w.id() == workspace.id())
-    });
+    })
+  } else {
+    None
+  };
 
   // Get the position in the tree to insert the new tiling window. Use the
   // window's previous tiling position if it has one (in `Manual` layout),
@@ -82,6 +91,9 @@ fn set_tiling(
 
   let tiling_window =
     window.to_tiling(workspace.effective_gaps(&config.value.gaps));
+  // Re-tiling a sticky window automatically unpins it.
+  tiling_window.set_is_sticky(false);
+  state.sticky_windows.remove(&tiling_window.id());
 
   // Replace the original window with the created tiling window.
   replace_container(
@@ -108,6 +120,8 @@ fn set_tiling(
     let target_size = insertion_target.prev_tiling_size * size_scale;
     resize_tiling_container(&tiling_window.clone().into(), target_size);
   }
+
+  enforce_master_ratio(&workspace, config);
 
   state
     .pending_sync
@@ -192,6 +206,8 @@ fn set_non_tiling(
         &workspace.clone().into(),
         window.index(),
       )?;
+
+      repair_master_stack_after_removal(&workspace)?;
 
       state
         .pending_sync

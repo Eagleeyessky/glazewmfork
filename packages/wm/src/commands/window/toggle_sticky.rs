@@ -1,9 +1,12 @@
 use tracing::info;
-use wm_common::{FloatingStateConfig, WindowState};
+use wm_common::{FloatingStateConfig, WindowState, WmEvent};
 
 use crate::{
   commands::{
-    container::move_container_within_tree, window::update_window_state,
+    container::move_container_within_tree,
+    window::{
+      set_window_position, update_window_state, WindowPositionTarget,
+    },
   },
   models::{Container, Workspace},
   traits::{CommonGetters, WindowGetters},
@@ -23,37 +26,111 @@ pub fn toggle_sticky(
     return Ok(());
   };
 
+  let floating_defaults =
+    &config.value.window_behavior.state_defaults.floating;
   let window_id = window.id();
+
   if state.sticky_windows.remove(&window_id) {
-    info!("Unpinned sticky window: {window}");
-    state.pending_sync.queue_focused_effect_update();
+    window.set_is_sticky(false);
+
+    // Restore configured `shown_on_top` default when unpinning a floating
+    // sticky window so it does not remain permanently pinned topmost.
+    let updated_window =
+      if let WindowState::Floating(floating_cfg) = window.state() {
+        if floating_cfg.shown_on_top == floating_defaults.shown_on_top {
+          window
+        } else {
+          update_window_state(
+            window,
+            WindowState::Floating(FloatingStateConfig {
+              shown_on_top: floating_defaults.shown_on_top,
+              ..floating_cfg
+            }),
+            state,
+            config,
+          )?
+        }
+      } else {
+        window
+      };
+
+    info!("Unpinned sticky window: {updated_window}");
+
+    if let Some(workspace) = updated_window.workspace() {
+      state.pending_sync.queue_workspace_to_reorder(workspace);
+    }
+    state
+      .pending_sync
+      .queue_container_to_redraw(updated_window.clone())
+      .queue_focused_effect_update();
+
+    if let Ok(dto) = updated_window.to_dto() {
+      state.emit_event(WmEvent::WindowUpdated {
+        updated_window: dto,
+      });
+    }
+
     return Ok(());
   }
 
-  // Convert tiling windows to always-on-top floating when pinning sticky.
-  let window = if matches!(window.state(), WindowState::Floating(_)) {
-    window
-  } else {
-    let floating_defaults =
-      &config.value.window_behavior.state_defaults.floating;
-    update_window_state(
+  let was_floating = matches!(window.state(), WindowState::Floating(_));
+
+  // Ensure sticky windows are always-on-top floating windows, including
+  // windows that were already floating with `shown_on_top: false`.
+  let window = match window.state() {
+    WindowState::Floating(cfg) if cfg.shown_on_top => window,
+    WindowState::Floating(cfg) => update_window_state(
       window,
       WindowState::Floating(FloatingStateConfig {
-        centered: floating_defaults.centered,
         shown_on_top: true,
+        ..cfg
       }),
       state,
       config,
-    )?
+    )?,
+    _ => {
+      let floated = update_window_state(
+        window,
+        WindowState::Floating(FloatingStateConfig {
+          centered: floating_defaults.centered,
+          shown_on_top: true,
+        }),
+        state,
+        config,
+      )?;
+
+      if !was_floating
+        && floating_defaults.centered
+        && !floated.has_custom_floating_placement()
+      {
+        set_window_position(
+          floated.clone(),
+          &WindowPositionTarget::Centered,
+          state,
+        )?;
+      }
+
+      floated
+    }
   };
 
+  window.set_is_sticky(true);
   state.sticky_windows.insert(window.id());
   info!("Pinned sticky window: {window}");
 
   if let Some(workspace) = window.workspace() {
     state.pending_sync.queue_workspace_to_reorder(workspace);
   }
-  state.pending_sync.queue_focused_effect_update();
+  state
+    .pending_sync
+    .queue_container_to_redraw(window.clone())
+    .queue_focused_effect_update();
+
+  if let Ok(dto) = window.to_dto() {
+    state.emit_event(WmEvent::WindowUpdated {
+      updated_window: dto,
+    });
+  }
 
   Ok(())
 }

@@ -33,6 +33,8 @@ struct WorkspaceInner {
   config: WorkspaceConfig,
   gaps_config: GapsConfig,
   tiling_direction: TilingDirection,
+  default_layout: TilingLayout,
+  default_master_ratio: f32,
   active_layout: Option<TilingLayout>,
   active_master_ratio: Option<f32>,
   prev_layout_before_monocle: Option<TilingLayout>,
@@ -44,12 +46,6 @@ impl Workspace {
     gaps_config: GapsConfig,
     tiling_direction: TilingDirection,
   ) -> Self {
-    let active_layout = config.layout;
-    let active_master_ratio = config
-      .master_ratio
-      .filter(|r| r.is_finite())
-      .map(|r| r.clamp(0.1, 0.9));
-
     let workspace = WorkspaceInner {
       id: Uuid::new_v4(),
       parent: None,
@@ -58,8 +54,10 @@ impl Workspace {
       config,
       gaps_config,
       tiling_direction,
-      active_layout,
-      active_master_ratio,
+      default_layout: TilingLayout::Manual,
+      default_master_ratio: 0.55,
+      active_layout: None,
+      active_master_ratio: None,
       prev_layout_before_monocle: None,
     };
 
@@ -88,6 +86,12 @@ impl Workspace {
     self.0.borrow_mut().gaps_config = gaps_config;
   }
 
+  /// Returns the currently applied `GapsConfig` for this workspace.
+  #[must_use]
+  pub fn gaps_config(&self) -> GapsConfig {
+    self.0.borrow().gaps_config.clone()
+  }
+
   /// Resolves the effective `GapsConfig` for this workspace, applying any
   /// per-workspace `gaps` overrides on top of the global config.
   #[must_use]
@@ -99,6 +103,40 @@ impl Workspace {
       .gaps
       .as_ref()
       .map_or_else(|| global_gaps.clone(), |ov| ov.resolve(global_gaps))
+  }
+
+  /// Resolves the preferred primary axis for `MasterStack` layout on this
+  /// workspace, honoring `config.default_tiling_direction` or falling back
+  /// to the monitor's orientation (vertical on portrait monitors).
+  #[must_use]
+  pub fn preferred_master_direction(&self) -> TilingDirection {
+    if let Some(dir) =
+      self.0.borrow().config.default_tiling_direction.clone()
+    {
+      return dir;
+    }
+
+    if let Some(monitor) = self.monitor() {
+      let bounds = monitor.native_properties().bounds;
+      if bounds.height() > bounds.width() {
+        return TilingDirection::Vertical;
+      }
+    }
+
+    TilingDirection::Horizontal
+  }
+
+  /// Updates the global default layout mirrored from `UserConfig` (does
+  /// not shadow per-workspace config or runtime overrides).
+  pub fn set_default_layout(&self, layout: TilingLayout) {
+    self.0.borrow_mut().default_layout = layout;
+  }
+
+  /// Updates the global default master ratio mirrored from `UserConfig`.
+  pub fn set_default_master_ratio(&self, ratio: f32) {
+    if ratio.is_finite() {
+      self.0.borrow_mut().default_master_ratio = ratio.clamp(0.1, 0.9);
+    }
   }
 
   /// Resolves the effective tiling layout for this workspace.
@@ -114,17 +152,32 @@ impl Workspace {
       .unwrap_or(global_layout)
   }
 
+  /// Resolves the effective tiling layout using this workspace's mirrored
+  /// global default layout.
+  #[must_use]
+  pub fn effective_layout_with_default(&self) -> TilingLayout {
+    let inner = self.0.borrow();
+    inner
+      .active_layout
+      .or(inner.config.layout)
+      .unwrap_or(inner.default_layout)
+  }
+
   /// Sets a runtime tiling layout override on this workspace.
   pub fn set_active_layout(&self, layout: TilingLayout) {
     self.0.borrow_mut().active_layout = Some(layout);
   }
 
+  /// Clears any runtime tiling layout override so config defaults take
+  /// effect again.
+  pub fn clear_active_layout(&self) {
+    self.0.borrow_mut().active_layout = None;
+  }
+
   /// Whether this workspace is currently displaying in `Monocle` mode.
   #[must_use]
   pub fn is_monocle(&self) -> bool {
-    let inner = self.0.borrow();
-    inner.active_layout.or(inner.config.layout)
-      == Some(TilingLayout::Monocle)
+    self.effective_layout_with_default() == TilingLayout::Monocle
   }
 
   /// Gets the saved layout from before `toggle-monocle` was activated.
@@ -149,6 +202,12 @@ impl Workspace {
     }
   }
 
+  /// Clears any runtime master ratio override so config defaults take
+  /// effect again.
+  pub fn clear_active_master_ratio(&self) {
+    self.0.borrow_mut().active_master_ratio = None;
+  }
+
   /// Resolves the effective master ratio (`0.1..=0.9`) for `master_stack`
   /// layouts, guarding against non-finite (`NaN`/`inf`) YAML values.
   #[must_use]
@@ -163,6 +222,14 @@ impl Workspace {
     } else {
       0.55
     }
+  }
+
+  /// Resolves the effective master ratio using this workspace's mirrored
+  /// global default master ratio.
+  #[must_use]
+  pub fn effective_master_ratio_with_default(&self) -> f32 {
+    let default_ratio = self.0.borrow().default_master_ratio;
+    self.effective_master_ratio(default_ratio)
   }
 
   /// Effective outer gaps for this workspace.
@@ -268,8 +335,8 @@ impl Workspace {
       x: rect.x(),
       y: rect.y(),
       tiling_direction: self.tiling_direction(),
-      layout: self.effective_layout(TilingLayout::Manual),
-      master_ratio: self.effective_master_ratio(0.55),
+      layout: self.effective_layout_with_default(),
+      master_ratio: self.effective_master_ratio_with_default(),
     }))
   }
 }

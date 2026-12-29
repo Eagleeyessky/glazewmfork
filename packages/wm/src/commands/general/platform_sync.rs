@@ -23,7 +23,8 @@ use wm_platform::{
   defer_window_positions, dwm_flush, BackdropStyle, Color, CornerStyle,
   NativeWindowWindowsExt, OpacityValue, OverlayStyle, OverlayWindow,
   OverlayZOrder, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOCOPYBITS,
-  SWP_NOSENDCHANGING, SWP_NOZORDER,
+  SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE,
+  SWP_NOZORDER,
 };
 use wm_platform::{Rect, WindowId, WindowZOrder};
 
@@ -47,15 +48,58 @@ struct ActiveAnimTrack {
   easing: AnimationEasing,
 }
 
+/// Monotonic epoch bumped whenever the border overlay follower is cleared,
+/// hidden, or retargeted so an in-flight animation frame can never
+/// resurrect a hidden border overlay after `defer_window_positions`.
+#[cfg(target_os = "windows")]
+static OVERLAY_FOLLOWER_EPOCH: AtomicU64 = AtomicU64::new(1);
+
 /// Optional focus border overlay tracked in lockstep with an animating
-/// focused window so the border glides smoothly alongside the window.
+/// focused window via edge deltas relative to the window's live animated
+/// rect (zero double-interpolation drift).
 #[cfg(target_os = "windows")]
 struct BorderOverlayFollower {
   target_id: WindowId,
   overlay: OverlayWindow,
   style: OverlayStyle,
-  from: Rect,
-  to: Rect,
+  dx_left: i32,
+  dy_top: i32,
+  dx_right: i32,
+  dy_bottom: i32,
+  clip_bounds: Option<Rect>,
+  epoch: u64,
+}
+
+/// Applies edge deltas to a window rect and optionally clips the result to
+/// `clip_bounds` (e.g. monitor bounds so outer glows never bleed across
+/// adjacent displays).
+#[cfg(any(target_os = "windows", test))]
+fn apply_overlay_delta_and_clip(
+  rect: &Rect,
+  dx_left: i32,
+  dy_top: i32,
+  dx_right: i32,
+  dy_bottom: i32,
+  clip_bounds: Option<&Rect>,
+) -> Rect {
+  let mut left = rect.left + dx_left;
+  let mut top = rect.top + dy_top;
+  let mut right = rect.right + dx_right;
+  let mut bottom = rect.bottom + dy_bottom;
+
+  if let Some(bounds) = clip_bounds {
+    left = left.max(bounds.left);
+    top = top.max(bounds.top);
+    right = right.min(bounds.right);
+    bottom = bottom.min(bounds.bottom);
+  }
+
+  Rect {
+    left,
+    top,
+    right: right.max(left + 1),
+    bottom: bottom.max(top + 1),
+  }
 }
 
 /// Shared state for the persistent per-window animation engine.
@@ -80,6 +124,21 @@ fn animation_engine() -> &'static Mutex<AnimationEngineState> {
   })
 }
 
+/// Detaches any active border overlay follower and bumps its epoch so an
+/// in-flight `VSync` frame cannot resurrect the overlay after it is hidden.
+#[cfg(target_os = "windows")]
+pub(crate) fn clear_border_overlay_follower() {
+  OVERLAY_FOLLOWER_EPOCH.fetch_add(1, Ordering::AcqRel);
+  let mut guard = animation_engine()
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  guard.border_follower = None;
+}
+
+/// No-op on non-Windows platforms.
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn clear_border_overlay_follower() {}
+
 /// Cancels any active animation for a single window (e.g. when dragged,
 /// minimized, unmanaged, or ignored) without disturbing other windows'
 /// animations.
@@ -94,6 +153,7 @@ pub(crate) fn cancel_window_animation(window_id: WindowId) {
     .as_ref()
     .is_some_and(|f| f.target_id == window_id)
   {
+    OVERLAY_FOLLOWER_EPOCH.fetch_add(1, Ordering::AcqRel);
     guard.border_follower = None;
   }
 }
@@ -130,6 +190,7 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
         Rect,
         OverlayStyle,
         WindowId,
+        u64,
       )> = None;
 
       {
@@ -167,7 +228,7 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
         }
 
         let mut finished_ids: Vec<WindowId> = Vec::new();
-        let mut follower_factor: Option<(f32, bool)> = None;
+        let mut follower_rect_and_final: Option<(Rect, bool)> = None;
         let follower_target =
           engine.border_follower.as_ref().map(|f| f.target_id);
 
@@ -191,10 +252,10 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
           };
 
           track.current = next_rect.clone();
-          commit_entries.push((track.native.clone(), next_rect));
+          commit_entries.push((track.native.clone(), next_rect.clone()));
 
           if follower_target == Some(id) {
-            follower_factor = Some((factor, is_final));
+            follower_rect_and_final = Some((next_rect, is_final));
           }
 
           if is_final {
@@ -202,19 +263,23 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
           }
         }
 
-        if let (Some(follower), Some((factor, is_final))) =
-          (&engine.border_follower, follower_factor)
+        if let (Some(follower), Some((window_rect, is_final))) =
+          (&engine.border_follower, follower_rect_and_final)
         {
-          let rect = if is_final {
-            follower.to.clone()
-          } else {
-            interpolate_rect(&follower.from, &follower.to, factor)
-          };
+          let rect = apply_overlay_delta_and_clip(
+            &window_rect,
+            follower.dx_left,
+            follower.dy_top,
+            follower.dx_right,
+            follower.dy_bottom,
+            follower.clip_bounds.as_ref(),
+          );
           overlay_update = Some((
             follower.overlay.clone(),
             rect,
             follower.style.clone(),
             follower.target_id,
+            follower.epoch,
           ));
           if is_final {
             engine.border_follower = None;
@@ -242,8 +307,14 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
         last_commit = now;
       }
 
-      if let Some((overlay, rect, style, target_id)) = overlay_update {
-        overlay.show(&rect, &style, OverlayZOrder::Above(target_id));
+      if let Some((overlay, rect, style, target_id, epoch)) = overlay_update
+      {
+        // Re-check epoch *after* `defer_window_positions` so an overlay
+        // hidden during this VSync tick (e.g. drag start, pause, or focus
+        // loss) can never be resurrected by a stale worker frame.
+        if OVERLAY_FOLLOWER_EPOCH.load(Ordering::Acquire) == epoch {
+          overlay.show(&rect, &style, OverlayZOrder::Above(target_id));
+        }
       }
     }
   });
@@ -515,6 +586,7 @@ struct DeferredPosEntry {
   rect: Rect,
   flags: SET_WINDOW_POS_FLAGS,
   needs_dpi_second_pass: bool,
+  needs_z_order_sync: bool,
   was_restored: bool,
   visibility_transition: Option<bool>,
 }
@@ -594,6 +666,12 @@ fn redraw_containers(
     } else {
       HashMap::new()
     };
+
+  #[cfg(target_os = "windows")]
+  let any_active_drag = state
+    .windows()
+    .iter()
+    .any(|window| window.active_drag().is_some());
 
   #[cfg(target_os = "windows")]
   let mut deferred_entries: Vec<DeferredPosEntry> =
@@ -692,12 +770,27 @@ fn redraw_containers(
 
     #[cfg(target_os = "windows")]
     {
+      let preserve_z_order_during_drag = any_active_drag
+        && !should_bring_to_front
+        && !matches!(
+          window.state(),
+          WindowState::Floating(cfg) if cfg.shown_on_top
+        );
+      let needs_z_order_sync = should_bring_to_front
+        || matches!(
+          z_order,
+          WindowZOrder::TopMost
+            | WindowZOrder::Top
+            | WindowZOrder::AfterWindow(_)
+        );
       match prepare_or_reposition_window_windows(
         window,
         hide_corner,
         z_order,
         is_visible,
         is_visibility_transition,
+        preserve_z_order_during_drag,
+        needs_z_order_sync,
         config,
       ) {
         Ok(Some(entry)) => deferred_entries.push(entry),
@@ -777,6 +870,7 @@ fn commit_deferred_window_positions(
   let anim_enabled = anim_cfg.enabled && duration_ms > 0;
 
   let mut immediate_indices: Vec<usize> = Vec::with_capacity(entries.len());
+  let mut anim_z_order_indices: Vec<usize> = Vec::new();
   let mut pending_anim_tracks: Vec<(WindowId, ActiveAnimTrack)> = Vec::new();
   let mut cancel_ids: Vec<WindowId> = Vec::new();
 
@@ -826,6 +920,9 @@ fn commit_deferred_window_positions(
 
     if can_animate {
       if let Some(from) = prev_rect.filter(|prev| *prev != entry.rect) {
+        if entry.needs_z_order_sync {
+          anim_z_order_indices.push(idx);
+        }
         pending_anim_tracks.push((
           native_id,
           ActiveAnimTrack {
@@ -846,6 +943,32 @@ fn commit_deferred_window_positions(
     immediate_indices.push(idx);
   }
 
+  // Apply z-order updates synchronously for animating windows that need
+  // stacking changes (e.g. entering Monocle layout or floating over
+  // tiling) *before* the animation worker runs with `SWP_NOZORDER`.
+  if !anim_z_order_indices.is_empty() {
+    let z_flags = SWP_NOMOVE
+      | SWP_NOSIZE
+      | SWP_NOACTIVATE
+      | SWP_NOCOPYBITS
+      | SWP_NOSENDCHANGING;
+    let natives: Vec<wm_platform::NativeWindow> = anim_z_order_indices
+      .iter()
+      .map(|&i| entries[i].window.native().clone())
+      .collect();
+    let batch: Vec<_> = anim_z_order_indices
+      .iter()
+      .zip(&natives)
+      .map(|(&i, native)| {
+        let entry = &entries[i];
+        (native, &entry.z_order, &entry.rect, z_flags)
+      })
+      .collect();
+    if let Err(err) = defer_window_positions(&batch) {
+      tracing::warn!("Batched animation z-order sync failed: {}", err);
+    }
+  }
+
   // Cancel animations ONLY for windows receiving immediate updates (never
   // stranding unrelated windows animating on other monitors/workspaces),
   // and register any new/retargeted per-window animation tracks.
@@ -861,6 +984,7 @@ fn commit_deferred_window_positions(
         .as_ref()
         .is_some_and(|f| f.target_id == id)
       {
+        OVERLAY_FOLLOWER_EPOCH.fetch_add(1, Ordering::AcqRel);
         engine.border_follower = None;
       }
     }
@@ -950,13 +1074,19 @@ fn commit_deferred_window_positions(
 /// Prepares a window for batched Win32 repositioning or performs immediate
 /// positioning for special cases (active drag, `PlaceInCorner`, minimized).
 #[cfg(target_os = "windows")]
-#[allow(clippy::too_many_lines)]
+#[allow(
+  clippy::too_many_lines,
+  clippy::too_many_arguments,
+  clippy::fn_params_excessive_bools
+)]
 fn prepare_or_reposition_window_windows(
   window: &WindowContainer,
   hide_corner: HideCorner,
   z_order: WindowZOrder,
   is_visible: bool,
   is_visibility_transition: bool,
+  preserve_z_order_during_drag: bool,
+  needs_z_order_sync: bool,
   config: &UserConfig,
 ) -> anyhow::Result<Option<DeferredPosEntry>> {
   use wm_platform::{
@@ -1029,6 +1159,13 @@ fn prepare_or_reposition_window_windows(
     | SWP_NOSENDCHANGING
     | SWP_ASYNCWINDOWPOS;
 
+  // Keep sibling reflows from disturbing z-order during an active window
+  // drag so they never bury `drag_preview_overlay` or jump above the
+  // dragged window.
+  if preserve_z_order_during_drag {
+    swp_flags |= SWP_NOZORDER | SWP_NOOWNERZORDER;
+  }
+
   match &window.state() {
     WindowState::Minimized => {
       if !is_minimized {
@@ -1061,6 +1198,7 @@ fn prepare_or_reposition_window_windows(
         rect,
         flags: swp_flags,
         needs_dpi_second_pass: false,
+        needs_z_order_sync,
         was_restored: should_restore,
         visibility_transition: is_visibility_transition
           .then_some(is_visible),
@@ -1083,6 +1221,7 @@ fn prepare_or_reposition_window_windows(
         rect,
         flags: swp_flags,
         needs_dpi_second_pass,
+        needs_z_order_sync,
         was_restored: should_restore,
         visibility_transition: is_visibility_transition
           .then_some(is_visible),
@@ -1282,6 +1421,7 @@ fn apply_window_effects(
 
     // Hide title bar: honor per-window `set-title-bar-visibility` override
     // when present so focus changes never clobber it.
+    let prev_hidden = window.is_title_bar_hidden();
     if let Some(title_bar_visible) =
       overrides.as_ref().and_then(|o| o.title_bar_visible)
     {
@@ -1293,6 +1433,7 @@ fn apply_window_effects(
       } else {
         state.title_bar_hidden_windows.insert(native_id);
       }
+      window.set_is_title_bar_hidden(!title_bar_visible);
     } else if (focused_cfg.hide_title_bar.enabled
       || other_cfg.hide_title_bar.enabled)
       && (force_apply
@@ -1304,6 +1445,15 @@ fn apply_window_effects(
         state.title_bar_hidden_windows.remove(&native_id);
       } else {
         state.title_bar_hidden_windows.insert(native_id);
+      }
+      window.set_is_title_bar_hidden(!visible);
+    }
+
+    if window.is_title_bar_hidden() != prev_hidden {
+      if let Ok(dto) = window.to_dto() {
+        state.emit_event(WmEvent::WindowUpdated {
+          updated_window: dto,
+        });
       }
     }
 
@@ -1362,23 +1512,16 @@ fn sync_border_overlay(
   state: &WmState,
   config: &UserConfig,
 ) {
-  let clear_follower = || {
-    let mut engine = animation_engine()
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
-    engine.border_follower = None;
-  };
-
   let border_cfg = &config.value.window_effects.focused_window.border;
 
   if !border_cfg.use_overlay || state.is_paused {
-    clear_follower();
+    clear_border_overlay_follower();
     state.border_overlay.hide();
     return;
   }
 
   let Some(window) = focused_window else {
-    clear_follower();
+    clear_border_overlay_follower();
     state.border_overlay.hide();
     return;
   };
@@ -1394,7 +1537,7 @@ fn sync_border_overlay(
       DisplayState::Shown | DisplayState::Showing
     )
   {
-    clear_follower();
+    clear_border_overlay_follower();
     state.border_overlay.hide();
     return;
   }
@@ -1422,7 +1565,7 @@ fn sync_border_overlay(
   let border_color = if let Some(color) = binding_mode_color {
     color
   } else if is_single_tiling_window || !border_cfg.enabled {
-    clear_follower();
+    clear_border_overlay_follower();
     state.border_overlay.hide();
     return;
   } else if is_monocle_tiling {
@@ -1446,29 +1589,40 @@ fn sync_border_overlay(
   };
 
   let Ok(base_rect) = window.to_rect() else {
-    clear_follower();
+    clear_border_overlay_follower();
     state.border_overlay.hide();
     return;
   };
 
-  let scale_factor = window
-    .monitor()
-    .map_or(1.0, |m| m.native_properties().scale_factor);
+  let monitor_props = window.monitor().map(|m| m.native_properties());
+  let scale_factor = monitor_props
+    .as_ref()
+    .map_or(1.0, |props| props.scale_factor);
+  let clip_bounds = monitor_props.map(|props| props.bounds);
 
   // Respect explicit `adjust-borders` (`border_delta`), DPI-scaled
   // `offset_px`, and outward `glow_radius` padding so the crisp border
-  // ring stays flush with the window while the soft halo radiates outside.
+  // ring stays flush with the window while the soft halo radiates outside,
+  // clipped to monitor bounds so glow never bleeds onto adjacent displays.
   let rect = base_rect.apply_delta(&window.border_delta(), None);
   let glow_radius = scale_u32_px(border_cfg.glow_radius_px, scale_factor);
   #[allow(clippy::cast_possible_wrap)]
   let total_expand =
     scale_i32_px(border_cfg.offset_px, scale_factor) + glow_radius as i32;
-  let overlay_rect = Rect {
+  let unclipped_overlay_rect = Rect {
     left: rect.left - total_expand,
     top: rect.top - total_expand,
     right: rect.right + total_expand,
     bottom: rect.bottom + total_expand,
   };
+  let overlay_rect = apply_overlay_delta_and_clip(
+    &unclipped_overlay_rect,
+    0,
+    0,
+    0,
+    0,
+    clip_bounds.as_ref(),
+  );
 
   let style = OverlayStyle {
     fill_color: None,
@@ -1484,44 +1638,54 @@ fn sync_border_overlay(
   let target_id = window.native().id();
 
   // If the focused window is currently animating, synchronize the overlay
-  // with the animation worker rather than snapping to the final rect at t=0.
-  let attached_to_anim = {
+  // with the animation worker via exact edge deltas relative to `track`
+  // AND immediately paint frame 0 so focus switches never lag by a tick.
+  let initial_overlay_rect = {
     let mut engine = animation_engine()
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     if let Some(track) = engine.tracks.get(&target_id) {
-      let dx_left = overlay_rect.left - track.to.left;
-      let dy_top = overlay_rect.top - track.to.top;
-      let dx_right = overlay_rect.right - track.to.right;
-      let dy_bottom = overlay_rect.bottom - track.to.bottom;
+      let dx_left = unclipped_overlay_rect.left - track.to.left;
+      let dy_top = unclipped_overlay_rect.top - track.to.top;
+      let dx_right = unclipped_overlay_rect.right - track.to.right;
+      let dy_bottom = unclipped_overlay_rect.bottom - track.to.bottom;
 
-      let from_overlay = Rect {
-        left: track.current.left + dx_left,
-        top: track.current.top + dy_top,
-        right: track.current.right + dx_right,
-        bottom: track.current.bottom + dy_bottom,
-      };
+      let current_rect = apply_overlay_delta_and_clip(
+        &track.current,
+        dx_left,
+        dy_top,
+        dx_right,
+        dy_bottom,
+        clip_bounds.as_ref(),
+      );
 
+      let epoch =
+        OVERLAY_FOLLOWER_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
       engine.border_follower = Some(BorderOverlayFollower {
         target_id,
         overlay: state.border_overlay.clone(),
         style: style.clone(),
-        from: from_overlay,
-        to: overlay_rect.clone(),
+        dx_left,
+        dy_top,
+        dx_right,
+        dy_bottom,
+        clip_bounds,
+        epoch,
       });
-      true
+      current_rect
     } else {
+      OVERLAY_FOLLOWER_EPOCH.fetch_add(1, Ordering::AcqRel);
       engine.border_follower = None;
-      false
+      overlay_rect
     }
   };
 
-  if !attached_to_anim {
-    state
-      .border_overlay
-      .show(&overlay_rect, &style, OverlayZOrder::Above(target_id));
-  }
+  state.border_overlay.show(
+    &initial_overlay_rect,
+    &style,
+    OverlayZOrder::Above(target_id),
+  );
 }
 
 /// Desired Win11 border attribute for a window.
@@ -1707,5 +1871,35 @@ mod tests {
 
     let mid = interpolate_rect(&from, &to, 0.5);
     assert_eq!(mid, Rect::from_xy(200, 100, 900, 700));
+  }
+
+  #[test]
+  fn overlay_delta_and_clip_keeps_glow_inside_monitor_bounds() {
+    let window = Rect::from_xy(0, 0, 1920, 1080);
+    let monitor = Rect::from_xy(0, 0, 1920, 1080);
+
+    // 14px outward glow around a maximized/edge-flush window must clip
+    // cleanly to monitor bounds rather than spilling onto neighbor displays.
+    let clipped = apply_overlay_delta_and_clip(
+      &window,
+      -14,
+      -14,
+      14,
+      14,
+      Some(&monitor),
+    );
+    assert_eq!(clipped, monitor);
+
+    // Centered window with room for glow expands symmetrically.
+    let centered = Rect::from_xy(200, 200, 800, 600);
+    let expanded = apply_overlay_delta_and_clip(
+      &centered,
+      -10,
+      -10,
+      10,
+      10,
+      Some(&monitor),
+    );
+    assert_eq!(expanded, Rect::from_xy(190, 190, 820, 620));
   }
 }

@@ -1,12 +1,17 @@
 use anyhow::Context;
-use wm_common::{TilingDirection, WindowState};
+use wm_common::{TilingDirection, TilingLayout, WindowState};
 use wm_platform::{Direction, Rect};
 
 use crate::{
-  commands::container::{
-    flatten_child_split_containers, flatten_split_container,
-    move_container_within_tree, resize_tiling_container,
-    set_focused_descendant, wrap_in_split_container,
+  commands::{
+    container::{
+      enforce_master_ratio, flatten_child_split_containers,
+      flatten_split_container, move_container_within_tree,
+      resize_tiling_container, set_focused_descendant,
+      wrap_in_split_container,
+    },
+    window::layout_insertion_target,
+    workspace::repair_master_stack_after_removal,
   },
   models::{
     DirectionContainer, Monitor, NonTilingWindow, SplitContainer,
@@ -257,14 +262,41 @@ fn move_to_workspace_in_direction(
     if let WindowContainer::TilingWindow(tiling_window) = window_to_move {
       tiling_window
         .set_gaps_config(target_workspace.effective_gaps(&config.value.gaps));
-    }
 
-    move_container_within_tree(
-      &window_to_move.clone().into(),
-      &target_workspace.clone().into(),
-      target_index,
-      state,
-    )?;
+      let target_layout = target_workspace
+        .effective_layout(config.value.window_behavior.layout);
+      if matches!(
+        target_layout,
+        TilingLayout::Dwindle
+          | TilingLayout::MasterStack
+          | TilingLayout::Columns
+      ) {
+        let (target_parent, auto_index) =
+          layout_insertion_target(&target_workspace, None, config)?;
+        move_container_within_tree(
+          &window_to_move.clone().into(),
+          &target_parent,
+          auto_index,
+          state,
+        )?;
+        enforce_master_ratio(&target_workspace, config);
+      } else {
+        move_container_within_tree(
+          &window_to_move.clone().into(),
+          &target_workspace.clone().into(),
+          target_index,
+          state,
+        )?;
+      }
+      repair_master_stack_after_removal(&workspace)?;
+    } else {
+      move_container_within_tree(
+        &window_to_move.clone().into(),
+        &target_workspace.clone().into(),
+        target_index,
+        state,
+      )?;
+    }
 
     if let Some(focus_target) = focus_target {
       set_focused_descendant(

@@ -36,6 +36,40 @@ use crate::{
   user_config::UserConfig,
 };
 
+/// Target edge or corner for modifier + mouse interactive resizing.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResizeEdge {
+  Left,
+  Right,
+  Top,
+  TopLeft,
+  TopRight,
+  Bottom,
+  BottomLeft,
+  BottomRight,
+}
+
+/// Active modifier + mouse interactive window control mode.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MouseControlMode {
+  Move,
+  Resize(ResizeEdge),
+}
+
+/// Active modifier + mouse drag or resize session initiated by
+/// `MouseControlsHook`.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Debug)]
+pub struct ActiveMouseControl {
+  pub window_id: Uuid,
+  pub mode: MouseControlMode,
+  pub start_cursor: Point,
+  pub start_frame: Rect,
+  pub total_border_delta: wm_platform::RectDelta,
+}
+
 /// Per-window visual effect overrides set via explicit commands
 /// (`set-title-bar-visibility`, `set-transparency`), persisted across
 /// focus changes until the window is unmanaged, ignored, or config is
@@ -79,6 +113,10 @@ pub struct WmState {
   /// Container IDs of sticky windows pinned across workspace switches on
   /// their monitor.
   pub sticky_windows: HashSet<Uuid>,
+
+  /// Active modifier + mouse drag/resize session (Windows-only).
+  #[cfg(target_os = "windows")]
+  pub active_mouse_control: Option<ActiveMouseControl>,
 
   /// Per-window visual effect overrides preserved across focus changes.
   pub window_effect_overrides: HashMap<WindowId, WindowEffectOverrides>,
@@ -160,6 +198,8 @@ impl WmState {
       scratchpads: HashMap::new(),
       hidden_scratchpads: HashSet::new(),
       sticky_windows: HashSet::new(),
+      #[cfg(target_os = "windows")]
+      active_mouse_control: None,
       window_effect_overrides: HashMap::new(),
       initialized_effect_windows: HashSet::new(),
       title_bar_hidden_windows: HashSet::new(),
@@ -234,18 +274,20 @@ impl WmState {
       .queue_all_effects_update();
 
     for workspace in self.workspaces() {
+      workspace.set_default_layout(config.value.window_behavior.layout);
+      workspace
+        .set_default_master_ratio(config.value.window_behavior.master_ratio);
       let layout =
         workspace.effective_layout(config.value.window_behavior.layout);
-      workspace.set_active_layout(layout);
-      workspace.set_active_master_ratio(workspace.effective_master_ratio(
-        config.value.window_behavior.master_ratio,
-      ));
 
       if layout == wm_common::TilingLayout::MasterStack {
+        workspace
+          .set_tiling_direction(workspace.preferred_master_direction());
         let _ = reorganize_as_master_stack(&workspace, config);
         enforce_master_ratio(&workspace, config);
       } else if layout == wm_common::TilingLayout::Columns {
-        workspace.set_tiling_direction(wm_common::TilingDirection::Horizontal);
+        workspace
+          .set_tiling_direction(wm_common::TilingDirection::Horizontal);
       }
 
       self

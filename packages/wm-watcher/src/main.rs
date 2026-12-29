@@ -48,23 +48,27 @@ async fn main() -> anyhow::Result<()> {
     }
   };
 
-  // Subscribe to manage/unmanage/exit events FIRST, then query initial
-  // windows and config so no window created between query and subscribe is
-  // missed, and so we know whether `hide_title_bar` needs restoration.
+  // Subscribe to manage/unmanage/update/exit events FIRST, then query
+  // initial windows so no window or title-bar state transition between
+  // query and subscribe is missed.
   let sub_data = subscribe_to_window_events(&mut client).await?;
-  let restore_title_bars = query_should_restore_title_bars(&mut client).await;
 
-  let mut managed_handles = query_initial_windows(&mut client)
-    .await?
-    .into_iter()
-    .map(|window| window.handle)
-    .collect::<HashSet<_>>();
+  let mut managed_handles = HashSet::new();
+  let mut title_bar_hidden_handles = HashSet::new();
 
-  // Update window handles on window manage/unmanage events.
+  for window in query_initial_windows(&mut client).await? {
+    managed_handles.insert(window.handle);
+    if window.is_title_bar_hidden {
+      title_bar_hidden_handles.insert(window.handle);
+    }
+  }
+
+  // Update window handles and hidden-title-bar tracking on live events.
   let subscribe_res = watch_managed_handles(
     &mut client,
     &sub_data,
     &mut managed_handles,
+    &mut title_bar_hidden_handles,
   )
   .await;
 
@@ -78,17 +82,18 @@ async fn main() -> anyhow::Result<()> {
         err
       );
 
-      let managed_windows =
-        managed_handles.into_iter().map(NativeWindow::from_handle);
-
-      for window in managed_windows {
+      for handle in managed_handles {
+        let window = NativeWindow::from_handle(handle);
         let _ = window.set_cloaked(false);
 
         if let Err(err) = window.show() {
           tracing::warn!("Failed to show window: {:?}", err);
         }
 
-        if restore_title_bars {
+        // Only restore title bars on windows whose title bar was actually
+        // hidden by GlazeWM, never adding title bars to natively
+        // borderless apps.
+        if title_bar_hidden_handles.contains(&handle) {
           let _ = window.set_title_bar_visibility(true);
         }
         let _ = window.set_taskbar_visibility(true);
@@ -105,30 +110,6 @@ async fn main() -> anyhow::Result<()> {
   }
 
   Ok(())
-}
-
-async fn query_should_restore_title_bars(client: &mut IpcClient) -> bool {
-  let query_message = "query config";
-  if client.send(query_message).await.is_err() {
-    return false;
-  }
-
-  client
-    .client_response(query_message)
-    .await
-    .and_then(|response| match response.data {
-      Some(ClientResponseData::Config(data)) => Some(
-        data.parsed_config.window_effects.focused_window.hide_title_bar.enabled
-          || data
-            .parsed_config
-            .window_effects
-            .other_windows
-            .hide_title_bar
-            .enabled,
-      ),
-      _ => None,
-    })
-    .unwrap_or(false)
 }
 
 async fn query_initial_windows(
@@ -165,7 +146,7 @@ async fn subscribe_to_window_events(
   client: &mut IpcClient,
 ) -> anyhow::Result<EventSubscribeData> {
   let subscription_message =
-    "sub -e window_managed window_unmanaged application_exiting";
+    "sub -e window_managed window_unmanaged window_updated application_exiting";
 
   client
     .send(subscription_message)
@@ -186,6 +167,7 @@ async fn watch_managed_handles(
   client: &mut IpcClient,
   sub_data: &EventSubscribeData,
   handles: &mut HashSet<isize>,
+  title_bar_hidden_handles: &mut HashSet<isize>,
 ) -> anyhow::Result<()> {
   loop {
     let event_data = client
@@ -198,6 +180,21 @@ async fn watch_managed_handles(
         if let ContainerDto::Window(window) = managed_window {
           tracing::info!("Watcher added handle: {}.", window.handle);
           handles.insert(window.handle);
+          if window.is_title_bar_hidden {
+            title_bar_hidden_handles.insert(window.handle);
+          } else {
+            title_bar_hidden_handles.remove(&window.handle);
+          }
+        }
+      }
+      Some(WmEvent::WindowUpdated { updated_window }) => {
+        if let ContainerDto::Window(window) = updated_window {
+          handles.insert(window.handle);
+          if window.is_title_bar_hidden {
+            title_bar_hidden_handles.insert(window.handle);
+          } else {
+            title_bar_hidden_handles.remove(&window.handle);
+          }
         }
       }
       Some(WmEvent::WindowUnmanaged {
@@ -205,6 +202,7 @@ async fn watch_managed_handles(
       }) => {
         tracing::info!("Watcher removed handle: {}.", unmanaged_handle);
         handles.remove(&unmanaged_handle);
+        title_bar_hidden_handles.remove(&unmanaged_handle);
       }
       Some(WmEvent::ApplicationExiting) => {
         return Ok(());

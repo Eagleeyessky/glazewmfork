@@ -1,5 +1,5 @@
 use anyhow::Context;
-use wm_common::{TilingDirection, TilingLayout, WindowState, WmEvent};
+use wm_common::{TilingLayout, WindowState, WmEvent};
 
 use crate::{
   commands::{
@@ -8,9 +8,10 @@ use crate::{
       set_focused_descendant,
     },
     general::cancel_window_animation,
+    workspace::repair_master_stack_after_removal,
   },
   models::WindowContainer,
-  traits::{CommonGetters, TilingDirectionGetters, WindowGetters},
+  traits::{CommonGetters, WindowGetters},
   wm_state::WmState,
 };
 
@@ -29,6 +30,15 @@ pub fn unmanage_window(
 
   let window_id = window.id();
   let native_id = window.native().id();
+  #[cfg(target_os = "windows")]
+  if state
+    .active_mouse_control
+    .as_ref()
+    .is_some_and(|mc| mc.window_id == window_id)
+  {
+    state.active_mouse_control = None;
+    state.drag_preview_overlay.hide();
+  }
   if window.active_drag().is_some() {
     state.drag_preview_overlay.hide();
   }
@@ -50,19 +60,19 @@ pub fn unmanage_window(
     flatten_child_split_containers(ancestor)?;
   }
 
-  // In `MasterStack` layout, closing the master pane collapses the
-  // perpendicular stack split into the workspace and would invert the
-  // workspace axis; preserve the workspace's primary direction cleanly.
-  if let Some(ws) = &workspace {
-    if ws.effective_layout(TilingLayout::Manual) == TilingLayout::MasterStack
-    {
-      let master_dir = ws
-        .config()
-        .default_tiling_direction
-        .unwrap_or(TilingDirection::Horizontal);
-      ws.set_tiling_direction(master_dir);
+  // In `MasterStack` layout, preserve primary axis, rebuild `[new_master,
+  // stack_split]` if 3+ tiling children collapsed onto the workspace, and
+  // re-enforce `master_ratio`.
+  let repaired_master_stack = if let Some(ws) = &workspace {
+    if ws.effective_layout_with_default() == TilingLayout::MasterStack {
+      repair_master_stack_after_removal(ws)?;
+      true
+    } else {
+      false
     }
-  }
+  } else {
+    false
+  };
 
   state.emit_event(WmEvent::WindowUnmanaged {
     unmanaged_id: window.id(),
@@ -80,14 +90,22 @@ pub fn unmanage_window(
 
   // Sibling containers need to be redrawn if the window was tiling.
   if window.state() == WindowState::Tiling {
-    let ancestor_to_redraw = ancestors
-      .into_iter()
-      .find(|ancestor| !ancestor.is_detached())
-      .context("No ancestor to redraw.")?;
+    if repaired_master_stack {
+      if let Some(ws) = workspace {
+        state
+          .pending_sync
+          .queue_containers_to_redraw(ws.tiling_children());
+      }
+    } else {
+      let ancestor_to_redraw = ancestors
+        .into_iter()
+        .find(|ancestor| !ancestor.is_detached())
+        .context("No ancestor to redraw.")?;
 
-    state
-      .pending_sync
-      .queue_containers_to_redraw(ancestor_to_redraw.tiling_children());
+      state
+        .pending_sync
+        .queue_containers_to_redraw(ancestor_to_redraw.tiling_children());
+    }
   }
 
   Ok(())

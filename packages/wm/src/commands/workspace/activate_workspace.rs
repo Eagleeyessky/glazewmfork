@@ -70,14 +70,14 @@ pub fn activate_workspace(
       |ov| ov.resolve(&config.value.gaps),
     );
 
-  let workspace =
-    Workspace::new(workspace_config.clone(), effective_gaps, tiling_direction);
-  let effective_layout =
-    workspace.effective_layout(config.value.window_behavior.layout);
-  workspace.set_active_layout(effective_layout);
-  workspace.set_active_master_ratio(
-    workspace.effective_master_ratio(config.value.window_behavior.master_ratio),
+  let workspace = Workspace::new(
+    workspace_config.clone(),
+    effective_gaps,
+    tiling_direction,
   );
+  workspace.set_default_layout(config.value.window_behavior.layout);
+  workspace
+    .set_default_master_ratio(config.value.window_behavior.master_ratio);
 
   // Attach the created workspace to the specified monitor.
   attach_container(

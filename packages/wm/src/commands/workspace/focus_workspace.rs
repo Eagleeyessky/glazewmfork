@@ -61,16 +61,31 @@ pub fn focus_workspace(
       .and_then(|monitor| monitor.displayed_workspace())
       .context("No workspace is currently displayed.")?;
 
+    // Determine focus intent *before* relocating sticky windows so an
+    // unfocused sticky window (e.g. a PiP video) does not steal focus by
+    // getting pushed onto the front of `target_workspace.child_focus_order`.
+    let focused_sticky = state
+      .focused_container()
+      .filter(|c| state.sticky_windows.contains(&c.id()));
+
+    let target_non_sticky_focus = target_workspace
+      .descendant_focus_order()
+      .find(|c| !state.hidden_scratchpads.contains(&c.id()));
+
     // Relocate any sticky windows pinned on `displayed_workspace` onto
     // `target_workspace` so they stay visible across workspace switches.
     relocate_sticky_windows(&displayed_workspace, &target_workspace, state);
 
-    // Set focus to whichever visible window last had focus in workspace
-    // (skipping hidden scratchpads). If the workspace has no visible
-    // windows, focus the workspace itself.
-    let container_to_focus = target_workspace
-      .descendant_focus_order()
-      .find(|c| !state.hidden_scratchpads.contains(&c.id()))
+    // Keep focus on the sticky window only if it was already focused;
+    // otherwise focus whichever visible window last had focus in
+    // `target_workspace` (or the workspace itself if empty).
+    let container_to_focus = focused_sticky
+      .filter(|sticky| {
+        sticky
+          .workspace()
+          .is_some_and(|ws| ws.id() == target_workspace.id())
+      })
+      .or(target_non_sticky_focus)
       .unwrap_or_else(|| target_workspace.clone().into());
 
     set_focused_descendant(&container_to_focus, None);

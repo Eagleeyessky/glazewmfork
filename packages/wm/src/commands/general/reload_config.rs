@@ -2,7 +2,7 @@ use anyhow::Context;
 use tracing::{info, warn};
 #[cfg(target_os = "windows")]
 use wm_common::{HideMethod, ParsedConfig};
-use wm_common::{WindowRuleEvent, WmEvent};
+use wm_common::{TilingDirection, TilingLayout, WindowRuleEvent, WmEvent};
 #[cfg(target_os = "windows")]
 use wm_platform::{
   BackdropStyle, CornerStyle, NativeWindowWindowsExt, OpacityValue,
@@ -10,10 +10,17 @@ use wm_platform::{
 
 use crate::{
   commands::{
-    container::enforce_master_ratio, window::run_window_rules,
-    workspace::sort_workspaces,
+    container::{balance_sizes, enforce_master_ratio},
+    window::run_window_rules,
+    workspace::{
+      flatten_all_splits_in_workspace, reorganize_as_master_stack,
+      sort_workspaces,
+    },
   },
-  traits::{CommonGetters, TilingSizeGetters, WindowGetters},
+  traits::{
+    CommonGetters, TilingDirectionGetters, TilingSizeGetters,
+    WindowGetters,
+  },
   user_config::UserConfig,
   wm::WindowManager,
   wm_state::WmState,
@@ -26,6 +33,8 @@ pub fn reload_config(
   info!("Config reloaded.");
 
   // Keep reference to old config for comparison.
+  let old_global_layout = config.value.window_behavior.layout;
+  let old_global_master_ratio = config.value.window_behavior.master_ratio;
   #[cfg(target_os = "windows")]
   let old_config = config.value.clone();
 
@@ -37,16 +46,23 @@ pub fn reload_config(
   state.window_effect_overrides.clear();
 
   // Re-run window rules on all active visible windows (skip hidden
-  // scratchpads so rules don't re-tile tucked-away scratchpads).
+  // scratchpads and sticky windows so rules don't re-tile them).
   for window in state.windows() {
-    if state.hidden_scratchpads.contains(&window.id()) {
+    if state.hidden_scratchpads.contains(&window.id())
+      || state.sticky_windows.contains(&window.id())
+    {
       continue;
     }
     window.set_done_window_rules(Vec::new());
     run_window_rules(window, &WindowRuleEvent::Manage, state, config)?;
   }
 
-  update_workspace_configs(state, config)?;
+  update_workspace_configs(
+    old_global_layout,
+    old_global_master_ratio,
+    state,
+    config,
+  )?;
 
   update_container_gaps(state, config);
 
@@ -140,10 +156,17 @@ pub fn reload_config(
 
 /// Update configs of active workspaces.
 fn update_workspace_configs(
+  old_global_layout: TilingLayout,
+  old_global_master_ratio: f32,
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
   let workspaces = state.workspaces();
+  let new_global_layout = config.value.window_behavior.layout;
+  let new_global_ratio = config.value.window_behavior.master_ratio;
+  let global_layout_changed = old_global_layout != new_global_layout;
+  let global_ratio_changed =
+    (old_global_master_ratio - new_global_ratio).abs() > f32::EPSILON;
 
   for workspace in &workspaces {
     let monitor = workspace.monitor().context("No monitor.")?;
@@ -162,6 +185,9 @@ fn update_workspace_configs(
           .or_else(|| config.next_inactive_workspace_config(&workspaces))
       });
 
+    workspace.set_default_layout(new_global_layout);
+    workspace.set_default_master_ratio(new_global_ratio);
+
     match workspace_config {
       None => {
         warn!(
@@ -169,16 +195,63 @@ fn update_workspace_configs(
         );
       }
       Some(workspace_config) => {
-        if *workspace_config != workspace.config() {
+        let prev_ws_config = workspace.config();
+        let prev_effective_layout =
+          workspace.effective_layout(old_global_layout);
+        let ws_layout_changed =
+          prev_ws_config.layout != workspace_config.layout;
+        let ws_ratio_changed =
+          prev_ws_config.master_ratio != workspace_config.master_ratio;
+
+        if ws_layout_changed || global_layout_changed {
+          workspace.clear_active_layout();
+          workspace.set_prev_layout_before_monocle(None);
+        }
+        if ws_ratio_changed || global_ratio_changed {
+          workspace.clear_active_master_ratio();
+        }
+
+        let config_changed = *workspace_config != prev_ws_config;
+        if config_changed {
           workspace.set_config(workspace_config.clone());
-
           sort_workspaces(&monitor, config)?;
+        }
 
+        let next_effective_layout =
+          workspace.effective_layout(new_global_layout);
+        if next_effective_layout != prev_effective_layout {
+          match next_effective_layout {
+            TilingLayout::Columns => {
+              workspace.set_tiling_direction(TilingDirection::Horizontal);
+              let _ = flatten_all_splits_in_workspace(workspace);
+              let _ = balance_sizes(&workspace.clone().into(), state);
+            }
+            TilingLayout::MasterStack => {
+              workspace.set_tiling_direction(
+                workspace.preferred_master_direction(),
+              );
+              let _ = reorganize_as_master_stack(workspace, config);
+            }
+            TilingLayout::Manual
+            | TilingLayout::Dwindle
+            | TilingLayout::Monocle => {}
+          }
+          state
+            .pending_sync
+            .queue_workspace_to_reorder(workspace.clone());
+        }
+
+        enforce_master_ratio(workspace, config);
+
+        if config_changed
+          || next_effective_layout != prev_effective_layout
+          || ws_ratio_changed
+          || global_ratio_changed
+        {
           state.emit_event(WmEvent::WorkspaceUpdated {
             updated_workspace: workspace.to_dto()?,
           });
         }
-        enforce_master_ratio(workspace, config);
       }
     }
   }
@@ -281,6 +354,7 @@ fn update_window_effects(
       && state.title_bar_hidden_windows.remove(&native.id())
     {
       let _ = native.set_title_bar_visibility(true);
+      window.set_is_title_bar_hidden(false);
     }
     if reset_transparency {
       let _ = native.set_transparency(&OpacityValue::from_alpha(u8::MAX));

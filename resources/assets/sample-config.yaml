@@ -264,24 +264,21 @@ window_rules:
       - window_process: { equals: 'zebar' }
 
       # Ignores picture-in-picture windows for browsers.
-      - window_title: { regex: '[Pp]icture.in.[Pp]icture' }
+      - window_title: { regex: '^[Pp]icture[- ]in[- ][Pp]icture$' }
         window_class: { regex: 'Chrome_WidgetWin_1|MozillaDialogClass' }
 
       # Ignore rules for various 3rd-party apps.
-      - window_process: { equals: 'PowerToys' }
-        window_class: { regex: 'HwndWrapper\[PowerToys\.PowerAccent.*?\]' }
+      - window_process: { regex: '^PowerToys\.(Peek|ColorPicker|CropAndLock|PowerAccent|PowerLauncher|CommandPalette)' }
       - window_title: { equals: 'Command Palette' }
         window_class: { equals: 'WinUIDesktopWin32WindowClass' }
-      - window_process: { equals: 'PowerToys' }
-        window_title: { regex: '.*? - Peek' }
       - window_process: { equals: 'Lively' }
         window_class: { regex: 'HwndWrapper' }
       - window_process: { equals: 'EXCEL' }
-        window_class: { not_regex: 'XLMAIN' }
+        window_class: { not_regex: 'XLMAIN|#32770' }
       - window_process: { equals: 'WINWORD' }
-        window_class: { not_regex: 'OpusApp' }
+        window_class: { not_regex: 'OpusApp|#32770' }
       - window_process: { equals: 'POWERPNT' }
-        window_class: { not_regex: 'PPTFrameClass' }
+        window_class: { not_regex: 'PPTFrameClass|#32770' }
       - window_process: { equals: 'CleanShot X' }
 
 binding_modes:
@@ -335,13 +332,13 @@ keybindings:
   # - commands: ['toggle-monocle']
   #   bindings: ['alt+z']
   # - commands: ['cycle-layout']
-  #   bindings: ['alt+shift+l']
+  #   bindings: ['alt+ctrl+space']
   # - commands: ['adjust-master-ratio --delta +0.05']
   #   bindings: ['alt+ctrl+equal']
   # - commands: ['adjust-master-ratio --delta -0.05']
   #   bindings: ['alt+ctrl+minus']
   # - commands: ['toggle-sticky']
-  #   bindings: ['alt+shift+s']
+  #   bindings: ['alt+ctrl+s']
   # - commands: ['toggle-scratchpad --name term']
   #   bindings: ['alt+grave']
 

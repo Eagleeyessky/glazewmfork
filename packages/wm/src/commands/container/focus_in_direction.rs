@@ -19,15 +19,19 @@ pub fn focus_in_direction(
 ) -> anyhow::Result<()> {
   let focus_target = match origin_container {
     Container::TilingWindow(_) => {
-      // In Monocle layout, cycle cleanly through all tiling windows on the
-      // workspace (wrapping around) and bring the newly focused pane on top.
+      // In Monocle layout, step Left/Right without wrapping so boundaries
+      // and Up/Down can escape to an adjacent monitor; if no monitor exists
+      // in that direction, wrap around within Monocle cleanly.
       if let Some(workspace) = origin_container
         .workspace()
         .filter(crate::models::Workspace::is_monocle)
       {
-        let monocle_target =
-          monocle_focus_target(origin_container, &workspace, direction);
-        if let Some(target) = monocle_target {
+        if let Some(target) = monocle_focus_target(
+          origin_container,
+          &workspace,
+          direction,
+          false,
+        ) {
           set_focused_descendant(&target, None);
           state
             .pending_sync
@@ -36,6 +40,31 @@ pub fn focus_in_direction(
             .queue_workspace_to_reorder(workspace);
           return Ok(());
         }
+
+        if let Some(target) =
+          workspace_focus_target(origin_container, direction, state)?
+        {
+          set_focused_descendant(&target, None);
+          state.pending_sync.queue_focus_change().queue_cursor_jump();
+          return Ok(());
+        }
+
+        if let Some(target) = monocle_focus_target(
+          origin_container,
+          &workspace,
+          direction,
+          true,
+        ) {
+          set_focused_descendant(&target, None);
+          state
+            .pending_sync
+            .queue_focus_change()
+            .queue_cursor_jump()
+            .queue_workspace_to_reorder(workspace);
+          return Ok(());
+        }
+
+        return Ok(());
       }
 
       // If a suitable focus target isn't found in the current workspace,
@@ -77,6 +106,7 @@ fn monocle_focus_target(
   origin_container: &Container,
   workspace: &crate::models::Workspace,
   direction: &Direction,
+  wrap: bool,
 ) -> Option<Container> {
   let tiling_windows: Vec<Container> = workspace
     .descendants()
@@ -91,10 +121,20 @@ fn monocle_focus_target(
     .iter()
     .position(|c| c.id() == origin_container.id())?;
 
-  let next_idx = match direction {
-    Direction::Right | Direction::Down => (idx + 1) % tiling_windows.len(),
-    Direction::Left | Direction::Up => {
-      (idx + tiling_windows.len() - 1) % tiling_windows.len()
+  let next_idx = if wrap {
+    match direction {
+      Direction::Right | Direction::Down => {
+        (idx + 1) % tiling_windows.len()
+      }
+      Direction::Left | Direction::Up => {
+        (idx + tiling_windows.len() - 1) % tiling_windows.len()
+      }
+    }
+  } else {
+    match direction {
+      Direction::Right if idx + 1 < tiling_windows.len() => idx + 1,
+      Direction::Left if idx > 0 => idx - 1,
+      _ => return None,
     }
   };
 
@@ -211,9 +251,15 @@ pub(crate) fn workspace_focus_target(
   let focus_target = focused_fullscreen
     .or_else(|| {
       target_workspace.as_ref().and_then(|workspace| {
-        workspace
-          .descendant_in_direction(&direction.inverse())
-          .map(Into::into)
+        if workspace.is_monocle() {
+          workspace
+            .descendant_focus_order()
+            .find(Container::is_tiling_window)
+        } else {
+          workspace
+            .descendant_in_direction(&direction.inverse())
+            .map(Into::into)
+        }
       })
     })
     .or(target_workspace.map(Into::into));
@@ -304,20 +350,44 @@ mod tests {
       .call();
     let _monitor = Monitor::mock().workspaces(vec![ws.clone()]).call();
 
+    // Non-wrapping mode stops at boundaries so multi-monitor focus works.
     assert_eq!(
-      monocle_focus_target(&w1.clone().into(), &ws, &Direction::Right)
+      monocle_focus_target(&w1.clone().into(), &ws, &Direction::Right, false)
         .unwrap()
         .id(),
       w2.id()
     );
+    assert!(monocle_focus_target(
+      &w3.clone().into(),
+      &ws,
+      &Direction::Right,
+      false
+    )
+    .is_none());
+    assert!(monocle_focus_target(
+      &w1.clone().into(),
+      &ws,
+      &Direction::Left,
+      false
+    )
+    .is_none());
+    assert!(monocle_focus_target(
+      &w2.clone().into(),
+      &ws,
+      &Direction::Up,
+      false
+    )
+    .is_none());
+
+    // Wrapping fallback cycles all tiling windows on single-monitor setups.
     assert_eq!(
-      monocle_focus_target(&w3.clone().into(), &ws, &Direction::Right)
+      monocle_focus_target(&w3.clone().into(), &ws, &Direction::Right, true)
         .unwrap()
         .id(),
       w1.id()
     );
     assert_eq!(
-      monocle_focus_target(&w1.clone().into(), &ws, &Direction::Left)
+      monocle_focus_target(&w1.clone().into(), &ws, &Direction::Left, true)
         .unwrap()
         .id(),
       w3.id()

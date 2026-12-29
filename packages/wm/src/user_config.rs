@@ -114,11 +114,61 @@ impl UserConfig {
       ));
     }
 
+    if config.animations.enabled && config.animations.duration_ms == 0 {
+      warnings.push(
+        "`animations.enabled` is true while `animations.duration_ms` is 0."
+          .to_string(),
+      );
+    }
+
     if config.animations.duration_ms > 2000 {
       warnings.push(format!(
         "`animations.duration_ms` ({}) exceeds 2000ms and will be clamped.",
         config.animations.duration_ms
       ));
+    }
+
+    let focused_border = &config.window_effects.focused_window.border;
+    if focused_border.use_overlay && focused_border.width_px == 0 {
+      warnings.push(
+        "`window_effects.focused_window.border.width_px` is 0 while `use_overlay` is enabled."
+          .to_string(),
+      );
+    }
+    if !focused_border.glow_intensity.is_finite()
+      || !(0.0..=1.0).contains(&focused_border.glow_intensity)
+    {
+      warnings.push(format!(
+        "`window_effects.focused_window.border.glow_intensity` ({}) must be finite and within 0.0..=1.0.",
+        focused_border.glow_intensity
+      ));
+    }
+    if !focused_border.gradient_angle_deg.is_finite() {
+      warnings.push(
+        "`window_effects.focused_window.border.gradient_angle_deg` must be finite."
+          .to_string(),
+      );
+    }
+
+    let defined_modes: std::collections::HashSet<&str> = config
+      .binding_modes
+      .iter()
+      .map(|mode| mode.name.as_str())
+      .collect();
+
+    Self::validate_keybindings(
+      "keybindings",
+      &config.keybindings,
+      &defined_modes,
+      &mut warnings,
+    );
+    for mode in &config.binding_modes {
+      Self::validate_keybindings(
+        &format!("binding_modes['{}']", mode.name),
+        &mode.keybindings,
+        &defined_modes,
+        &mut warnings,
+      );
     }
 
     let mut seen_scratchpads = std::collections::HashSet::new();
@@ -137,6 +187,35 @@ impl UserConfig {
     warnings
   }
 
+  fn validate_keybindings(
+    scope: &str,
+    keybindings: &[KeybindingConfig],
+    defined_modes: &std::collections::HashSet<&str>,
+    warnings: &mut Vec<String>,
+  ) {
+    let mut seen_bindings = Vec::new();
+    for kb in keybindings {
+      for binding in &kb.bindings {
+        if seen_bindings.contains(&binding) {
+          warnings.push(format!(
+            "Duplicate keybinding '{binding:?}' in {scope}."
+          ));
+        } else {
+          seen_bindings.push(binding);
+        }
+      }
+      for cmd in &kb.commands {
+        if let InvokeCommand::WmEnableBindingMode { name } = cmd {
+          if !defined_modes.contains(name.as_str()) {
+            warnings.push(format!(
+              "Keybinding in {scope} references undefined binding mode '{name}'."
+            ));
+          }
+        }
+      }
+    }
+  }
+
   fn validate_match_list(
     matches: &[WindowMatchConfig],
     warnings: &mut Vec<String>,
@@ -150,6 +229,15 @@ impl UserConfig {
     };
 
     for m in matches {
+      if m.window_process.is_none()
+        && m.window_class.is_none()
+        && m.window_title.is_none()
+      {
+        warnings.push(
+          "Empty `match` entry with no `window_process`, `window_class`, or `window_title` will match every window."
+            .to_string(),
+        );
+      }
       check("window_process", &m.window_process, warnings);
       check("window_class", &m.window_class, warnings);
       check("window_title", &m.window_title, warnings);
@@ -215,6 +303,18 @@ impl UserConfig {
           // W10/W11 system dialogs (e.g. File Explorer save/open dialog).
           "#32770".to_string(),
         }),
+          ..WindowMatchConfig::default()
+        },
+        WindowMatchConfig {
+          // Browser Picture-in-Picture popups: strictly anchored title
+          // match floated rather than ignored so normal browser/editor
+          // tabs mentioning "Picture-in-Picture" are never evicted.
+          window_title: Some(MatchType::Regex {
+            regex: "^[Pp]icture[- ]in[- ][Pp]icture$".to_string(),
+          }),
+          window_class: Some(MatchType::Regex {
+            regex: "Chrome_WidgetWin_1|MozillaDialogClass".to_string(),
+          }),
           ..WindowMatchConfig::default()
         },
       ],
@@ -286,22 +386,12 @@ impl UserConfig {
           ..WindowMatchConfig::default()
         },
         WindowMatchConfig {
-          // Browser Picture-in-Picture popups.
-          window_title: Some(MatchType::Regex {
-            regex: "[Pp]icture.in.[Pp]icture".to_string(),
-          }),
-          window_class: Some(MatchType::Regex {
-            regex: "Chrome_WidgetWin_1|MozillaDialogClass".to_string(),
-          }),
-          ..WindowMatchConfig::default()
-        },
-        WindowMatchConfig {
-          // PowerToys Peek, PowerAccent, ColorPicker, CropAndLock.
-          window_process: Some(MatchType::Equals {
-            equals: "PowerToys".to_string(),
-          }),
-          window_title: Some(MatchType::Regex {
-            regex: ".*? - Peek|Color Picker|Crop And Lock".to_string(),
+          // PowerToys auxiliary UI processes (`PowerToys.Peek.UI`,
+          // `PowerToys.ColorPickerUI`, `PowerToys.CropAndLock`,
+          // `PowerToys.PowerAccent`, `PowerToys.PowerLauncher`,
+          // `PowerToys.CommandPalette`).
+          window_process: Some(MatchType::Regex {
+            regex: r"^PowerToys\.(Peek|ColorPicker|CropAndLock|PowerAccent|PowerLauncher|CommandPalette)".to_string(),
           }),
           ..WindowMatchConfig::default()
         },
@@ -315,12 +405,13 @@ impl UserConfig {
           ..WindowMatchConfig::default()
         },
         WindowMatchConfig {
-          // Microsoft Office splash/helper windows (non-main).
+          // Microsoft Office splash/helper windows (non-main, preserving
+          // `#32770` Save/Open dialogs so the float rule handles them).
           window_process: Some(MatchType::Equals {
             equals: "EXCEL".to_string(),
           }),
           window_class: Some(MatchType::NotRegex {
-            not_regex: "XLMAIN".to_string(),
+            not_regex: "XLMAIN|#32770".to_string(),
           }),
           ..WindowMatchConfig::default()
         },
@@ -329,7 +420,7 @@ impl UserConfig {
             equals: "WINWORD".to_string(),
           }),
           window_class: Some(MatchType::NotRegex {
-            not_regex: "OpusApp".to_string(),
+            not_regex: "OpusApp|#32770".to_string(),
           }),
           ..WindowMatchConfig::default()
         },
@@ -338,17 +429,17 @@ impl UserConfig {
             equals: "POWERPNT".to_string(),
           }),
           window_class: Some(MatchType::NotRegex {
-            not_regex: "PPTFrameClass".to_string(),
+            not_regex: "PPTFrameClass|#32770".to_string(),
           }),
           ..WindowMatchConfig::default()
         },
         WindowMatchConfig {
-          // Steam small notification / overlay popups.
+          // Steam notification toasts (`notificationtoasts_<N>_desktop`).
           window_process: Some(MatchType::Equals {
             equals: "steamwebhelper".to_string(),
           }),
-          window_title: Some(MatchType::Equals {
-            equals: "notificationtoasts".to_string(),
+          window_title: Some(MatchType::Regex {
+            regex: "^notificationtoasts".to_string(),
           }),
           ..WindowMatchConfig::default()
         },
@@ -672,12 +763,28 @@ scratchpads:
   fn validator_flags_duplicates_bad_regex_and_out_of_range_values() {
     let yaml = r"
 animations:
-  duration_ms: 5000
+  enabled: true
+  duration_ms: 0
 window_behavior:
   master_ratio: 1.5
+window_effects:
+  focused_window:
+    border:
+      use_overlay: true
+      width_px: 0
+      glow_intensity: 2.5
 workspaces:
   - name: '1'
   - name: '1'
+keybindings:
+  - commands: ['wm-enable-binding-mode --name missing_mode']
+    bindings: ['alt+r']
+  - commands: ['wm-exit']
+    bindings: ['alt+r']
+window_rules:
+  - commands: ['ignore']
+    match:
+      - {}
 scratchpads:
   - name: 'term'
     match:
@@ -691,5 +798,95 @@ scratchpads:
     assert!(warnings.iter().any(|w| w.contains("Invalid regex")));
     assert!(warnings.iter().any(|w| w.contains("master_ratio")));
     assert!(warnings.iter().any(|w| w.contains("duration_ms")));
+    assert!(warnings.iter().any(|w| w.contains("width_px")));
+    assert!(warnings.iter().any(|w| w.contains("glow_intensity")));
+    assert!(warnings.iter().any(|w| w.contains("Duplicate keybinding")));
+    assert!(warnings.iter().any(|w| w.contains("missing_mode")));
+    assert!(warnings.iter().any(|w| w.contains("Empty `match`")));
+
+    // Sample config itself must pass validation with zero warnings.
+    let sample: ParsedConfig = serde_yaml::from_str(SAMPLE_CONFIG).unwrap();
+    let sample_warnings = UserConfig::validate(&sample);
+    assert!(
+      sample_warnings.is_empty(),
+      "Sample config produced validation warnings: {sample_warnings:?}"
+    );
+  }
+
+  #[test]
+  fn built_in_app_rules_match_powertoys_steam_pip_and_office_accurately() {
+    let parsed: ParsedConfig = serde_yaml::from_str("{}").unwrap();
+    let rules = UserConfig::default_window_rules(&parsed);
+    let float_rule = &rules[0];
+    let ignore_rule = &rules[1];
+
+    let matches_rule = |rule: &WindowRuleConfig,
+                        proc_name: &str,
+                        class_name: &str,
+                        title: &str| {
+      rule.match_window.iter().any(|m| {
+        m.window_process
+          .as_ref()
+          .is_none_or(|mt| mt.is_match(proc_name))
+          && m
+            .window_class
+            .as_ref()
+            .is_none_or(|mt| mt.is_match(class_name))
+          && m.window_title.as_ref().is_none_or(|mt| mt.is_match(title))
+      })
+    };
+
+    // PowerToys auxiliary processes are ignored.
+    assert!(matches_rule(
+      ignore_rule,
+      "PowerToys.Peek.UI",
+      "WinUIDesktopWin32WindowClass",
+      "photo.png - Peek"
+    ));
+    assert!(matches_rule(
+      ignore_rule,
+      "PowerToys.ColorPickerUI",
+      "HwndWrapper",
+      "Color Picker"
+    ));
+
+    // Steam numbered notification toasts are ignored.
+    assert!(matches_rule(
+      ignore_rule,
+      "steamwebhelper",
+      "SDL_app",
+      "notificationtoasts_3_desktop"
+    ));
+
+    // True PiP popup floats (is NOT ignored), while normal Chrome tabs
+    // mentioning "Picture-in-Picture" are neither ignored nor floated.
+    assert!(matches_rule(
+      float_rule,
+      "chrome",
+      "Chrome_WidgetWin_1",
+      "Picture-in-Picture"
+    ));
+    assert!(!matches_rule(
+      ignore_rule,
+      "chrome",
+      "Chrome_WidgetWin_1",
+      "Picture-in-Picture"
+    ));
+    assert!(!matches_rule(
+      float_rule,
+      "chrome",
+      "Chrome_WidgetWin_1",
+      "MDN Picture-in-Picture API - Google Chrome"
+    ));
+    assert!(!matches_rule(
+      ignore_rule,
+      "chrome",
+      "Chrome_WidgetWin_1",
+      "MDN Picture-in-Picture API - Google Chrome"
+    ));
+
+    // Excel `#32770` Save dialog floats and is NOT ignored.
+    assert!(matches_rule(float_rule, "EXCEL", "#32770", "Save As"));
+    assert!(!matches_rule(ignore_rule, "EXCEL", "#32770", "Save As"));
   }
 }

@@ -1,6 +1,9 @@
-use std::sync::{
-  atomic::{AtomicBool, Ordering},
-  Arc, Mutex,
+use std::{
+  collections::VecDeque,
+  sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, OnceLock,
+  },
 };
 
 use windows::{
@@ -16,14 +19,17 @@ use windows::{
         DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
       },
     },
-    System::LibraryLoader::GetModuleHandleW,
+    System::{
+      LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId,
+    },
     UI::WindowsAndMessaging::{
-      CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindow,
-      GetWindowLongPtrW, RegisterClassW, SetWindowPos, ShowWindow,
+      CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+      GetMessageW, GetWindow, GetWindowLongPtrW, PostThreadMessageW,
+      RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage,
       UpdateLayeredWindow, GWL_EXSTYLE, GW_HWNDPREV, HWND_NOTOPMOST,
-      HWND_TOP, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+      HWND_TOP, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
       SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA,
-      UPDATE_LAYERED_WINDOW_FLAGS, WNDCLASSW, WS_EX_LAYERED,
+      UPDATE_LAYERED_WINDOW_FLAGS, WM_APP, WNDCLASSW, WS_EX_LAYERED,
       WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
       WS_EX_TRANSPARENT, WS_POPUP,
     },
@@ -31,11 +37,101 @@ use windows::{
 };
 
 use crate::{
-  overlay_window::rasterize_overlay_bgra, Dispatcher, OverlayStyle,
-  OverlayZOrder, Rect,
+  overlay_window::{
+    overlay_corner_margin, rasterize_overlay_bgra, ClearRegion,
+  },
+  Dispatcher, OverlayStyle, OverlayZOrder, Rect,
 };
 
-/// Coalesced overlay operation pending execution on the Win32 event loop
+const WM_OVERLAY_WAKE: u32 = WM_APP + 42;
+
+/// Dedicated background Win32 UI thread exclusively for overlay HWND
+/// creation, DIB rasterization, `UpdateLayeredWindow`, and z-order updates.
+///
+/// Completely isolates heavy GDI/SDF work from the `WH_KEYBOARD_LL` event
+/// loop thread so animations and drag previews can never induce keyboard
+/// hook lag or trigger `LowLevelHooksTimeout`.
+struct OverlayThread {
+  thread_id: u32,
+  tasks: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
+}
+
+impl OverlayThread {
+  fn global() -> &'static Arc<Self> {
+    static THREAD: OnceLock<Arc<OverlayThread>> = OnceLock::new();
+    THREAD.get_or_init(|| {
+      let (tx, rx) = std::sync::mpsc::channel::<u32>();
+      let queue_holder: Arc<OnceLock<Arc<OverlayThread>>> =
+        Arc::new(OnceLock::new());
+      let worker_holder = Arc::clone(&queue_holder);
+
+      let _ = std::thread::Builder::new()
+        .name("glazewm-overlay".to_string())
+        .spawn(move || {
+          let tid = unsafe { GetCurrentThreadId() };
+          let _ = tx.send(tid);
+
+          // Wait until the `Arc<OverlayThread>` handle is published.
+          let mut msg = MSG::default();
+          while unsafe { GetMessageW(&raw mut msg, None, 0, 0) }.0 > 0 {
+            if msg.message == WM_OVERLAY_WAKE {
+              if let Some(ov_thread) = worker_holder.get() {
+                loop {
+                  let task = {
+                    let mut q = ov_thread
+                      .tasks
+                      .lock()
+                      .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    q.pop_front()
+                  };
+                  match task {
+                    Some(f) => f(),
+                    None => break,
+                  }
+                }
+              }
+            } else {
+              unsafe {
+                let _ = TranslateMessage(&raw const msg);
+                DispatchMessageW(&raw const msg);
+              }
+            }
+          }
+        });
+
+      let thread_id = rx.recv().unwrap_or(0);
+      let thread = Arc::new(Self {
+        thread_id,
+        tasks: Mutex::new(VecDeque::new()),
+      });
+      let _ = queue_holder.set(Arc::clone(&thread));
+      thread
+    })
+  }
+
+  fn post(&self, task: impl FnOnce() + Send + 'static) {
+    if self.thread_id == 0 {
+      return;
+    }
+    {
+      let mut q = self
+        .tasks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      q.push_back(Box::new(task));
+    }
+    unsafe {
+      let _ = PostThreadMessageW(
+        self.thread_id,
+        WM_OVERLAY_WAKE,
+        WPARAM(0),
+        LPARAM(0),
+      );
+    }
+  }
+}
+
+/// Coalesced overlay operation pending execution on the dedicated overlay
 /// thread.
 #[derive(Clone, PartialEq)]
 enum PendingOverlayOp {
@@ -47,21 +143,32 @@ enum PendingOverlayOp {
   Hide,
 }
 
-/// Persistent reusable 32-bit top-down BGRA DIB surface owned by an
-/// overlay window on the event-loop thread, eliminating repeated GDI
-/// allocations during style changes and animated transitions.
+/// Persistent reusable high-water-mark 32-bit top-down BGRA DIB surface
+/// owned exclusively by the dedicated overlay thread.
+///
+/// Allocated in 256 px quantized buckets so animated window resizes reuse
+/// the existing DIB with zero GDI allocations or kernel zero-page faults.
 struct CachedDib {
   mem_dc: isize,
   hbitmap: isize,
   prev_obj: isize,
   bits: usize,
-  size: (u32, u32),
+  capacity: (u32, u32),
 }
 
 impl CachedDib {
-  /// Creates a new top-down 32-bit BGRA DIB section of `(width, height)`.
+  /// Maximum single overlay dimension (guards against absurd YAML values).
+  const MAX_DIM: u32 = 8192;
+
+  fn quantize_dim(dim: u32) -> u32 {
+    dim.saturating_add(255) & !255
+  }
+
   fn create(screen_dc: HDC, width: u32, height: u32) -> Option<Self> {
-    if width == 0 || height == 0 {
+    let cap_w = Self::quantize_dim(width).clamp(256, Self::MAX_DIM);
+    let cap_h = Self::quantize_dim(height).clamp(256, Self::MAX_DIM);
+    if width == 0 || height == 0 || width > Self::MAX_DIM || height > Self::MAX_DIM
+    {
       return None;
     }
 
@@ -75,9 +182,9 @@ impl CachedDib {
       bmiHeader: BITMAPINFOHEADER {
         #[allow(clippy::cast_possible_truncation)]
         biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: width as i32,
+        biWidth: cap_w as i32,
         // Negative height creates a top-down DIB so row 0 is at the top.
-        biHeight: -(height as i32),
+        biHeight: -(cap_h as i32),
         biPlanes: 1,
         biBitCount: 32,
         biCompression: BI_RGB.0,
@@ -118,11 +225,10 @@ impl CachedDib {
       hbitmap: hbitmap.0,
       prev_obj: prev_obj.0,
       bits: bits as usize,
-      size: (width, height),
+      capacity: (cap_w, cap_h),
     })
   }
 
-  /// Releases the underlying Win32 GDI objects.
   fn release(self) {
     unsafe {
       let mem_dc = HDC(self.mem_dc);
@@ -133,9 +239,16 @@ impl CachedDib {
   }
 }
 
-/// Mutable state owned by an overlay window instance.
-#[allow(clippy::struct_excessive_bools)]
-struct OverlayState {
+/// Lightweight caller-facing queue state (held only for nanoseconds).
+struct MailboxState {
+  destroyed: bool,
+  last_requested: Option<PendingOverlayOp>,
+  pending: Option<PendingOverlayOp>,
+}
+
+/// Win32 state accessed exclusively on the dedicated overlay thread (no
+/// contention with callers or `WH_KEYBOARD_LL`).
+struct WorkerLocalState {
   hwnd: isize,
   always_topmost: bool,
   current_topmost: bool,
@@ -143,38 +256,39 @@ struct OverlayState {
   last_style: Option<OverlayStyle>,
   cached_dib: Option<CachedDib>,
   visible: bool,
-  destroyed: bool,
-  /// Last requested operation for caller-side deduplication so 1000 Hz
-  /// drag events with unchanged target rects cost zero Win32 messages.
-  last_requested: Option<PendingOverlayOp>,
-  /// Latest coalesced command awaiting event-loop execution.
-  pending: Option<PendingOverlayOp>,
 }
 
 struct OverlayInner {
-  state: Mutex<OverlayState>,
+  mailbox: Mutex<MailboxState>,
+  worker: Mutex<WorkerLocalState>,
   dispatch_scheduled: AtomicBool,
-  dispatcher: Dispatcher,
 }
 
 impl Drop for OverlayInner {
   fn drop(&mut self) {
-    let (raw_hwnd, dib) = {
-      let mut guard = self
-        .state
+    {
+      let mut mb = self
+        .mailbox
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-      guard.destroyed = true;
-      guard.pending = None;
-      guard.visible = false;
-      let h = guard.hwnd;
-      guard.hwnd = 0;
-      let d = guard.cached_dib.take();
+      mb.destroyed = true;
+      mb.pending = None;
+    }
+
+    let (raw_hwnd, dib) = {
+      let mut wk = self
+        .worker
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      wk.visible = false;
+      let h = wk.hwnd;
+      wk.hwnd = 0;
+      let d = wk.cached_dib.take();
       (h, d)
     };
 
     if raw_hwnd != 0 || dib.is_some() {
-      let _ = self.dispatcher.dispatch_async(move || {
+      OverlayThread::global().post(move || {
         if let Some(dib) = dib {
           dib.release();
         }
@@ -193,11 +307,20 @@ pub(crate) struct OverlayWindow {
 }
 
 impl OverlayWindow {
-  /// Creates a lazily-initialized Win32 layered overlay window.
-  pub(crate) fn new(topmost: bool, dispatcher: Dispatcher) -> Self {
+  /// Creates a lazily-initialized Win32 layered overlay window backed by
+  /// the dedicated overlay thread.
+  pub(crate) fn new(topmost: bool, _dispatcher: Dispatcher) -> Self {
+    // Ensure the dedicated overlay thread is started up front.
+    let _ = OverlayThread::global();
+
     Self {
       inner: Arc::new(OverlayInner {
-        state: Mutex::new(OverlayState {
+        mailbox: Mutex::new(MailboxState {
+          destroyed: false,
+          last_requested: Some(PendingOverlayOp::Hide),
+          pending: None,
+        }),
+        worker: Mutex::new(WorkerLocalState {
           hwnd: 0,
           always_topmost: topmost,
           current_topmost: topmost,
@@ -205,18 +328,14 @@ impl OverlayWindow {
           last_style: None,
           cached_dib: None,
           visible: false,
-          destroyed: false,
-          last_requested: Some(PendingOverlayOp::Hide),
-          pending: None,
         }),
         dispatch_scheduled: AtomicBool::new(false),
-        dispatcher,
       }),
     }
   }
 
   /// Shows or updates the overlay window with caller-side deduplication
-  /// and single-slot event-loop coalescing.
+  /// and single-slot coalescing on the dedicated overlay thread.
   pub(crate) fn show(
     &self,
     rect: &Rect,
@@ -228,69 +347,65 @@ impl OverlayWindow {
       return;
     }
 
-    let op = PendingOverlayOp::Show {
+    self.enqueue(PendingOverlayOp::Show {
       rect: rect.clone(),
       style: style.clone(),
       z_order,
-    };
-    self.enqueue(op);
+    });
   }
 
-  /// Hides the overlay window with deduplication and coalescing.
+  /// Hides the overlay window and frees its cached DIB memory.
   pub(crate) fn hide(&self) {
     self.enqueue(PendingOverlayOp::Hide);
   }
 
   fn enqueue(&self, op: PendingOverlayOp) {
     {
-      let mut guard = self
+      let mut mb = self
         .inner
-        .state
+        .mailbox
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-      if guard.destroyed {
+      if mb.destroyed {
         return;
       }
 
-      if guard.last_requested.as_ref() == Some(&op) {
+      if mb.last_requested.as_ref() == Some(&op) {
         return;
       }
 
-      guard.last_requested = Some(op.clone());
-      guard.pending = Some(op);
+      mb.last_requested = Some(op.clone());
+      mb.pending = Some(op);
     }
 
-    // Coalesce rapid updates: at most one closure is ever queued on the
-    // Win32 event-loop (`WH_KEYBOARD_LL`) thread at a time.
     if !self.inner.dispatch_scheduled.swap(true, Ordering::AcqRel) {
       let inner = Arc::clone(&self.inner);
-      let _ = self.inner.dispatcher.dispatch_async(move || {
+      OverlayThread::global().post(move || {
         drain_pending_overlay_ops(&inner);
       });
     }
   }
 }
 
-/// Drains the latest coalesced overlay command on the Win32 event loop
+/// Drains the latest coalesced overlay command on the dedicated overlay
 /// thread.
 fn drain_pending_overlay_ops(inner: &Arc<OverlayInner>) {
   loop {
     let op = {
-      let mut guard = inner
-        .state
+      let mut mb = inner
+        .mailbox
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-      if guard.destroyed {
+      if mb.destroyed {
         inner.dispatch_scheduled.store(false, Ordering::Release);
         return;
       }
 
-      let Some(op) = guard.pending.take() else {
+      let Some(op) = mb.pending.take() else {
         inner.dispatch_scheduled.store(false, Ordering::Release);
-        // Re-check after clearing flag to prevent a missed wakeup race.
-        if guard.pending.is_some()
+        if mb.pending.is_some()
           && !inner.dispatch_scheduled.swap(true, Ordering::AcqRel)
         {
           continue;
@@ -300,65 +415,91 @@ fn drain_pending_overlay_ops(inner: &Arc<OverlayInner>) {
       op
     };
 
-    apply_overlay_op(inner, op);
+    if !apply_overlay_op(inner, op) {
+      // Clear `last_requested` on failure so the next identical `show()`
+      // retries cleanly instead of being dropped as a duplicate.
+      let mut mb = inner
+        .mailbox
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      if mb.pending.is_none() {
+        mb.last_requested = None;
+      }
+    }
   }
 }
 
-/// Executes a single show/hide operation on the Win32 event loop thread.
+/// Executes a single show/hide operation on the dedicated overlay thread.
+///
+/// Returns `true` if the Win32 commit succeeded.
 #[allow(clippy::too_many_lines)]
-fn apply_overlay_op(inner: &Arc<OverlayInner>, op: PendingOverlayOp) {
-  let mut guard = inner
-    .state
+fn apply_overlay_op(inner: &Arc<OverlayInner>, op: PendingOverlayOp) -> bool {
+  let mut wk = inner
+    .worker
     .lock()
     .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-  if guard.destroyed {
-    return;
-  }
-
   match op {
     PendingOverlayOp::Hide => {
-      if guard.hwnd != 0 && guard.visible {
+      if wk.hwnd != 0 && wk.visible {
         unsafe {
-          let _ = ShowWindow(HWND(guard.hwnd), SW_HIDE);
+          let _ = ShowWindow(HWND(wk.hwnd), SW_HIDE);
         }
-        guard.visible = false;
+        wk.visible = false;
       }
+      // Release the backing DIB immediately on hide so hidden overlays
+      // never pin tens of megabytes of RAM indefinitely.
+      if let Some(dib) = wk.cached_dib.take() {
+        dib.release();
+      }
+      wk.last_size = (0, 0);
+      wk.last_style = None;
+      true
     }
     PendingOverlayOp::Show {
       rect,
       style,
       z_order,
     } => {
-      if guard.hwnd == 0 {
-        let Ok(hwnd) = create_overlay_hwnd(guard.always_topmost) else {
-          return;
+      if wk.hwnd == 0 {
+        let Ok(hwnd) = create_overlay_hwnd(wk.always_topmost) else {
+          return false;
         };
-        guard.hwnd = hwnd;
-        guard.current_topmost = guard.always_topmost;
+        wk.hwnd = hwnd;
+        wk.current_topmost = wk.always_topmost;
       }
 
-      let hwnd = HWND(guard.hwnd);
+      let hwnd = HWND(wk.hwnd);
       #[allow(clippy::cast_sign_loss)]
       let size = (rect.width() as u32, rect.height() as u32);
+      let same_size = wk.last_size == size;
       let needs_redraw =
-        guard.last_size != size || guard.last_style.as_ref() != Some(&style);
+        !same_size || wk.last_style.as_ref() != Some(&style);
 
       if needs_redraw {
+        let prev_hollow_margin = if same_size {
+          wk.last_style.as_ref().and_then(|prev| {
+            (prev.fill_color.is_none() && style.fill_color.is_none())
+              .then(|| overlay_corner_margin(prev))
+          })
+        } else {
+          None
+        };
+
         if update_layered_surface(
           hwnd,
           &rect,
           &style,
-          &mut guard.cached_dib,
+          prev_hollow_margin,
+          &mut wk.cached_dib,
         ) {
-          guard.last_size = size;
-          guard.last_style = Some(style);
+          wk.last_size = size;
+          wk.last_style = Some(style);
         } else {
-          return;
+          return false;
         }
       } else {
         // Fast path: move existing layered surface without re-rasterizing.
-        // Win32 requires `dwFlags = 0` when `hdcSrc` is `NULL`.
         let dst_pt = POINT {
           x: rect.x(),
           y: rect.y(),
@@ -383,12 +524,13 @@ fn apply_overlay_op(inner: &Arc<OverlayInner>, op: PendingOverlayOp) {
             hwnd,
             &rect,
             &style,
-            &mut guard.cached_dib,
+            None,
+            &mut wk.cached_dib,
           ) {
-            guard.last_size = size;
-            guard.last_style = Some(style);
+            wk.last_size = size;
+            wk.last_style = Some(style);
           } else {
-            return;
+            return false;
           }
         }
       }
@@ -396,17 +538,17 @@ fn apply_overlay_op(inner: &Arc<OverlayInner>, op: PendingOverlayOp) {
       let target_topmost = match z_order {
         OverlayZOrder::TopMost => true,
         OverlayZOrder::Above(id) | OverlayZOrder::Below(id) => {
-          guard.always_topmost || is_hwnd_topmost(HWND(id.0))
+          wk.always_topmost || is_hwnd_topmost(HWND(id.0))
         }
       };
 
       let mut swp_flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
-      if !guard.visible {
+      if !wk.visible {
         swp_flags |= SWP_SHOWWINDOW;
       }
 
-      // Sync topmost band transitions cleanly before relative placement.
-      if guard.current_topmost != target_topmost {
+      // Sync topmost band transitions cleanly.
+      if wk.current_topmost != target_topmost {
         let band_hwnd = if target_topmost {
           HWND_TOPMOST
         } else {
@@ -423,22 +565,17 @@ fn apply_overlay_op(inner: &Arc<OverlayInner>, op: PendingOverlayOp) {
             SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
           )
         };
-        guard.current_topmost = target_topmost;
+        wk.current_topmost = target_topmost;
       }
 
       let insert_after = match z_order {
         OverlayZOrder::TopMost => HWND_TOPMOST,
-        OverlayZOrder::Below(target_id) => {
-          // Place overlay directly *beneath* `target_hwnd` (so drag
-          // drop-zone previews glow cleanly underneath the dragged window).
-          HWND(target_id.0)
-        }
+        OverlayZOrder::Below(target_id) => HWND(target_id.0),
         OverlayZOrder::Above(target_id) => {
           let target_hwnd = HWND(target_id.0);
           let prev = unsafe { GetWindow(target_hwnd, GW_HWNDPREV) };
 
           if prev == hwnd {
-            // Already directly above `target_hwnd`; preserve z-order.
             swp_flags |= SWP_NOZORDER;
             HWND_TOP
           } else if target_topmost {
@@ -455,11 +592,16 @@ fn apply_overlay_op(inner: &Arc<OverlayInner>, op: PendingOverlayOp) {
         }
       };
 
-      let _ = unsafe {
+      let positioned = unsafe {
         SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, swp_flags)
-      };
+      }
+      .is_ok();
 
-      guard.visible = true;
+      if positioned {
+        wk.visible = true;
+      }
+
+      positioned
     }
   }
 }
@@ -490,7 +632,7 @@ unsafe extern "system" fn overlay_wnd_proc(
 }
 
 /// Registers the overlay window class (idempotent) and creates a hidden
-/// layered click-through popup window.
+/// layered click-through popup window on the dedicated overlay thread.
 fn create_overlay_hwnd(topmost: bool) -> crate::Result<isize> {
   let hinstance =
     unsafe { GetModuleHandleW(None) }.map_or_default(Into::into);
@@ -502,7 +644,6 @@ fn create_overlay_hwnd(topmost: bool) -> crate::Result<isize> {
     ..Default::default()
   };
 
-  // `RegisterClassW` safely returns 0 if already registered.
   unsafe { RegisterClassW(&raw const wnd_class) };
 
   let mut ex_style = WS_EX_LAYERED
@@ -539,14 +680,14 @@ fn create_overlay_hwnd(topmost: bool) -> crate::Result<isize> {
   Ok(hwnd.0)
 }
 
-/// Rasterizes the overlay surface into the persistent reusable 32-bit
-/// top-down BGRA DIB and commits it atomically with `UpdateLayeredWindow`.
-///
-/// Returns `true` if `UpdateLayeredWindow` succeeded.
+/// Rasterizes the overlay surface into the persistent high-water-mark
+/// 32-bit top-down BGRA DIB and commits it atomically with
+/// `UpdateLayeredWindow`.
 fn update_layered_surface(
   hwnd: HWND,
   rect: &Rect,
   style: &OverlayStyle,
+  prev_hollow_margin: Option<usize>,
   cached_dib: &mut Option<CachedDib>,
 ) -> bool {
   let width = rect.width();
@@ -561,37 +702,50 @@ fn update_layered_surface(
   }
 
   #[allow(clippy::cast_sign_loss)]
-  let target_size = (width as u32, height as u32);
-  let mut already_zeroed = false;
+  let (w, h) = (width as u32, height as u32);
+  let mut freshly_allocated = false;
 
-  // Reuse existing DIB if dimensions match; otherwise replace cleanly.
-  if cached_dib.as_ref().is_none_or(|d| d.size != target_size) {
+  // Reuse existing high-water-mark DIB whenever it fits `(w, h)` and is
+  // not wildly oversized (>2x area), eliminating GDI reallocation churn
+  // during resize animations.
+  let needs_new_dib = cached_dib.as_ref().is_none_or(|d| {
+    d.capacity.0 < w
+      || d.capacity.1 < h
+      || (d.capacity.0 > w.saturating_mul(2).max(512)
+        && d.capacity.1 > h.saturating_mul(2).max(512))
+  });
+
+  if needs_new_dib {
     if let Some(old) = cached_dib.take() {
       old.release();
     }
-    *cached_dib =
-      CachedDib::create(screen_dc, target_size.0, target_size.1);
-    already_zeroed = true;
+    *cached_dib = CachedDib::create(screen_dc, w, h);
+    freshly_allocated = true;
   }
 
   let mut succeeded = false;
 
   if let Some(dib) = cached_dib.as_ref() {
-    let byte_len = (target_size.0 as usize) * (target_size.1 as usize) * 4;
-    // SAFETY: `dib.bits` points to `width * height * 4` bytes of writable
-    // 32-bit BGRA memory owned by `dib.hbitmap` (alive for the duration
-    // of this borrow).
+    let stride = dib.capacity.0;
+    let byte_len = (stride as usize)
+      .saturating_mul(dib.capacity.1 as usize)
+      .saturating_mul(4);
+
+    // SAFETY: `dib.bits` points to `capacity.0 * capacity.1 * 4` bytes of
+    // writable 32-bit BGRA memory owned by `dib.hbitmap`.
     let pixels = unsafe {
       std::slice::from_raw_parts_mut(dib.bits as *mut u8, byte_len)
     };
 
-    rasterize_overlay_bgra(
-      target_size.0,
-      target_size.1,
-      style,
-      pixels,
-      already_zeroed,
-    );
+    let clear_region = if freshly_allocated {
+      ClearRegion::AlreadyZeroed
+    } else if let Some(prev_m) = prev_hollow_margin {
+      ClearRegion::HollowMargin(prev_m)
+    } else {
+      ClearRegion::FullActiveRect
+    };
+
+    rasterize_overlay_bgra(w, h, stride, style, pixels, clear_region);
 
     let dst_pt = POINT {
       x: rect.x(),

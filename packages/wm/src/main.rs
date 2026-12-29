@@ -20,13 +20,15 @@ use tracing_subscriber::{
   fmt::{self, writer::MakeWriterExt},
   layer::SubscriberExt,
 };
-use wm_common::{AppCommand, InvokeCommand, Verbosity, WmEvent};
+use wm_common::{
+  AppCommand, InvokeCommand, MouseControlModifier, Verbosity, WmEvent,
+};
 #[cfg(target_os = "macos")]
 use wm_platform::DispatcherExtMacOs;
 use wm_platform::{
   Dispatcher, DisplayListener, EventLoop, KeybindingListener,
-  MouseEventKind, MouseListener, PlatformEvent, SingleInstance,
-  WindowListener,
+  MouseControlModifiers, MouseControlsHook, MouseEventKind, MouseListener,
+  PlatformEvent, SingleInstance, WindowListener,
 };
 
 use crate::{
@@ -152,32 +154,21 @@ async fn start_wm(
     update_path_env();
   }
 
-  // On Windows, only register raw mouse input events actually required by
-  // `focus_follows_cursor` and/or `mouse_controls` to avoid unnecessary
-  // hook-thread work when both are disabled.
+  // On Windows, raw mouse input (`RIDEV_INPUTSINK`) is only needed for
+  // `focus_follows_cursor`; modifier + mouse controls use the dedicated
+  // click-swallowing `MouseControlsHook` (`WH_MOUSE_LL`).
   let enabled_mouse_events =
-    |focus_follows_cursor: bool,
-     mouse_controls_enabled: bool|
-     -> &'static [MouseEventKind] {
+    |focus_follows_cursor: bool| -> &'static [MouseEventKind] {
       #[cfg(target_os = "windows")]
       {
-        match (focus_follows_cursor, mouse_controls_enabled) {
-          (true, true) => &[
-            MouseEventKind::Move,
-            MouseEventKind::LeftButtonDown,
-            MouseEventKind::RightButtonDown,
-          ],
-          (true, false) => &[MouseEventKind::Move],
-          (false, true) => &[
-            MouseEventKind::LeftButtonDown,
-            MouseEventKind::RightButtonDown,
-          ],
-          (false, false) => &[],
+        if focus_follows_cursor {
+          &[MouseEventKind::Move]
+        } else {
+          &[]
         }
       }
       #[cfg(not(target_os = "windows"))]
       {
-        let _ = mouse_controls_enabled;
         if focus_follows_cursor {
           &[MouseEventKind::Move, MouseEventKind::LeftButtonUp]
         } else {
@@ -186,18 +177,45 @@ async fn start_wm(
       }
     };
 
+  let to_hook_modifiers =
+    |modifier: MouseControlModifier| -> MouseControlModifiers {
+      match modifier {
+        MouseControlModifier::Alt => MouseControlModifiers {
+          alt: true,
+          ..Default::default()
+        },
+        MouseControlModifier::Win => MouseControlModifiers {
+          win: true,
+          ..Default::default()
+        },
+        MouseControlModifier::CtrlAlt => MouseControlModifiers {
+          ctrl: true,
+          alt: true,
+          ..Default::default()
+        },
+        MouseControlModifier::AltShift => MouseControlModifiers {
+          alt: true,
+          shift: true,
+          ..Default::default()
+        },
+      }
+    };
+
   // Start listening for platform events after populating initial state.
   let mut window_listener = WindowListener::new(dispatcher)?;
   let mut display_listener = DisplayListener::new(dispatcher)?;
-  let initial_mouse_events = enabled_mouse_events(
-    config.value.general.focus_follows_cursor,
-    config.value.general.mouse_controls.enabled,
-  );
+  let initial_mouse_events =
+    enabled_mouse_events(config.value.general.focus_follows_cursor);
   let mut mouse_listener =
     MouseListener::new(initial_mouse_events, dispatcher)?;
   if initial_mouse_events.is_empty() {
     let _ = mouse_listener.enable(false);
   }
+  let mut mouse_controls_hook = MouseControlsHook::new(
+    config.value.general.mouse_controls.enabled,
+    to_hook_modifiers(config.value.general.mouse_controls.modifier),
+    dispatcher,
+  )?;
   let mut keybinding_listener = KeybindingListener::new(
     &config
       .active_keybinding_configs(&[], false)
@@ -238,6 +256,10 @@ async fn start_wm(
       Some(event) = mouse_listener.next_event() => {
         tracing::debug!("Received mouse event: {:?}", event);
         wm.process_event(PlatformEvent::Mouse(event), &mut config)
+      },
+      Some(event) = mouse_controls_hook.next_event() => {
+        tracing::debug!("Received mouse control event: {:?}", event);
+        wm.process_event(PlatformEvent::MouseControl(event), &mut config)
       },
       Some(event) = window_listener.next_event() => {
         tracing::debug!("Received window event: {:?}", event);
@@ -306,18 +328,25 @@ async fn start_wm(
         if matches!(wm_event, WmEvent::UserConfigChanged { .. }) {
           let mouse_events = enabled_mouse_events(
             config.value.general.focus_follows_cursor,
-            config.value.general.mouse_controls.enabled,
           );
           mouse_listener.set_enabled_events(mouse_events)?;
           if wm.state.is_paused || mouse_events.is_empty() {
             let _ = mouse_listener.enable(false);
           }
+          mouse_controls_hook.update(
+            !wm.state.is_paused
+              && config.value.general.mouse_controls.enabled,
+            to_hook_modifiers(config.value.general.mouse_controls.modifier),
+          )?;
         } else if let WmEvent::PauseChanged { is_paused } = wm_event {
           let mouse_events = enabled_mouse_events(
             config.value.general.focus_follows_cursor,
-            config.value.general.mouse_controls.enabled,
           );
           let _ = mouse_listener.enable(!is_paused && !mouse_events.is_empty());
+          mouse_controls_hook.update(
+            !is_paused && config.value.general.mouse_controls.enabled,
+            to_hook_modifiers(config.value.general.mouse_controls.modifier),
+          )?;
         }
 
         if let Err(err) = ipc_server.process_event(wm_event) {

@@ -38,11 +38,11 @@ use crate::{
     },
   },
   events::{
-    handle_display_settings_changed, handle_mouse_move,
-    handle_window_destroyed, handle_window_focused, handle_window_hidden,
-    handle_window_minimize_ended, handle_window_minimized,
-    handle_window_moved_or_resized, handle_window_shown,
-    handle_window_title_changed,
+    handle_display_settings_changed, handle_mouse_control,
+    handle_mouse_move, handle_window_destroyed, handle_window_focused,
+    handle_window_hidden, handle_window_minimize_ended,
+    handle_window_minimized, handle_window_moved_or_resized,
+    handle_window_shown, handle_window_title_changed,
   },
   ipc_server::IpcServer,
   models::{Container, WorkspaceTarget},
@@ -107,6 +107,9 @@ impl WindowManager {
       }
       PlatformEvent::Mouse(event) => {
         handle_mouse_move(&event, state, config)
+      }
+      PlatformEvent::MouseControl(event) => {
+        handle_mouse_control(event, state, config)
       }
       PlatformEvent::Window(window_event) => match window_event {
         WindowEvent::Focused { window, .. } => {
@@ -631,11 +634,17 @@ impl WindowManager {
           } else {
             state.title_bar_hidden_windows.insert(native_id);
           }
+          window.set_is_title_bar_hidden(!visible);
           state
             .window_effect_overrides
             .entry(native_id)
             .or_default()
             .title_bar_visible = Some(visible);
+          if let Ok(dto) = window.to_dto() {
+            state.emit_event(WmEvent::WindowUpdated {
+              updated_window: dto,
+            });
+          }
           Ok(())
         }
         _ => Ok(()),

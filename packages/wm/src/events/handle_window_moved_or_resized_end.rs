@@ -128,14 +128,18 @@ pub fn handle_window_moved_or_resized_end(
 
       let frame = window.native_properties().frame;
 
-      // Update the window's size based on the new frame position. This
-      // means we use the actual window dimensions as the source of truth.
-      set_window_size(
-        window.clone().into(),
-        Some(LengthValue::from_px(frame.width())),
-        Some(LengthValue::from_px(frame.height())),
-        state,
-      )?;
+      // In Monocle layout, do not write the fullscreen-ish monocle frame
+      // dimensions back into underlying split proportions.
+      if !window.workspace().is_some_and(|ws| ws.is_monocle()) {
+        // Update the window's size based on the new frame position. This
+        // means we use the actual window dimensions as the source of truth.
+        set_window_size(
+          window.clone().into(),
+          Some(LengthValue::from_px(frame.width())),
+          Some(LengthValue::from_px(frame.height())),
+          state,
+        )?;
+      }
 
       window.set_active_drag(None);
 
@@ -312,6 +316,10 @@ pub(crate) fn compute_drop_preview_rect(
     .monitor_at_point(mouse_pos)
     .and_then(|monitor| monitor.displayed_workspace())
     .or_else(|| dragged_window.workspace())?;
+
+  if mouse_workspace.is_monocle() {
+    return mouse_workspace.to_rect().ok();
+  }
 
   let containers_at_pos = state
     .containers_at_point(&mouse_workspace.clone().into(), mouse_pos)

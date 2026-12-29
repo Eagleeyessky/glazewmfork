@@ -9,6 +9,7 @@ mod error;
 mod event_loop;
 mod keybinding_listener;
 mod models;
+mod mouse_controls_hook;
 mod mouse_listener;
 mod native_window;
 mod overlay_window;
@@ -28,6 +29,7 @@ pub use error::*;
 pub use event_loop::*;
 pub use keybinding_listener::*;
 pub use models::*;
+pub use mouse_controls_hook::*;
 pub use mouse_listener::*;
 pub use native_window::*;
 pub use overlay_window::*;
@@ -39,7 +41,8 @@ pub use window_listener::*;
 #[cfg(target_os = "windows")]
 pub use windows::Win32::UI::WindowsAndMessaging::{
   SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
-  SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOSENDCHANGING, SWP_NOZORDER,
-  WINDOW_EX_STYLE, WINDOW_STYLE, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE,
-  WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+  SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER,
+  SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, WINDOW_EX_STYLE,
+  WINDOW_STYLE, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+  WS_MAXIMIZEBOX,
 };

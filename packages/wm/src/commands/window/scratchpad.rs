@@ -55,6 +55,37 @@ pub fn move_to_scratchpad(
     config,
   )?;
 
+  // If this scratchpad name previously held a different hidden window,
+  // restore it cleanly before rebinding the name so it is never orphaned
+  // permanently hidden in `state.hidden_scratchpads`.
+  if let Some(&prev_id) = state.scratchpads.get(name) {
+    if prev_id != window.id() && state.hidden_scratchpads.remove(&prev_id)
+    {
+      if let Some(prev_window) = state
+        .container_by_id(prev_id)
+        .and_then(|c| c.as_window_container().ok())
+      {
+        prev_window.set_display_state(DisplayState::Showing);
+        #[cfg(target_os = "windows")]
+        {
+          if config.value.general.hide_method == HideMethod::Cloak {
+            let _ = prev_window.native().set_cloaked(false);
+            let _ = prev_window.native().set_taskbar_visibility(true);
+          } else {
+            let _ = prev_window.native().show();
+          }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+          if let Ok(rect) = prev_window.to_rect() {
+            let _ = prev_window.native().set_frame(&rect);
+          }
+        }
+        state.pending_sync.queue_container_to_redraw(prev_window);
+      }
+    }
+  }
+
   state.scratchpads.insert(name.to_string(), window.id());
   hide_scratchpad_window(&window, state, config);
 

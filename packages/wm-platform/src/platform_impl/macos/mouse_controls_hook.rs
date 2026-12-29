@@ -1,0 +1,29 @@
+use tokio::sync::mpsc;
+
+use crate::{Dispatcher, MouseControlEvent, MouseControlModifiers};
+
+/// No-op macOS stub for [`crate::MouseControlsHook`].
+pub(crate) struct MouseControlsHook;
+
+impl MouseControlsHook {
+  #[allow(clippy::unnecessary_wraps)]
+  pub(crate) fn new(
+    _enabled: bool,
+    _modifiers: MouseControlModifiers,
+    _event_tx: mpsc::UnboundedSender<MouseControlEvent>,
+    _dispatcher: &Dispatcher,
+  ) -> crate::Result<Self> {
+    Ok(Self)
+  }
+
+  #[allow(clippy::unnecessary_wraps)]
+  pub(crate) fn update(
+    &mut self,
+    _enabled: bool,
+    _modifiers: MouseControlModifiers,
+  ) -> crate::Result<()> {
+    Ok(())
+  }
+}
+
+pub(crate) fn suppress_modifier_menu() {}

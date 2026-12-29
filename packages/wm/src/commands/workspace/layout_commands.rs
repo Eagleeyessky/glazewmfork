@@ -47,11 +47,7 @@ pub fn set_workspace_layout(
       balance_sizes(&workspace.clone().into(), state)?;
     }
     TilingLayout::MasterStack => {
-      let master_dir = workspace
-        .config()
-        .default_tiling_direction
-        .unwrap_or(TilingDirection::Horizontal);
-      workspace.set_tiling_direction(master_dir);
+      workspace.set_tiling_direction(workspace.preferred_master_direction());
       reorganize_as_master_stack(workspace, config)?;
       enforce_master_ratio(workspace, config);
     }
@@ -144,7 +140,7 @@ pub fn adjust_master_ratio(
 
 /// Flattens every nested `SplitContainer` inside `workspace` so all tiling
 /// windows become direct siblings of the workspace.
-fn flatten_all_splits_in_workspace(
+pub(crate) fn flatten_all_splits_in_workspace(
   workspace: &Workspace,
 ) -> anyhow::Result<()> {
   loop {
@@ -164,6 +160,16 @@ pub(crate) fn reorganize_as_master_stack(
   workspace: &Workspace,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
+  let effective_gaps = workspace.effective_gaps(&config.value.gaps);
+  reorganize_as_master_stack_with_gaps(workspace, effective_gaps)
+}
+
+/// Reorganizes `workspace` into `[master, stack_split]` using the given
+/// `gaps_config` (callable without `&UserConfig`, e.g. on window removal).
+pub(crate) fn reorganize_as_master_stack_with_gaps(
+  workspace: &Workspace,
+  effective_gaps: wm_common::GapsConfig,
+) -> anyhow::Result<()> {
   flatten_all_splits_in_workspace(workspace)?;
 
   let tiling_children: Vec<TilingContainer> =
@@ -172,7 +178,6 @@ pub(crate) fn reorganize_as_master_stack(
     return Ok(());
   }
 
-  let effective_gaps = workspace.effective_gaps(&config.value.gaps);
   let stack_split = SplitContainer::new(
     workspace.tiling_direction().inverse(),
     effective_gaps,
@@ -191,6 +196,49 @@ pub(crate) fn reorganize_as_master_stack(
   let equal = 1.0 / (stack_panes.len().max(1) as f32);
   for pane in stack_panes {
     crate::traits::TilingSizeGetters::set_tiling_size(&pane, equal);
+  }
+
+  Ok(())
+}
+
+/// Repairs a `MasterStack` workspace after a tiling window is removed,
+/// floated, minimized, or moved out — preserving the workspace's primary
+/// axis (including portrait monitors), rebuilding `[new_master,
+/// stack_split]` when 3+ windows remain after master removal, and
+/// re-enforcing `master_ratio`.
+pub(crate) fn repair_master_stack_after_removal(
+  workspace: &Workspace,
+) -> anyhow::Result<()> {
+  if workspace.effective_layout_with_default() != TilingLayout::MasterStack
+  {
+    return Ok(());
+  }
+
+  workspace.set_tiling_direction(workspace.preferred_master_direction());
+
+  // When the master pane was removed from a 4+ window `MasterStack`
+  // workspace, `flatten_child_split_containers` collapses the perpendicular
+  // stack split into 3+ flat siblings on the workspace. Rebuild a clean
+  // `[new_master, stack_split]` tree.
+  if workspace.tiling_children().count() > 2 {
+    reorganize_as_master_stack_with_gaps(
+      workspace,
+      workspace.gaps_config(),
+    )?;
+  }
+
+  let tiling_children: Vec<TilingContainer> =
+    workspace.tiling_children().collect();
+  if tiling_children.len() == 2 {
+    let ratio = workspace.effective_master_ratio_with_default();
+    crate::traits::TilingSizeGetters::set_tiling_size(
+      &tiling_children[0],
+      ratio,
+    );
+    crate::traits::TilingSizeGetters::set_tiling_size(
+      &tiling_children[1],
+      1.0 - ratio,
+    );
   }
 
   Ok(())
@@ -265,5 +313,85 @@ mod tests {
         TilingLayout::Manual,
       ]
     );
+  }
+
+  #[test]
+  fn repair_master_stack_rebuilds_stack_split_after_master_removal_on_4_windows()
+  {
+    let w1 = TilingWindow::mock().call();
+    let w2 = TilingWindow::mock().call();
+    let w3 = TilingWindow::mock().call();
+    let ws = Workspace::mock()
+      .tiling_direction(TilingDirection::Vertical)
+      .tiling_containers(vec![
+        w1.clone().into(),
+        w2.clone().into(),
+        w3.clone().into(),
+      ])
+      .call();
+    let _monitor = Monitor::mock()
+      .bounds(Rect::from_xy(0, 0, 1920, 1080))
+      .working_area(Rect::from_xy(0, 0, 1920, 1080))
+      .workspaces(vec![ws.clone()])
+      .call();
+
+    ws.set_default_layout(TilingLayout::MasterStack);
+    ws.set_default_master_ratio(0.6);
+
+    // Simulate post-master-removal state where 3 flattened siblings sit
+    // directly on the workspace with an inverted Vertical axis.
+    repair_master_stack_after_removal(&ws).unwrap();
+
+    // Workspace axis restored to Horizontal (landscape monitor), 2 direct
+    // tiling children: `[w1 (master 0.6), Split(Vertical, [w2, w3]) (0.4)]`.
+    assert_eq!(ws.tiling_direction(), TilingDirection::Horizontal);
+    let children: Vec<_> = ws.tiling_children().collect();
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0].id(), w1.id());
+    assert!((children[0].tiling_size() - 0.6).abs() < 1e-5);
+    assert!((children[1].tiling_size() - 0.4).abs() < 1e-5);
+    assert_eq!(children[1].tiling_children().count(), 2);
+  }
+
+  #[test]
+  fn portrait_monitor_master_stack_uses_vertical_primary_axis() {
+    let w1 = TilingWindow::mock().call();
+    let w2 = TilingWindow::mock().call();
+    let ws = Workspace::mock()
+      .tiling_direction(TilingDirection::Horizontal)
+      .tiling_containers(vec![w1.into(), w2.into()])
+      .call();
+    let _portrait = Monitor::mock()
+      .bounds(Rect::from_xy(0, 0, 1080, 1920))
+      .working_area(Rect::from_xy(0, 0, 1080, 1920))
+      .workspaces(vec![ws.clone()])
+      .call();
+
+    ws.set_default_layout(TilingLayout::MasterStack);
+    assert_eq!(ws.preferred_master_direction(), TilingDirection::Vertical);
+    repair_master_stack_after_removal(&ws).unwrap();
+    assert_eq!(ws.tiling_direction(), TilingDirection::Vertical);
+  }
+
+  #[test]
+  fn default_layout_updates_do_not_shadow_reload_config() {
+    let ws = Workspace::mock().call();
+    let _monitor = Monitor::mock().workspaces(vec![ws.clone()]).call();
+
+    // Global default changes flow through cleanly when no runtime override
+    // is set.
+    ws.set_default_layout(TilingLayout::Monocle);
+    assert!(ws.is_monocle());
+    assert_eq!(ws.effective_layout_with_default(), TilingLayout::Monocle);
+
+    ws.set_default_layout(TilingLayout::Dwindle);
+    assert!(!ws.is_monocle());
+    assert_eq!(ws.effective_layout_with_default(), TilingLayout::Dwindle);
+
+    // Runtime override takes precedence until cleared.
+    ws.set_active_layout(TilingLayout::Columns);
+    assert_eq!(ws.effective_layout_with_default(), TilingLayout::Columns);
+    ws.clear_active_layout();
+    assert_eq!(ws.effective_layout_with_default(), TilingLayout::Dwindle);
   }
 }

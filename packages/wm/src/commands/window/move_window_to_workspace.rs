@@ -3,9 +3,12 @@ use tracing::info;
 
 use crate::{
   commands::{
-    container::{move_container_within_tree, set_focused_descendant},
+    container::{
+      enforce_master_ratio, move_container_within_tree,
+      set_focused_descendant,
+    },
     window::layout_insertion_target,
-    workspace::activate_workspace,
+    workspace::{activate_workspace, repair_master_stack_after_removal},
   },
   models::{WindowContainer, WorkspaceTarget},
   traits::{CommonGetters, PositionGetters, TilingSizeGetters, WindowGetters},
@@ -95,6 +98,8 @@ pub fn move_window_to_workspace(
         target_index,
         state,
       )?;
+      repair_master_stack_after_removal(&current_workspace)?;
+      enforce_master_ratio(&target_workspace, config);
     } else {
       move_container_within_tree(
         &window.clone().into(),
