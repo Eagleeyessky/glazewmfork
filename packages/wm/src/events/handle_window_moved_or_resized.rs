@@ -582,6 +582,7 @@ pub(crate) fn update_drag_state(
             &current_window,
             &pos,
             state,
+            config,
           )?;
           let scale = state
             .monitor_at_point(&pos)
@@ -619,6 +620,7 @@ pub(crate) fn update_drag_state(
           &style,
           current_window.native().id(),
           animate,
+          config.value.animations.max_fps,
         );
       } else {
         clear_drag_preview_animation();

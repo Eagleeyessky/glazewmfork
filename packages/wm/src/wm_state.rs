@@ -120,6 +120,10 @@ pub struct WmState {
   /// their monitor.
   pub sticky_windows: HashSet<Uuid>,
 
+  /// Container IDs of windows created while paused whose `Manage` window
+  /// rules were deferred until unpause.
+  pub pending_manage_rule_windows: HashSet<Uuid>,
+
   /// Active modifier + mouse drag/resize session (Windows-only).
   #[cfg(target_os = "windows")]
   pub active_mouse_control: Option<ActiveMouseControl>,
@@ -213,6 +217,7 @@ impl WmState {
       scratchpads: HashMap::new(),
       hidden_scratchpads: HashSet::new(),
       sticky_windows: HashSet::new(),
+      pending_manage_rule_windows: HashSet::new(),
       #[cfg(target_os = "windows")]
       active_mouse_control: None,
       window_effect_overrides: HashMap::new(),
@@ -731,9 +736,16 @@ impl WmState {
   }
 
   /// Gets the currently focused container in O(depth) with zero heap
-  /// allocations.
+  /// allocations, skipping hidden scratchpads and minimized windows so
+  /// hiding a sole scratchpad or minimizing a sole window cleanly resolves
+  /// to the workspace instead of resurrecting/refocusing it.
   pub fn focused_container(&self) -> Option<Container> {
-    self.root_container.first_focused_descendant()
+    self.root_container.first_focused_descendant_skipping(&|c| {
+      self.hidden_scratchpads.contains(&c.id())
+        || c
+          .as_window_container()
+          .is_ok_and(|w| w.state() == WindowState::Minimized)
+    })
   }
 
   /// Lazily constructs and emits a `WmEvent` ONLY if the WM is
@@ -754,7 +766,7 @@ impl WmState {
 
     if let Some(mask) = &self.subscribed_event_mask {
       let bit = crate::ipc_server::subscribable_event_bit(event_type);
-      if (mask.load(Ordering::Relaxed) & bit) == 0 {
+      if (mask.load(Ordering::Acquire) & bit) == 0 {
         return Ok(());
       }
     }
@@ -837,9 +849,7 @@ impl WmState {
       .find(|descendant| descendant.state() != WindowState::Minimized)
       .map(Into::into);
 
-    non_minimized_focus_target
-      .or(descendant_focus_order.first().cloned())
-      .or(Some(workspace.into()))
+    non_minimized_focus_target.or(Some(workspace.into()))
   }
 
   /// Returns all containers that contain the given point.

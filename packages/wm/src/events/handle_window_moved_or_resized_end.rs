@@ -1,17 +1,18 @@
 use anyhow::Context;
 use wm_common::{
-  try_warn, FullscreenStateConfig, TilingDirection, WindowState,
+  try_warn, FullscreenStateConfig, SubscribableEvent, TilingDirection,
+  TilingLayout, WindowState, WmEvent,
 };
 use wm_platform::{LengthValue, Point, Rect};
 
 use crate::{
   commands::{
     container::{
-      enforce_master_ratio, move_container_within_tree,
+      enforce_master_ratio, move_container_within_tree, replace_container,
       wrap_in_split_container,
     },
     general::clear_drag_preview_animation,
-    window::{layout_insertion_target, set_window_size, update_window_state},
+    window::{set_window_size, update_window_state},
   },
   events::update_floating_window_position,
   models::{
@@ -220,9 +221,9 @@ fn drop_as_tiling_window(
     mouse_workspace.effective_layout(config.value.window_behavior.layout);
   if matches!(
     target_layout,
-    wm_common::TilingLayout::Monocle
-      | wm_common::TilingLayout::Columns
-      | wm_common::TilingLayout::MasterStack
+    TilingLayout::Monocle
+      | TilingLayout::Columns
+      | TilingLayout::MasterStack
   ) {
     moved_window.set_insertion_target(None);
     if moved_window
@@ -237,25 +238,14 @@ fn drop_as_tiling_window(
       )?;
     }
 
-    let (target_parent, target_index) =
-      layout_insertion_target(&mouse_workspace, None, config)?;
+    // `update_window_state(..., Tiling)` calls `layout_insertion_target`
+    // once, inserts into the workspace's layout, and enforces master_ratio.
     let moved_window = update_window_state(
       moved_window.as_window_container()?,
       WindowState::Tiling,
       state,
       config,
     )?;
-    if moved_window
-      .parent()
-      .is_none_or(|p| p.id() != target_parent.id())
-    {
-      move_container_within_tree(
-        &moved_window.clone().into(),
-        &target_parent,
-        target_index,
-        state,
-      )?;
-    }
     enforce_master_ratio(&mouse_workspace, config);
     state
       .pending_sync
@@ -320,12 +310,25 @@ fn drop_as_tiling_window(
   let drop_position =
     drop_position(&mouse_pos, &nearest_container.to_rect()?);
 
-  let moved_window = update_window_state(
-    moved_window.clone().into(),
-    WindowState::Tiling,
-    state,
-    config,
+  // Convert the temporary floating window directly to a `TilingWindow`
+  // WITHOUT calling `update_window_state(..., Tiling)`. Under `Dwindle`
+  // layout, `update_window_state` would invoke `dwindle_insertion_target`
+  // and wrap `nearest_container` in a new split *before* we wrap or splice
+  // it below `target_parent`, corrupting parent links in the container tree.
+  let target_workspace = target_parent
+    .workspace()
+    .context("Target parent has no workspace.")?;
+  let tiling_window = moved_window
+    .to_tiling(target_workspace.effective_gaps(&config.value.gaps));
+  tiling_window.set_is_sticky(false);
+  state.sticky_windows.remove(&tiling_window.id());
+
+  replace_container(
+    &tiling_window.clone().into(),
+    &moved_window.parent().context("No parent.")?,
+    moved_window.index(),
   )?;
+  let moved_window: WindowContainer = tiling_window.into();
 
   let should_split = nearest_container.is_tiling_window()
     && match tiling_direction {
@@ -342,12 +345,7 @@ fn drop_as_tiling_window(
   if should_split {
     let split_container = SplitContainer::new(
       tiling_direction.inverse(),
-      target_parent
-        .workspace()
-        .map_or_else(
-          || config.value.gaps.clone(),
-          |ws| ws.effective_gaps(&config.value.gaps),
-        ),
+      target_workspace.effective_gaps(&config.value.gaps),
     );
 
     wrap_in_split_container(
@@ -381,9 +379,88 @@ fn drop_as_tiling_window(
     )?;
   }
 
-  state.pending_sync.queue_container_to_redraw(target_parent);
+  let _ = state.emit_event_lazy(&SubscribableEvent::WindowUpdated, || {
+    Ok(WmEvent::WindowUpdated {
+      updated_window: moved_window.to_dto()?,
+    })
+  });
+
+  state
+    .pending_sync
+    .queue_container_to_redraw(target_parent)
+    .queue_workspace_to_reorder(target_workspace)
+    .queue_focused_effect_update();
 
   Ok(moved_window)
+}
+
+/// Computes the drop-zone preview rect for managed layouts (`Monocle`,
+/// `Columns`, `MasterStack`), or `None` to fall back to nearest-container
+/// half-rect splitting (`Manual`, `Dwindle`).
+#[cfg(any(target_os = "windows", test))]
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn layout_drop_preview_rect(
+  layout: TilingLayout,
+  workspace_rect: &Rect,
+  tiling_direction: &TilingDirection,
+  existing_tiling_count: usize,
+  master_ratio: f32,
+) -> Option<Rect> {
+  match layout {
+    TilingLayout::Monocle => Some(workspace_rect.clone()),
+    TilingLayout::Columns => {
+      if existing_tiling_count == 0 {
+        return Some(workspace_rect.clone());
+      }
+      let next_cols = i32::try_from(existing_tiling_count + 1).unwrap_or(2);
+      let col_w = (workspace_rect.width() / next_cols).max(1);
+      Some(Rect {
+        left: workspace_rect.right - col_w,
+        top: workspace_rect.top,
+        right: workspace_rect.right,
+        bottom: workspace_rect.bottom,
+      })
+    }
+    TilingLayout::MasterStack => {
+      if existing_tiling_count == 0 {
+        return Some(workspace_rect.clone());
+      }
+      let ratio = master_ratio.clamp(0.1, 0.9);
+      let next_stack_count =
+        i32::try_from(existing_tiling_count).unwrap_or(1).max(1);
+      match tiling_direction {
+        TilingDirection::Horizontal => {
+          let master_w =
+            ((workspace_rect.width() as f32) * ratio).round() as i32;
+          let stack_left =
+            (workspace_rect.left + master_w).min(workspace_rect.right - 1);
+          let slot_h =
+            (workspace_rect.height() / next_stack_count).max(1);
+          Some(Rect {
+            left: stack_left,
+            top: workspace_rect.bottom - slot_h,
+            right: workspace_rect.right,
+            bottom: workspace_rect.bottom,
+          })
+        }
+        TilingDirection::Vertical => {
+          let master_h =
+            ((workspace_rect.height() as f32) * ratio).round() as i32;
+          let stack_top =
+            (workspace_rect.top + master_h).min(workspace_rect.bottom - 1);
+          let slot_w =
+            (workspace_rect.width() / next_stack_count).max(1);
+          Some(Rect {
+            left: workspace_rect.right - slot_w,
+            top: stack_top,
+            right: workspace_rect.right,
+            bottom: workspace_rect.bottom,
+          })
+        }
+      }
+    }
+    TilingLayout::Manual | TilingLayout::Dwindle => None,
+  }
 }
 
 /// Computes the screen rectangle where a dragged tiling window would land
@@ -394,14 +471,31 @@ pub(crate) fn compute_drop_preview_rect(
   dragged_window: &WindowContainer,
   mouse_pos: &Point,
   state: &WmState,
+  config: &UserConfig,
 ) -> Option<Rect> {
   let mouse_workspace = state
     .monitor_at_point(mouse_pos)
     .and_then(|monitor| monitor.displayed_workspace())
     .or_else(|| dragged_window.workspace())?;
 
-  if mouse_workspace.is_monocle() {
-    return mouse_workspace.to_rect().ok();
+  let layout =
+    mouse_workspace.effective_layout(config.value.window_behavior.layout);
+  let ws_rect = mouse_workspace.to_rect().ok()?;
+  let existing_tiling_count = mouse_workspace
+    .descendants()
+    .filter(|c| c.is_tiling_window() && c.id() != dragged_window.id())
+    .count();
+  let master_ratio = mouse_workspace
+    .effective_master_ratio(config.value.window_behavior.master_ratio);
+
+  if let Some(layout_rect) = layout_drop_preview_rect(
+    layout,
+    &ws_rect,
+    &mouse_workspace.tiling_direction(),
+    existing_tiling_count,
+    master_ratio,
+  ) {
+    return Some(layout_rect);
   }
 
   let containers_at_pos = state
@@ -567,5 +661,153 @@ mod tests {
       drop_preview_half_rect(&target, &DropPosition::Bottom),
       Rect::from_xy(100, 350, 800, 300)
     );
+  }
+
+  #[test]
+  fn layout_drop_preview_rect_handles_monocle_columns_and_master_stack() {
+    let ws = Rect::from_xy(0, 0, 1920, 1080);
+
+    // Monocle always previews full workspace rect.
+    assert_eq!(
+      layout_drop_preview_rect(
+        TilingLayout::Monocle,
+        &ws,
+        &TilingDirection::Horizontal,
+        3,
+        0.55
+      ),
+      Some(ws.clone())
+    );
+
+    // Columns with 2 existing windows previews the new rightmost 1/3 strip.
+    assert_eq!(
+      layout_drop_preview_rect(
+        TilingLayout::Columns,
+        &ws,
+        &TilingDirection::Horizontal,
+        2,
+        0.55
+      ),
+      Some(Rect::from_xy(1280, 0, 640, 1080))
+    );
+
+    // MasterStack (landscape, 1 existing master) previews the entire right
+    // stack pane `(1 - 0.55) = 45%`.
+    let ms1 = layout_drop_preview_rect(
+      TilingLayout::MasterStack,
+      &ws,
+      &TilingDirection::Horizontal,
+      1,
+      0.55,
+    )
+    .unwrap();
+    assert_eq!(ms1, Rect::from_xy(1056, 0, 864, 1080));
+
+    // MasterStack (landscape, 2 existing windows -> 1 master + 1 stack)
+    // previews the bottom half of the right stack column.
+    let ms2 = layout_drop_preview_rect(
+      TilingLayout::MasterStack,
+      &ws,
+      &TilingDirection::Horizontal,
+      2,
+      0.55,
+    )
+    .unwrap();
+    assert_eq!(ms2, Rect::from_xy(1056, 540, 864, 540));
+
+    // Portrait MasterStack (vertical, 2 existing windows) previews the
+    // bottom-right horizontal stack slot.
+    let portrait = Rect::from_xy(0, 0, 1080, 1920);
+    let ms_portrait = layout_drop_preview_rect(
+      TilingLayout::MasterStack,
+      &portrait,
+      &TilingDirection::Vertical,
+      2,
+      0.5,
+    )
+    .unwrap();
+    assert_eq!(ms_portrait, Rect::from_xy(540, 960, 540, 960));
+
+    // Manual & Dwindle delegate to nearest-container half-rect logic.
+    assert_eq!(
+      layout_drop_preview_rect(
+        TilingLayout::Manual,
+        &ws,
+        &TilingDirection::Horizontal,
+        2,
+        0.55
+      ),
+      None
+    );
+    assert_eq!(
+      layout_drop_preview_rect(
+        TilingLayout::Dwindle,
+        &ws,
+        &TilingDirection::Horizontal,
+        2,
+        0.55
+      ),
+      None
+    );
+  }
+
+  #[test]
+  fn dwindle_direct_tiling_replacement_keeps_single_parent_tree_invariant()
+  {
+    use crate::models::{Monitor, TilingWindow, Workspace};
+
+    // Simulate dropping a dragged temporary floating window onto the top
+    // half of `nearest` in a `Dwindle` horizontal workspace: converting via
+    // `to_tiling` + `replace_container` + `wrap_in_split_container` must
+    // preserve strict single-parent tree integrity with zero duplicate
+    // child references.
+    let nearest = TilingWindow::mock().call();
+    let dragged = NonTilingWindow::mock().call();
+    let ws = Workspace::mock()
+      .tiling_direction(TilingDirection::Horizontal)
+      .tiling_containers(vec![nearest.clone().into()])
+      .non_tiling_windows(vec![dragged.clone()])
+      .call();
+    let _monitor = Monitor::mock()
+      .bounds(Rect::from_xy(0, 0, 1920, 1080))
+      .working_area(Rect::from_xy(0, 0, 1920, 1080))
+      .workspaces(vec![ws.clone()])
+      .call();
+    ws.set_default_layout(TilingLayout::Dwindle);
+
+    let tiling = dragged.to_tiling(wm_common::GapsConfig::default());
+    replace_container(&tiling.clone().into(), &ws.clone().into(), dragged.index())
+      .unwrap();
+
+    let split = SplitContainer::new(
+      TilingDirection::Vertical,
+      wm_common::GapsConfig::default(),
+    );
+    wrap_in_split_container(
+      &split,
+      &ws.clone().into(),
+      &[nearest.clone().into()],
+    )
+    .unwrap();
+
+    // Detach `tiling` from `ws` and attach at index 0 inside `split`.
+    crate::commands::container::detach_container(tiling.clone().into())
+      .unwrap();
+    crate::commands::container::attach_container(
+      &tiling.clone().into(),
+      &split.clone().into(),
+      Some(0),
+    )
+    .unwrap();
+
+    // Verify strict parent/child consistency across the entire workspace.
+    assert_eq!(ws.child_count(), 1);
+    assert_eq!(ws.children()[0].id(), split.id());
+    assert_eq!(split.parent().map(|p| p.id()), Some(ws.id()));
+    assert_eq!(split.child_count(), 2);
+    assert_eq!(split.children()[0].id(), tiling.id());
+    assert_eq!(split.children()[1].id(), nearest.id());
+    assert_eq!(tiling.parent().map(|p| p.id()), Some(split.id()));
+    assert_eq!(nearest.parent().map(|p| p.id()), Some(split.id()));
   }
 }

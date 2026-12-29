@@ -2,7 +2,10 @@ use anyhow::Context;
 use tracing::{info, warn};
 #[cfg(target_os = "windows")]
 use wm_common::{DisplayState, HideMethod, ParsedConfig};
-use wm_common::{TilingDirection, TilingLayout, WindowRuleEvent, WmEvent};
+use wm_common::{
+  SubscribableEvent, TilingDirection, TilingLayout, WindowRuleEvent,
+  WmEvent,
+};
 #[cfg(target_os = "windows")]
 use wm_platform::{
   BackdropStyle, CornerStyle, NativeWindowWindowsExt, OpacityValue,
@@ -84,6 +87,11 @@ pub fn reload_config(
     {
       let _ = window.native().set_title_bar_visibility(true);
       window.set_is_title_bar_hidden(false);
+      let _ = state.emit_event_lazy(&SubscribableEvent::WindowUpdated, || {
+        Ok(WmEvent::WindowUpdated {
+          updated_window: window.to_dto()?,
+        })
+      });
     }
     if old_ov.transparency.is_some()
       && new_ov.and_then(|o| o.transparency.as_ref()).is_none()
@@ -111,11 +119,29 @@ pub fn reload_config(
   // When `hide_method` changes, undo the previous hide method cleanly AND
   // reset hidden windows' `display_state` to `Shown` so `platform_sync`
   // immediately re-hides non-displayed workspace windows under the NEW
-  // `hide_method` instead of dumping them onto the active desktop.
+  // `hide_method` instead of dumping them onto the active desktop. Hidden
+  // scratchpads are migrated directly to the new hide method so they are
+  // never stranded permanently invisible.
   #[cfg(target_os = "windows")]
   if old_config.general.hide_method != config.value.general.hide_method {
     for window in state.windows() {
       if state.hidden_scratchpads.contains(&window.id()) {
+        // Undo the old hide mechanism first.
+        if old_config.general.hide_method == HideMethod::Cloak {
+          let _ = window.native().set_cloaked(false);
+          let _ = window.native().set_taskbar_visibility(true);
+        } else {
+          let _ = window.native().show();
+        }
+        // Immediately re-hide using the new hide mechanism.
+        if config.value.general.hide_method == HideMethod::Cloak {
+          window.set_display_state(DisplayState::Hidden);
+          let _ = window.native().set_cloaked(true);
+          let _ = window.native().set_taskbar_visibility(false);
+        } else {
+          window.set_display_state(DisplayState::Hiding);
+          let _ = window.native().hide();
+        }
         continue;
       }
 
@@ -400,6 +426,11 @@ fn update_window_effects(
     {
       let _ = native.set_title_bar_visibility(true);
       window.set_is_title_bar_hidden(false);
+      let _ = state.emit_event_lazy(&SubscribableEvent::WindowUpdated, || {
+        Ok(WmEvent::WindowUpdated {
+          updated_window: window.to_dto()?,
+        })
+      });
     }
     if reset_transparency {
       let _ = native.set_transparency(&OpacityValue::from_alpha(u8::MAX));

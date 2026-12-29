@@ -41,9 +41,22 @@ use crate::{
   wm::WindowManager,
 };
 
-/// Bounded outgoing message queue per WebSocket connection so a stalled or
-/// suspended client/widget cannot grow WM memory unboundedly.
-const CLIENT_OUTBOUND_QUEUE_CAPACITY: usize = 256;
+/// Bounded outgoing queue for synchronous `ClientResponse` replies, kept
+/// completely separate from subscription event queues so high-volume event
+/// bursts can never drop a command/query response.
+const CLIENT_REPLY_QUEUE_CAPACITY: usize = 128;
+
+/// Bounded outgoing subscription event queue per WebSocket connection so a
+/// stalled or suspended client/widget cannot grow WM memory unboundedly.
+const CLIENT_EVENT_QUEUE_CAPACITY: usize = 256;
+
+/// Per-connection outbound channels separating high-priority command/query
+/// replies from bounded subscription event streams.
+#[derive(Clone)]
+pub struct ClientChannels {
+  pub reply_tx: mpsc::Sender<Message>,
+  pub event_tx: mpsc::Sender<Message>,
+}
 
 /// Maps a [`SubscribableEvent`] variant to a single bit inside a `u32`
 /// interest bitmask so `WmState` can skip recursive `to_dto()` tree
@@ -79,7 +92,7 @@ fn recompute_event_mask(
   mask: &AtomicU32,
 ) {
   let combined = subs.values().fold(0u32, |acc, &(_, bits)| acc | bits);
-  mask.store(combined, Ordering::Relaxed);
+  mask.store(combined, Ordering::Release);
 }
 
 /// Shared map of active subscription IDs to their oneshot cancel channel
@@ -110,7 +123,7 @@ pub struct IpcServer {
   abort_handle: task::AbortHandle,
   pub message_rx: mpsc::UnboundedReceiver<(
     String,
-    mpsc::Sender<Message>,
+    ClientChannels,
     broadcast::Sender<()>,
   )>,
   _event_rx: broadcast::Receiver<(SubscribableEvent, WmEvent)>,
@@ -131,16 +144,26 @@ impl IpcServer {
     info!("IPC server started on: '{}'.", server_addr);
 
     let task = task::spawn(async move {
-      while let Ok((stream, addr)) = server.accept().await {
-        let message_tx = message_tx.clone();
+      loop {
+        match server.accept().await {
+          Ok((stream, addr)) => {
+            let message_tx = message_tx.clone();
 
-        task::spawn(async move {
-          if let Err(err) =
-            Self::handle_connection(stream, addr, message_tx).await
-          {
-            warn!("Error handling connection: {}", err);
+            task::spawn(async move {
+              if let Err(err) =
+                Self::handle_connection(stream, addr, message_tx).await
+              {
+                warn!("Error handling connection: {}", err);
+              }
+            });
           }
-        });
+          Err(err) => {
+            // Transient OS socket errors (e.g. `WSAECONNRESET`, temporary
+            // handle exhaustion) must never terminate the accept loop.
+            warn!("Error accepting IPC connection: {}", err);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+          }
+        }
       }
     });
 
@@ -168,7 +191,7 @@ impl IpcServer {
     addr: SocketAddr,
     message_tx: mpsc::UnboundedSender<(
       String,
-      mpsc::Sender<Message>,
+      ClientChannels,
       broadcast::Sender<()>,
     )>,
   ) -> anyhow::Result<()> {
@@ -202,15 +225,22 @@ impl IpcServer {
     .context("Error during websocket handshake.")?;
 
     let (mut outgoing, mut incoming) = ws_stream.split();
-    let (response_tx, mut response_rx) =
-      mpsc::channel(CLIENT_OUTBOUND_QUEUE_CAPACITY);
+    let (reply_tx, mut reply_rx) =
+      mpsc::channel(CLIENT_REPLY_QUEUE_CAPACITY);
+    let (event_tx, mut event_rx) =
+      mpsc::channel(CLIENT_EVENT_QUEUE_CAPACITY);
+    let channels = ClientChannels { reply_tx, event_tx };
     let (disconnection_tx, _) = broadcast::channel(16);
 
     let res = async {
       loop {
         tokio::select! {
-          Some(response) = response_rx.recv() => {
-            outgoing.send(response).await?;
+          biased;
+          Some(reply) = reply_rx.recv() => {
+            outgoing.send(reply).await?;
+          }
+          Some(event_msg) = event_rx.recv() => {
+            outgoing.send(event_msg).await?;
           }
           message = incoming.next() => {
             match message {
@@ -218,7 +248,7 @@ impl IpcServer {
                 if message.is_text() || message.is_binary() {
                   message_tx.send((
                     message.to_text()?.to_string(),
-                    response_tx.clone(),
+                    channels.clone(),
                     disconnection_tx.clone(),
                   ))?;
                 }
@@ -249,7 +279,7 @@ impl IpcServer {
   pub fn process_message(
     &self,
     message: String,
-    response_tx: &mpsc::Sender<Message>,
+    channels: &ClientChannels,
     disconnection_tx: &broadcast::Sender<()>,
     wm: &mut WindowManager,
     config: &mut UserConfig,
@@ -265,15 +295,17 @@ impl IpcServer {
         .and_then(|app_command| {
           self.handle_app_command(
             app_command,
-            response_tx,
+            &channels.event_tx,
             disconnection_tx,
             wm,
             config,
           )
         });
 
-    // Respond to the client with the result of the command.
-    response_tx
+    // Respond to the client on the dedicated reply channel (never starved
+    // by subscription event traffic).
+    channels
+      .reply_tx
       .try_send(Self::to_client_response_msg(message, response_data)?)
       .map_err(|err| {
         anyhow::anyhow!("Failed to send response: {}", err)
@@ -708,5 +740,78 @@ mod tests {
     assert!(!is_allowed_ipc_origin(Some("null")));
     assert!(!is_allowed_ipc_origin(Some("")));
     assert!(!is_allowed_ipc_origin(Some("file:///C:/evil.html")));
+  }
+
+  #[test]
+  fn subscribable_event_bits_are_unique_powers_of_two_and_all_is_full_mask()
+  {
+    use wm_common::SubscribableEvent;
+
+    use super::subscribable_event_bit;
+
+    assert_eq!(subscribable_event_bit(&SubscribableEvent::All), u32::MAX);
+
+    let variants = [
+      SubscribableEvent::ApplicationExiting,
+      SubscribableEvent::BindingModesChanged,
+      SubscribableEvent::FocusChanged,
+      SubscribableEvent::FocusedContainerMoved,
+      SubscribableEvent::MonitorAdded,
+      SubscribableEvent::MonitorUpdated,
+      SubscribableEvent::MonitorRemoved,
+      SubscribableEvent::TilingDirectionChanged,
+      SubscribableEvent::UserConfigChanged,
+      SubscribableEvent::WindowManaged,
+      SubscribableEvent::WindowTitleChanged,
+      SubscribableEvent::WindowUnmanaged,
+      SubscribableEvent::WindowUpdated,
+      SubscribableEvent::WorkspaceActivated,
+      SubscribableEvent::WorkspaceDeactivated,
+      SubscribableEvent::WorkspaceUpdated,
+      SubscribableEvent::PauseChanged,
+    ];
+
+    let mut seen = 0u32;
+    for ev in &variants {
+      let bit = subscribable_event_bit(ev);
+      assert_eq!(bit.count_ones(), 1, "expected single bit for {ev:?}");
+      assert_eq!(seen & bit, 0, "duplicate bit for {ev:?}");
+      seen |= bit;
+    }
+    assert_eq!(seen.count_ones() as usize, variants.len());
+  }
+
+  #[test]
+  fn recompute_event_mask_combines_and_clears_subscription_bits() {
+    use std::{
+      collections::HashMap,
+      sync::atomic::{AtomicU32, Ordering},
+    };
+
+    use tokio::sync::oneshot;
+    use uuid::Uuid;
+    use wm_common::SubscribableEvent;
+
+    use super::{recompute_event_mask, subscribable_event_bit};
+
+    let mask = AtomicU32::new(0);
+    let mut subs = HashMap::new();
+    let id1 = Uuid::new_v4();
+    let id2 = Uuid::new_v4();
+    let b1 = subscribable_event_bit(&SubscribableEvent::FocusChanged);
+    let b2 = subscribable_event_bit(&SubscribableEvent::WindowUpdated);
+
+    subs.insert(id1, (oneshot::channel().0, b1));
+    subs.insert(id2, (oneshot::channel().0, b2));
+    recompute_event_mask(&subs, &mask);
+    assert_eq!(mask.load(Ordering::Acquire), b1 | b2);
+
+    subs.remove(&id1);
+    recompute_event_mask(&subs, &mask);
+    assert_eq!(mask.load(Ordering::Acquire), b2);
+
+    subs.clear();
+    recompute_event_mask(&subs, &mask);
+    assert_eq!(mask.load(Ordering::Acquire), 0);
   }
 }

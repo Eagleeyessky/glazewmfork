@@ -858,10 +858,7 @@ impl WindowManager {
         Ok(())
       }
       InvokeCommand::WmReloadConfig => reload_config(state, config),
-      InvokeCommand::WmTogglePause => {
-        toggle_pause(state);
-        Ok(())
-      }
+      InvokeCommand::WmTogglePause => toggle_pause(state, config),
     }
   }
 

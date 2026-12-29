@@ -49,6 +49,15 @@ pub fn manage_window(
 
   let prev_focused = state.focused_container();
 
+  // If the WM is paused, attach the window to the tree and defer its
+  // `Manage` window rules until unpause so `ignore`/`set-floating`/
+  // `move-to-workspace` rules run cleanly on resume instead of being
+  // silently skipped.
+  if state.is_paused {
+    state.pending_manage_rule_windows.insert(window.id());
+    return Ok(());
+  }
+
   // Set the newly added window as focus descendant. This means the window
   // rules will be run as if the window is focused.
   set_focused_descendant(&window.clone().into(), None);

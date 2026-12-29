@@ -288,14 +288,14 @@ async fn start_wm(
       },
       Some((
         message,
-        response_tx,
+        client_channels,
         disconnection_tx
       )) = ipc_server.message_rx.recv() => {
         tracing::info!("Received IPC message: {:?}", message);
 
         if let Err(err) = ipc_server.process_message(
           message,
-          &response_tx,
+          &client_channels,
           &disconnection_tx,
           &mut wm,
           &mut config,

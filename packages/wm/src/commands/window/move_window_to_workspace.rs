@@ -47,6 +47,12 @@ pub fn move_window_to_workspace(
       return Ok(());
     }
 
+    // Explicitly moving a sticky window to another workspace unpins it so
+    // it does not snap back on the next workspace switch.
+    if state.sticky_windows.remove(&window.id()) {
+      window.set_is_sticky(false);
+    }
+
     info!(
       "Moving window to workspace: '{}'.",
       target_workspace.config().name

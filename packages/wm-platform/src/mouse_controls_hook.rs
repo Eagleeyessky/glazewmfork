@@ -50,6 +50,25 @@ pub(crate) const fn modifiers_match_exact(
   required != 0 && actual == required
 }
 
+/// Maps a logical mouse button (`false` = left, `true` = right) to the
+/// physical Windows virtual-key code (`VK_LBUTTON` = `0x01`,
+/// `VK_RBUTTON` = `0x02`), accounting for `SM_SWAPBUTTON` (left-handed
+/// mouse configuration).
+#[cfg(any(target_os = "windows", test))]
+#[must_use]
+pub(crate) const fn physical_mouse_vk(
+  is_right_logical: bool,
+  buttons_swapped: bool,
+) -> u16 {
+  const VK_LBUTTON_CODE: u16 = 0x01;
+  const VK_RBUTTON_CODE: u16 = 0x02;
+  if is_right_logical ^ buttons_swapped {
+    VK_RBUTTON_CODE
+  } else {
+    VK_LBUTTON_CODE
+  }
+}
+
 /// Events emitted by [`MouseControlsHook`] when modifier + mouse controls
 /// intercept a drag or resize gesture.
 #[derive(Clone, Debug)]
@@ -64,7 +83,11 @@ pub enum MouseControlEvent {
   DragMove { position: Point },
 
   /// Intercepted drag or resize button was released or cancelled.
-  DragEnd,
+  ///
+  /// Carries the exact release cursor position when triggered by an actual
+  /// button-up event so fast releases do not lose the final throttled
+  /// cursor delta.
+  DragEnd { position: Option<Point> },
 }
 
 /// Click-swallowing low-level mouse hook for modifier + mouse window
@@ -117,15 +140,21 @@ pub fn suppress_modifier_menu() {
   platform_impl::suppress_modifier_menu();
 }
 
-/// Updates the set of managed, eligible window handles that
-/// [`MouseControlsHook`] is allowed to intercept on modifier + click.
+/// Updates the sets of managed, eligible window handles that
+/// [`MouseControlsHook`] is allowed to intercept on modifier + left-click
+/// (move) and modifier + right-click (resize).
 ///
-/// Clicks over the desktop, taskbar, ignored apps, or fullscreen games
-/// pass straight through to the OS untouched.
+/// Clicks over the desktop, taskbar, ignored apps, fullscreen games, or
+/// non-resizable windows (for right-click) pass straight through to the OS
+/// untouched.
 pub fn update_mouse_control_targets(
-  targets: impl IntoIterator<Item = WindowId>,
+  move_targets: impl IntoIterator<Item = WindowId>,
+  resize_targets: impl IntoIterator<Item = WindowId>,
 ) {
-  platform_impl::update_mouse_control_targets(targets);
+  platform_impl::update_mouse_control_targets(
+    move_targets,
+    resize_targets,
+  );
 }
 
 #[cfg(test)]
@@ -169,5 +198,16 @@ mod tests {
       ctrl_alt,
       MOD_CTRL | MOD_ALT | MOD_SHIFT
     ));
+  }
+
+  #[test]
+  fn physical_mouse_vk_respects_left_handed_button_swap() {
+    // Standard right-handed mouse (`SM_SWAPBUTTON == 0`).
+    assert_eq!(physical_mouse_vk(false, false), 0x01); // logical left -> VK_LBUTTON
+    assert_eq!(physical_mouse_vk(true, false), 0x02); // logical right -> VK_RBUTTON
+
+    // Left-handed swapped mouse (`SM_SWAPBUTTON != 0`).
+    assert_eq!(physical_mouse_vk(false, true), 0x02); // logical left -> VK_RBUTTON
+    assert_eq!(physical_mouse_vk(true, true), 0x01); // logical right -> VK_LBUTTON
   }
 }

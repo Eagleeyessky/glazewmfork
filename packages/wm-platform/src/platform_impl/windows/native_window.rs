@@ -650,17 +650,11 @@ impl NativeWindow {
     let handle = self.handle;
     let gen = bump_z_order_generation(handle);
 
-    // Only retry relative/topmost stacking (`AfterWindow` / `TopMost`).
-    // Retrying `WindowZOrder::Normal` (`HWND_NOTOPMOST`) after 10 ms would
-    // raise the focused window right back *above* its non-topmost focus
-    // border overlay.
-    if matches!(
-      z_order,
-      WindowZOrder::AfterWindow(_) | WindowZOrder::TopMost
-    ) {
+    // Only retry relative stacking (`AfterWindow`). Retrying `Normal`
+    // (`HWND_NOTOPMOST`) or `TopMost` (`HWND_TOPMOST`) after 10 ms would
+    // raise the focused window right back *above* its focus border overlay.
+    if matches!(z_order, WindowZOrder::AfterWindow(_)) {
       let z_order_raw = z_order_hwnd.0;
-      let is_after_window =
-        matches!(z_order, WindowZOrder::AfterWindow(_));
       task::spawn(async move {
         tokio::time::sleep(Duration::from_millis(10)).await;
         if !is_latest_z_order_generation(handle, gen) {
@@ -669,7 +663,7 @@ impl NativeWindow {
         let hwnd = HWND(handle);
         let target = HWND(z_order_raw);
         if unsafe { IsWindow(hwnd) }.as_bool()
-          && (!is_after_window || unsafe { IsWindow(target) }.as_bool())
+          && unsafe { IsWindow(target) }.as_bool()
         {
           let _ =
             unsafe { SetWindowPos(hwnd, target, 0, 0, 0, 0, flags) };
@@ -1278,6 +1272,7 @@ pub(crate) fn forget_window_handle(window_id: WindowId) {
     .lock()
     .unwrap_or_else(std::sync::PoisonError::into_inner)
     .remove(&handle);
+  super::mouse_controls_hook::remove_mouse_control_target(window_id);
 }
 
 /// Gets the `NativeWindow` instance of the desktop window.

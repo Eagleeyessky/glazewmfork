@@ -29,6 +29,7 @@ impl MouseControlsHook {
 pub(crate) fn suppress_modifier_menu() {}
 
 pub(crate) fn update_mouse_control_targets(
-  _targets: impl IntoIterator<Item = WindowId>,
+  _move_targets: impl IntoIterator<Item = WindowId>,
+  _resize_targets: impl IntoIterator<Item = WindowId>,
 ) {
 }

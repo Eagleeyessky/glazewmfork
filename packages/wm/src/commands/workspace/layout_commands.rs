@@ -234,6 +234,16 @@ pub(crate) fn repair_master_stack_after_removal(
   let tiling_children: Vec<TilingContainer> =
     workspace.tiling_children().collect();
   if tiling_children.len() == 2 {
+    // Keep the stack container perpendicular to the workspace's primary
+    // axis (handles 3+ window MasterStack rotating between landscape and
+    // portrait monitors).
+    if let Some(stack_split) = tiling_children[1].as_split() {
+      let desired_stack_dir = workspace.tiling_direction().inverse();
+      if stack_split.tiling_direction() != desired_stack_dir {
+        stack_split.set_tiling_direction(desired_stack_dir);
+      }
+    }
+
     let ratio = workspace.effective_master_ratio_with_default();
     crate::traits::TilingSizeGetters::set_tiling_size(
       &tiling_children[0],
@@ -397,5 +407,86 @@ mod tests {
     assert_eq!(ws.effective_layout_with_default(), TilingLayout::Columns);
     ws.clear_active_layout();
     assert_eq!(ws.effective_layout_with_default(), TilingLayout::Dwindle);
+  }
+
+  #[test]
+  fn repair_master_stack_flips_stack_split_perpendicular_on_portrait_rotation()
+  {
+    let master = TilingWindow::mock().call();
+    let stack1 = TilingWindow::mock().call();
+    let stack2 = TilingWindow::mock().call();
+    let stack_split = SplitContainer::mock()
+      .tiling_direction(TilingDirection::Vertical)
+      .tiling_containers(vec![stack1.into(), stack2.into()])
+      .call();
+    let ws = Workspace::mock()
+      .tiling_direction(TilingDirection::Horizontal)
+      .tiling_containers(vec![master.into(), stack_split.clone().into()])
+      .call();
+    // Portrait monitor (1080x1920): preferred master direction is Vertical,
+    // so the stack split MUST flip to Horizontal (perpendicular)!
+    let _portrait = Monitor::mock()
+      .bounds(Rect::from_xy(0, 0, 1080, 1920))
+      .working_area(Rect::from_xy(0, 0, 1080, 1920))
+      .workspaces(vec![ws.clone()])
+      .call();
+
+    ws.set_default_layout(TilingLayout::MasterStack);
+    ws.set_default_master_ratio(0.55);
+
+    repair_master_stack_after_removal(&ws).unwrap();
+    assert_eq!(ws.tiling_direction(), TilingDirection::Vertical);
+    assert_eq!(stack_split.tiling_direction(), TilingDirection::Horizontal);
+    assert!((stack_split.tiling_size() - 0.45).abs() < 1e-5);
+  }
+
+  #[test]
+  fn repair_master_stack_flips_stack_split_back_on_landscape_rotation() {
+    let master = TilingWindow::mock().call();
+    let stack1 = TilingWindow::mock().call();
+    let stack2 = TilingWindow::mock().call();
+    let stack_split = SplitContainer::mock()
+      .tiling_direction(TilingDirection::Horizontal)
+      .tiling_containers(vec![stack1.into(), stack2.into()])
+      .call();
+    let ws = Workspace::mock()
+      .tiling_direction(TilingDirection::Vertical)
+      .tiling_containers(vec![master.into(), stack_split.clone().into()])
+      .call();
+    // Landscape monitor (2560x1440): preferred master direction is
+    // Horizontal, so the stack split MUST flip back to Vertical.
+    let _landscape = Monitor::mock()
+      .bounds(Rect::from_xy(0, 0, 2560, 1440))
+      .working_area(Rect::from_xy(0, 0, 2560, 1440))
+      .workspaces(vec![ws.clone()])
+      .call();
+
+    ws.set_default_layout(TilingLayout::MasterStack);
+    repair_master_stack_after_removal(&ws).unwrap();
+    assert_eq!(ws.tiling_direction(), TilingDirection::Horizontal);
+    assert_eq!(stack_split.tiling_direction(), TilingDirection::Vertical);
+  }
+
+  #[test]
+  fn flatten_all_splits_handles_deeply_nested_trees_cleanly() {
+    let w1 = TilingWindow::mock().call();
+    let w2 = TilingWindow::mock().call();
+    let w3 = TilingWindow::mock().call();
+    let inner = SplitContainer::mock()
+      .tiling_direction(TilingDirection::Horizontal)
+      .tiling_containers(vec![w2.clone().into(), w3.clone().into()])
+      .call();
+    let outer = SplitContainer::mock()
+      .tiling_direction(TilingDirection::Vertical)
+      .tiling_containers(vec![w1.clone().into(), inner.into()])
+      .call();
+    let ws = Workspace::mock()
+      .tiling_containers(vec![outer.into()])
+      .call();
+    let _monitor = Monitor::mock().workspaces(vec![ws.clone()]).call();
+
+    flatten_all_splits_in_workspace(&ws).unwrap();
+    let ids: Vec<_> = ws.tiling_children().map(|c| c.id()).collect();
+    assert_eq!(ids, vec![w1.id(), w2.id(), w3.id()]);
   }
 }

@@ -1,7 +1,7 @@
 use std::{
   collections::VecDeque,
   sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex, OnceLock,
   },
 };
@@ -51,9 +51,12 @@ const WM_OVERLAY_WAKE: u32 = WM_APP + 42;
 /// Completely isolates heavy GDI/SDF work from the `WH_KEYBOARD_LL` event
 /// loop thread so animations and drag previews can never induce keyboard
 /// hook lag or trigger `LowLevelHooksTimeout`.
+type OverlayTask = (u64, Box<dyn FnOnce() + Send>);
+
 struct OverlayThread {
   thread_id: u32,
-  tasks: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
+  next_task_id: AtomicU64,
+  tasks: Mutex<VecDeque<OverlayTask>>,
 }
 
 impl OverlayThread {
@@ -97,7 +100,7 @@ impl OverlayThread {
                     q.pop_front()
                   };
                   match task {
-                    Some(f) => f(),
+                    Some((_, f)) => f(),
                     None => break,
                   }
                 }
@@ -114,6 +117,7 @@ impl OverlayThread {
       let thread_id = rx.recv().unwrap_or(0);
       let thread = Arc::new(Self {
         thread_id,
+        next_task_id: AtomicU64::new(1),
         tasks: Mutex::new(VecDeque::new()),
       });
       let _ = queue_holder.set(Arc::clone(&thread));
@@ -125,12 +129,13 @@ impl OverlayThread {
     if self.thread_id == 0 {
       return false;
     }
+    let task_id = self.next_task_id.fetch_add(1, Ordering::Relaxed);
     {
       let mut q = self
         .tasks
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-      q.push_back(Box::new(task));
+      q.push_back((task_id, Box::new(task)));
     }
     let posted = unsafe {
       PostThreadMessageW(
@@ -146,7 +151,9 @@ impl OverlayThread {
         .tasks
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-      let _ = q.pop_back();
+      if let Some(pos) = q.iter().rposition(|(id, _)| *id == task_id) {
+        let _ = q.remove(pos);
+      }
     }
     posted
   }
@@ -592,8 +599,33 @@ fn apply_overlay_z_order(
     }
   };
 
-  unsafe { SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, swp_flags) }
-    .is_ok()
+  let positioned = unsafe {
+    SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, swp_flags)
+  }
+  .is_ok();
+
+  if positioned {
+    return true;
+  }
+
+  // UIPI fallback: if `GW_HWNDPREV` or the target HWND belongs to an
+  // elevated process, relative `SetWindowPos` fails with
+  // `ERROR_ACCESS_DENIED`. Fall back to band-top placement so the overlay
+  // still becomes visible rather than staying permanently hidden.
+  if matches!(z_order, OverlayZOrder::Above(_) | OverlayZOrder::Below(_))
+  {
+    let fallback_after = if target_topmost {
+      HWND_TOPMOST
+    } else {
+      HWND_TOP
+    };
+    return unsafe {
+      SetWindowPos(hwnd, fallback_after, 0, 0, 0, 0, swp_flags)
+    }
+    .is_ok();
+  }
+
+  false
 }
 
 /// Executes a single show/verify/hide operation on the dedicated overlay

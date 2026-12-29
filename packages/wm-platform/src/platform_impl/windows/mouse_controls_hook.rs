@@ -13,22 +13,22 @@ use windows::Win32::{
   UI::{
     Input::KeyboardAndMouse::{
       GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD,
-      KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LBUTTON, VK_LCONTROL,
-      VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RBUTTON, VK_RCONTROL, VK_RMENU,
-      VK_RSHIFT, VK_RWIN,
+      KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LCONTROL, VK_LMENU,
+      VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
     },
     WindowsAndMessaging::{
-      CallNextHookEx, GetAncestor, SetWindowsHookExW, UnhookWindowsHookEx,
-      WindowFromPoint, GA_ROOT, HHOOK, MSLLHOOKSTRUCT, WH_MOUSE_LL,
-      WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN,
-      WM_RBUTTONUP,
+      CallNextHookEx, GetAncestor, GetSystemMetrics, SetWindowsHookExW,
+      UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, HHOOK,
+      MSLLHOOKSTRUCT, SM_SWAPBUTTON, WH_MOUSE_LL, WM_LBUTTONDOWN,
+      WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
     },
   },
 };
 
 use crate::{
   mouse_controls_hook::{
-    modifiers_match_exact, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN,
+    modifiers_match_exact, physical_mouse_vk, MOD_ALT, MOD_CTRL,
+    MOD_SHIFT, MOD_WIN,
   },
   Dispatcher, MouseControlEvent, MouseControlModifiers, Point, WindowId,
 };
@@ -48,30 +48,52 @@ const DRAG_MOVE_MIN_INTERVAL_MS: u32 = 8;
 /// `Alt` menu-bar activation (`SC_KEYMENU`) and `Win` Start Menu popups.
 const VK_MENU_MASK: u16 = 0xE8;
 
-/// Set of managed, non-minimized, non-fullscreen root HWNDs eligible for
-/// modifier + mouse drag/resize interception.
+/// Sets of managed, non-minimized, non-fullscreen root HWNDs eligible for
+/// modifier + mouse drag (`move_hwnds`) and resize (`resize_hwnds`).
 ///
 /// Checked non-blockingly (`try_read`) inside `WH_MOUSE_LL` so clicks on
-/// the desktop, taskbar, Start Menu, ignored apps, or fullscreen games
-/// pass straight through to the OS untouched.
-fn eligible_target_hwnds() -> &'static RwLock<HashSet<isize>> {
-  static TARGETS: OnceLock<RwLock<HashSet<isize>>> = OnceLock::new();
-  TARGETS.get_or_init(|| RwLock::new(HashSet::new()))
+/// the desktop, taskbar, Start Menu, ignored apps, fullscreen games, or
+/// non-resizable windows (on right-click) pass straight through to the OS.
+#[derive(Default)]
+struct EligibleTargets {
+  move_hwnds: HashSet<isize>,
+  resize_hwnds: HashSet<isize>,
+}
+
+fn eligible_target_hwnds() -> &'static RwLock<EligibleTargets> {
+  static TARGETS: OnceLock<RwLock<EligibleTargets>> = OnceLock::new();
+  TARGETS.get_or_init(|| RwLock::new(EligibleTargets::default()))
 }
 
 pub(crate) fn update_mouse_control_targets(
-  targets: impl IntoIterator<Item = WindowId>,
+  move_targets: impl IntoIterator<Item = WindowId>,
+  resize_targets: impl IntoIterator<Item = WindowId>,
 ) {
   let mut guard = eligible_target_hwnds()
     .write()
     .unwrap_or_else(std::sync::PoisonError::into_inner);
-  guard.clear();
-  for id in targets {
-    guard.insert(id.0);
+  guard.move_hwnds.clear();
+  for id in move_targets {
+    guard.move_hwnds.insert(id.0);
+  }
+  guard.resize_hwnds.clear();
+  for id in resize_targets {
+    guard.resize_hwnds.insert(id.0);
   }
 }
 
-fn is_point_over_eligible_window(pt: windows::Win32::Foundation::POINT) -> bool {
+pub(crate) fn remove_mouse_control_target(window_id: WindowId) {
+  let mut guard = eligible_target_hwnds()
+    .write()
+    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  guard.move_hwnds.remove(&window_id.0);
+  guard.resize_hwnds.remove(&window_id.0);
+}
+
+fn is_point_over_eligible_window(
+  pt: windows::Win32::Foundation::POINT,
+  is_resize: bool,
+) -> bool {
   let raw_hwnd = unsafe { WindowFromPoint(pt) };
   if raw_hwnd.0 == 0 {
     return false;
@@ -79,9 +101,13 @@ fn is_point_over_eligible_window(pt: windows::Win32::Foundation::POINT) -> bool 
   let root = unsafe { GetAncestor(raw_hwnd, GA_ROOT) };
   let check_handle = if root.0 != 0 { root.0 } else { raw_hwnd.0 };
 
-  eligible_target_hwnds()
-    .try_read()
-    .is_ok_and(|set| set.contains(&check_handle))
+  eligible_target_hwnds().try_read().is_ok_and(|targets| {
+    if is_resize {
+      targets.resize_hwnds.contains(&check_handle)
+    } else {
+      targets.move_hwnds.contains(&check_handle)
+    }
+  })
 }
 
 struct HookSharedState {
@@ -204,7 +230,10 @@ impl MouseControlsHook {
       .swap(BUTTON_NONE, Ordering::SeqCst)
       != BUTTON_NONE
     {
-      let _ = self.shared.event_tx.send(MouseControlEvent::DragEnd);
+      let _ = self
+        .shared
+        .event_tx
+        .send(MouseControlEvent::DragEnd { position: None });
     }
 
     let _ = self.dispatcher.dispatch_sync(move || {
@@ -270,16 +299,27 @@ impl MouseControlsHook {
         WM_MOUSEMOVE => {
           // UIPI self-healing: if the button was released over an elevated
           // or UAC window, Windows omits `WM_*BUTTONUP`. Verify live
-          // physical button state so a drag can never stick to the cursor.
+          // physical button state (accounting for `SM_SWAPBUTTON` on
+          // left-handed mice!) so a drag can never stick or falsely abort.
+          let buttons_swapped =
+            unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
           let still_held = match active {
-            BUTTON_LEFT => is_vk_down(VK_LBUTTON),
-            BUTTON_RIGHT => is_vk_down(VK_RBUTTON),
+            BUTTON_LEFT => is_vk_down(VIRTUAL_KEY(physical_mouse_vk(
+              false,
+              buttons_swapped,
+            ))),
+            BUTTON_RIGHT => is_vk_down(VIRTUAL_KEY(physical_mouse_vk(
+              true,
+              buttons_swapped,
+            ))),
             _ => false,
           };
           if !still_held {
             shared.active_button.store(BUTTON_NONE, Ordering::SeqCst);
             shared.swallow_next_up.store(0, Ordering::SeqCst);
-            let _ = shared.event_tx.send(MouseControlEvent::DragEnd);
+            let _ = shared
+              .event_tx
+              .send(MouseControlEvent::DragEnd { position: None });
             return false;
           }
 
@@ -300,13 +340,15 @@ impl MouseControlsHook {
             shared
               .swallow_next_up
               .fetch_or(active | BUTTON_LEFT, Ordering::SeqCst);
-            let _ = shared.event_tx.send(MouseControlEvent::DragEnd);
+            let _ = shared
+              .event_tx
+              .send(MouseControlEvent::DragEnd { position: None });
             return true;
           }
 
           let required = shared.required_modifiers.load(Ordering::Relaxed);
           if modifiers_match_exact(required, current_modifier_bits())
-            && is_point_over_eligible_window(info.pt)
+            && is_point_over_eligible_window(info.pt, false)
           {
             shared.active_button.store(BUTTON_LEFT, Ordering::SeqCst);
             shared
@@ -327,13 +369,15 @@ impl MouseControlsHook {
             shared
               .swallow_next_up
               .fetch_or(active | BUTTON_RIGHT, Ordering::SeqCst);
-            let _ = shared.event_tx.send(MouseControlEvent::DragEnd);
+            let _ = shared
+              .event_tx
+              .send(MouseControlEvent::DragEnd { position: None });
             return true;
           }
 
           let required = shared.required_modifiers.load(Ordering::Relaxed);
           if modifiers_match_exact(required, current_modifier_bits())
-            && is_point_over_eligible_window(info.pt)
+            && is_point_over_eligible_window(info.pt, true)
           {
             shared.active_button.store(BUTTON_RIGHT, Ordering::SeqCst);
             shared
@@ -351,7 +395,11 @@ impl MouseControlsHook {
         WM_LBUTTONUP => {
           if active == BUTTON_LEFT {
             shared.active_button.store(BUTTON_NONE, Ordering::SeqCst);
-            let _ = shared.event_tx.send(MouseControlEvent::DragEnd);
+            let _ = shared
+              .event_tx
+              .send(MouseControlEvent::DragEnd {
+                position: Some(pos),
+              });
             return true;
           }
           let prev = shared
@@ -362,7 +410,11 @@ impl MouseControlsHook {
         WM_RBUTTONUP => {
           if active == BUTTON_RIGHT {
             shared.active_button.store(BUTTON_NONE, Ordering::SeqCst);
-            let _ = shared.event_tx.send(MouseControlEvent::DragEnd);
+            let _ = shared
+              .event_tx
+              .send(MouseControlEvent::DragEnd {
+                position: Some(pos),
+              });
             return true;
           }
           let prev = shared

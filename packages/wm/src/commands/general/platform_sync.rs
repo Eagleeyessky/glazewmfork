@@ -48,8 +48,17 @@ struct ActiveAnimTrack {
   easing: AnimationEasing,
 }
 
-/// Fast-path counter of active window animation tracks so
-/// [`is_window_animating`] costs a single relaxed atomic load when idle.
+/// Grace period after a window's final animation frame commits during which
+/// delayed Win32 `EVENT_OBJECT_LOCATIONCHANGE` echoes are still filtered.
+#[cfg(target_os = "windows")]
+const ANIM_ECHO_GRACE: Duration = Duration::from_millis(50);
+
+/// Maximum outer glow radius supported by `wm-platform`'s overlay rasterizer.
+#[cfg(any(target_os = "windows", test))]
+const MAX_OVERLAY_GLOW_RADIUS_PX: u32 = 64;
+
+/// Fast-path counter of active + recently-finished window animation tracks
+/// so [`is_window_animating`] costs a single relaxed atomic load when idle.
 #[cfg(target_os = "windows")]
 static ACTIVE_ANIM_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -230,6 +239,10 @@ fn apply_overlay_delta_and_clip(
 #[cfg(target_os = "windows")]
 struct AnimationEngineState {
   tracks: HashMap<WindowId, ActiveAnimTrack>,
+  /// Windows whose final animation frame just committed; kept briefly so
+  /// delayed `EVENT_OBJECT_LOCATIONCHANGE` echoes from `DeferWindowPos` are
+  /// suppressed.
+  recently_finished: HashMap<WindowId, Instant>,
   border_follower: Option<BorderOverlayFollower>,
   border_glide: Option<BorderOverlayGlide>,
   /// Last visible unclipped border rect, style, and monitor bounds for
@@ -247,6 +260,7 @@ fn animation_engine() -> &'static Mutex<AnimationEngineState> {
   ENGINE.get_or_init(|| {
     Mutex::new(AnimationEngineState {
       tracks: HashMap::new(),
+      recently_finished: HashMap::new(),
       border_follower: None,
       border_glide: None,
       last_border_snapshot: None,
@@ -259,18 +273,30 @@ fn animation_engine() -> &'static Mutex<AnimationEngineState> {
 }
 
 /// Returns `true` if `window_id` currently has an active WM animation
-/// track (1 ns relaxed check when no animations are running).
+/// track or finished animating within [`ANIM_ECHO_GRACE`] (1 ns relaxed
+/// check when completely idle).
 #[cfg(target_os = "windows")]
 #[must_use]
 pub(crate) fn is_window_animating(window_id: WindowId) -> bool {
   if ACTIVE_ANIM_COUNT.load(Ordering::Relaxed) == 0 {
     return false;
   }
-  animation_engine()
+  let mut engine = animation_engine()
     .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .tracks
-    .contains_key(&window_id)
+    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  if engine.tracks.contains_key(&window_id) {
+    return true;
+  }
+  let now = Instant::now();
+  engine
+    .recently_finished
+    .retain(|_, finished_at| now.saturating_duration_since(*finished_at) < ANIM_ECHO_GRACE);
+  let active = engine.recently_finished.contains_key(&window_id);
+  ACTIVE_ANIM_COUNT.store(
+    engine.tracks.len() + engine.recently_finished.len(),
+    Ordering::Relaxed,
+  );
+  active
 }
 
 /// No-op on non-Windows platforms.
@@ -323,6 +349,7 @@ pub(crate) fn animate_drag_preview(
   style: &OverlayStyle,
   target_id: WindowId,
   animate: bool,
+  max_fps: u32,
 ) {
   if !animate {
     clear_drag_preview_animation();
@@ -370,6 +397,11 @@ pub(crate) fn animate_drag_preview(
 
   let epoch = DRAG_PREVIEW_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
   engine.last_drag_preview_rect = Some(target_rect.clone());
+  engine.min_frame_time = if max_fps > 0 {
+    Duration::from_secs_f64(1.0 / f64::from(max_fps))
+  } else {
+    Duration::ZERO
+  };
   engine.drag_preview = Some(DragPreviewAnim {
     target_id,
     overlay: overlay.clone(),
@@ -400,7 +432,11 @@ pub(crate) fn cancel_window_animation(window_id: WindowId) {
     .lock()
     .unwrap_or_else(std::sync::PoisonError::into_inner);
   guard.tracks.remove(&window_id);
-  ACTIVE_ANIM_COUNT.store(guard.tracks.len(), Ordering::Relaxed);
+  guard.recently_finished.remove(&window_id);
+  ACTIVE_ANIM_COUNT.store(
+    guard.tracks.len() + guard.recently_finished.len(),
+    Ordering::Relaxed,
+  );
   if guard
     .border_follower
     .as_ref()
@@ -408,6 +444,14 @@ pub(crate) fn cancel_window_animation(window_id: WindowId) {
   {
     OVERLAY_FOLLOWER_EPOCH.fetch_add(1, Ordering::AcqRel);
     guard.border_follower = None;
+  }
+  if guard
+    .border_glide
+    .as_ref()
+    .is_some_and(|g| g.target_id == window_id)
+  {
+    OVERLAY_FOLLOWER_EPOCH.fetch_add(1, Ordering::AcqRel);
+    guard.border_glide = None;
   }
 }
 
@@ -467,9 +511,15 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
           .lock()
           .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        // Prune destroyed windows before stepping.
+        // Prune destroyed windows and expired post-commit echo timestamps.
         engine.tracks.retain(|_, track| track.native.is_valid());
-        ACTIVE_ANIM_COUNT.store(engine.tracks.len(), Ordering::Relaxed);
+        engine.recently_finished.retain(|_, finished_at| {
+          now.saturating_duration_since(*finished_at) < ANIM_ECHO_GRACE
+        });
+        ACTIVE_ANIM_COUNT.store(
+          engine.tracks.len() + engine.recently_finished.len(),
+          Ordering::Relaxed,
+        );
 
         if engine.tracks.is_empty()
           && engine.border_glide.is_none()
@@ -522,10 +572,13 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
             interpolate_rect(&track.from, &track.to, factor)
           };
 
-          track.current = next_rect.clone();
-          commit_entries.push((track.native.clone(), next_rect.clone()));
+          let rect_changed = next_rect != track.current;
+          if rect_changed || is_final {
+            track.current = next_rect.clone();
+            commit_entries.push((track.native.clone(), next_rect.clone()));
+          }
 
-          if follower_target == Some(id) {
+          if follower_target == Some(id) && (rect_changed || is_final) {
             follower_rect_and_final = Some((next_rect, is_final));
           }
 
@@ -668,8 +721,12 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
 
         for id in &finished_ids {
           engine.tracks.remove(id);
+          engine.recently_finished.insert(*id, now);
         }
-        ACTIVE_ANIM_COUNT.store(engine.tracks.len(), Ordering::Relaxed);
+        ACTIVE_ANIM_COUNT.store(
+          engine.tracks.len() + engine.recently_finished.len(),
+          Ordering::Relaxed,
+        );
       }
 
       if !commit_entries.is_empty() {
@@ -724,19 +781,19 @@ pub(crate) fn evaluate_easing(t: f32, easing: AnimationEasing) -> f32 {
     AnimationEasing::EaseOutCubic => 1.0 - (1.0 - t).powi(3),
     AnimationEasing::EaseOutExpo => 1.0 - 2.0_f32.powf(-10.0 * t),
     AnimationEasing::Spring => {
-      // Analytical lightly-damped harmonic oscillator (`zeta = 0.78`,
-      // `omega = 13.5`): zero initial velocity (zero start jerk), silky
-      // high-refresh deceleration with subtle ~2% settle, normalized to
-      // land at exact 1.0 when `t == 1.0`.
-      const ZETA: f32 = 0.78;
-      const OMEGA: f32 = 13.5;
+      // Analytical lightly-damped harmonic oscillator (`zeta = 0.72`,
+      // `omega = 9.0`): zero initial velocity (zero start jerk), subtle
+      // ~3.8% natural overshoot peaking around `t = 0.50`, and active
+      // deceleration through the entire tail instead of flatlining early.
+      const ZETA: f32 = 0.72;
+      const OMEGA: f32 = 9.0;
       let omega_d = OMEGA * (1.0 - ZETA * ZETA).sqrt();
       let coeff = (ZETA * OMEGA) / omega_d;
       let eval = |x: f32| -> f32 {
         let decay = (-ZETA * OMEGA * x).exp();
         1.0 - decay * ((omega_d * x).cos() + coeff * (omega_d * x).sin())
       };
-      (eval(t) / eval(1.0)).clamp(0.0, 1.04)
+      (eval(t) / eval(1.0)).clamp(0.0, 1.05)
     }
   }
 }
@@ -793,6 +850,19 @@ fn is_latest_border_generation(handle: isize, gen: u64) -> bool {
     .unwrap_or_else(std::sync::PoisonError::into_inner);
   guard.get(&handle).copied() == Some(gen)
 }
+
+/// Removes a closed/ignored window handle from the border generation table.
+#[cfg(target_os = "windows")]
+pub(crate) fn forget_window_border_generation(window_id: WindowId) {
+  let mut guard = border_generations()
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  guard.remove(&window_id.0);
+}
+
+/// No-op on non-Windows platforms.
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn forget_window_border_generation(_window_id: WindowId) {}
 
 /// Synchronizes WM state changes (focus, window positions/z-order, cursor
 /// jump, and visual effects) to the underlying OS platform.
@@ -866,8 +936,8 @@ pub fn platform_sync(
       .is_some();
   }
 
-  // Keep the custom layered focus border overlay and eligible `WH_MOUSE_LL`
-  // target HWNDs synchronized whenever focus, effects, or geometry changed.
+  // Keep the custom layered focus border overlay synchronized whenever
+  // focus, effects, or geometry changed.
   #[cfg(target_os = "windows")]
   if did_redraw
     || state.pending_sync.needs_focused_effect_update()
@@ -875,20 +945,32 @@ pub fn platform_sync(
     || state.pending_sync.needs_focus_update()
   {
     sync_border_overlay(active_focused_window.as_ref(), state, config);
-    if did_redraw && config.value.general.mouse_controls.enabled {
-      update_mouse_control_targets(
-        state
-          .windows()
-          .into_iter()
-          .filter(|w| {
-            !matches!(
-              w.state(),
-              WindowState::Minimized | WindowState::Fullscreen(_)
-            ) && !state.hidden_scratchpads.contains(&w.id())
-          })
-          .map(|w| w.native().id()),
-      );
+  }
+
+  // Keep eligible `WH_MOUSE_LL` move & resize target HWNDs fresh on every
+  // platform sync (including floating close/ignore/maximize/scratchpad
+  // transitions that do not trigger a full layout redraw).
+  #[cfg(target_os = "windows")]
+  if config.value.general.mouse_controls.enabled {
+    let mut move_targets = Vec::new();
+    let mut resize_targets = Vec::new();
+    for w in state.windows() {
+      if matches!(
+        w.state(),
+        WindowState::Minimized | WindowState::Fullscreen(_)
+      ) || state.hidden_scratchpads.contains(&w.id())
+      {
+        continue;
+      }
+      let native_id = w.native().id();
+      move_targets.push(native_id);
+      let is_monocle_tiling = w.is_tiling_window()
+        && w.workspace().is_some_and(|ws| ws.is_monocle());
+      if !is_monocle_tiling && w.native().is_resizable().unwrap_or(true) {
+        resize_targets.push(native_id);
+      }
     }
+    update_mouse_control_targets(move_targets, resize_targets);
   }
 
   state.pending_sync.clear();
@@ -1428,7 +1510,10 @@ fn commit_deferred_window_positions(
       engine.tracks.insert(id, track);
     }
 
-    ACTIVE_ANIM_COUNT.store(engine.tracks.len(), Ordering::Relaxed);
+    ACTIVE_ANIM_COUNT.store(
+      engine.tracks.len() + engine.recently_finished.len(),
+      Ordering::Relaxed,
+    );
     ensure_animation_worker_running(&mut engine);
   }
 
@@ -1920,7 +2005,7 @@ fn apply_window_effects(
 }
 
 /// Scales a logical pixel dimension by the monitor DPI scale factor.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 #[allow(
   clippy::cast_possible_truncation,
   clippy::cast_precision_loss,
@@ -1928,6 +2013,14 @@ fn apply_window_effects(
 )]
 fn scale_u32_px(px: u32, scale_factor: f32) -> u32 {
   ((px as f32) * scale_factor).round().max(0.0) as u32
+}
+
+/// Computes the effective DPI-scaled outer glow radius, clamped to
+/// [`MAX_OVERLAY_GLOW_RADIUS_PX`] so overlay geometry matches the
+/// rasterizer's internal clamp on high-DPI monitors.
+#[cfg(any(target_os = "windows", test))]
+fn effective_glow_radius(glow_radius_px: u32, scale_factor: f32) -> u32 {
+  scale_u32_px(glow_radius_px, scale_factor).min(MAX_OVERLAY_GLOW_RADIUS_PX)
 }
 
 /// Scales a signed pixel offset by the monitor DPI scale factor.
@@ -2039,7 +2132,8 @@ fn sync_border_overlay(
   // clipped to monitor bounds with per-edge `edge_insets` so screen-edge
   // borders stay razor-flush instead of shifting inward over content.
   let rect = base_rect.apply_delta(&window.border_delta(), None);
-  let glow_radius = scale_u32_px(border_cfg.glow_radius_px, scale_factor);
+  let glow_radius =
+    effective_glow_radius(border_cfg.glow_radius_px, scale_factor);
   #[allow(clippy::cast_possible_wrap)]
   let total_expand =
     scale_i32_px(border_cfg.offset_px, scale_factor) + glow_radius as i32;
@@ -2145,6 +2239,27 @@ fn sync_border_overlay(
       ));
       (current_rect, frame0_style)
     } else {
+      // Deduplicate in-flight `BorderOverlayGlide` targeting the exact same
+      // window, rect, style, and monitor bounds so OS `WindowFocused` echoes
+      // arriving 5–15 ms after a focus command never restart the glide from
+      // `t = 0`.
+      if engine.border_glide.as_ref().is_some_and(|g| {
+        g.target_id == target_id
+          && g.to_rect == unclipped_overlay_rect
+          && g.to_style.border_color == style.border_color
+          && g.to_style.gradient_color == style.gradient_color
+          && g.to_style.border_width == style.border_width
+          && g.to_style.glow_radius == style.glow_radius
+          && g.to_style.corner_radius == style.corner_radius
+          && g.clip_bounds == clip_bounds
+      }) {
+        drop(engine);
+        state
+          .border_overlay
+          .ensure_z_order(OverlayZOrder::Above(target_id));
+        return;
+      }
+
       let can_glide = glide_enabled
         && engine.last_border_snapshot.as_ref().is_some_and(
           |(prev_rect, prev_style, prev_bounds)| {
@@ -2470,5 +2585,41 @@ mod tests {
         a: 255
       }
     );
+  }
+
+  #[test]
+  fn spring_easing_has_smooth_overshoot_and_active_deceleration_tail() {
+    let peak = evaluate_easing(0.50, AnimationEasing::Spring);
+    let tail = evaluate_easing(0.80, AnimationEasing::Spring);
+    let end = evaluate_easing(1.0, AnimationEasing::Spring);
+
+    // Smooth ~3-4% overshoot near midpoint, actively decelerating across
+    // the second half (not flatlined at 1.0 by t=0.60), landing on 1.0.
+    assert!(peak > 1.02 && peak <= 1.05, "unexpected spring peak: {peak}");
+    assert!(
+      (tail - end).abs() > 0.002,
+      "spring tail should still be settling at t=0.80 (got {tail})"
+    );
+    assert!((end - 1.0).abs() < 1e-6);
+  }
+
+  #[test]
+  fn effective_glow_radius_clamps_high_dpi_to_rasterizer_limit() {
+    // 12px at 150% DPI -> 18px (below 64px clamp).
+    assert_eq!(effective_glow_radius(12, 1.5), 18);
+    // 40px at 200% DPI -> 80px clamped strictly to 64px to match
+    // `rasterize_overlay_bgra`'s internal clamp.
+    assert_eq!(effective_glow_radius(40, 2.0), MAX_OVERLAY_GLOW_RADIUS_PX);
+    // 0px stays 0px regardless of DPI.
+    assert_eq!(effective_glow_radius(0, 2.5), 0);
+  }
+
+  #[test]
+  fn interpolate_rect_enforces_positive_dimensions_even_on_overshoot() {
+    let from = Rect::from_xy(0, 0, 500, 400);
+    let to = Rect::from_xy(495, 395, 5, 5);
+    let overshot = interpolate_rect(&from, &to, 1.04);
+    assert!(overshot.width() >= 1);
+    assert!(overshot.height() >= 1);
   }
 }

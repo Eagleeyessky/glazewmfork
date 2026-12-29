@@ -6,7 +6,7 @@ use crate::{
   commands::{
     container::{
       enforce_master_ratio, flatten_child_split_containers,
-      flatten_split_container, move_container_within_tree,
+      flatten_split_container, move_container_within_tree, promote_master,
       resize_tiling_container, set_focused_descendant,
       wrap_in_split_container,
     },
@@ -171,6 +171,22 @@ fn move_tiling_window(
     // Otherwise, move the container into the given ancestor. This could
     // simply be the container's direct parent.
     Some(target_ancestor) => {
+      // In 3+ window `MasterStack`, moving a stack window toward the
+      // master slot (`Left` in landscape / `Up` in portrait) promotes it
+      // into the master slot instead of inserting at index 1 and getting
+      // re-wrapped right back into the stack.
+      let is_promoting_to_master = active_layout
+        == TilingLayout::MasterStack
+        && target_ancestor.id() == workspace.id()
+        && matches!(
+          (workspace.tiling_direction(), direction),
+          (TilingDirection::Horizontal, Direction::Left)
+            | (TilingDirection::Vertical, Direction::Up)
+        );
+      if is_promoting_to_master {
+        return promote_master(&window_to_move.into(), state, config);
+      }
+
       let res = insert_into_ancestor(
         &window_to_move,
         &target_ancestor,

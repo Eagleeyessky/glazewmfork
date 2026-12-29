@@ -138,6 +138,11 @@ pub fn toggle_scratchpad(
   };
 
   state.scratchpads.insert(name.to_string(), window.id());
+  // Claiming a sticky window as a scratchpad unpins it so workspace
+  // switches do not keep relocating a tucked-away scratchpad.
+  if state.sticky_windows.remove(&window.id()) {
+    window.set_is_sticky(false);
+  }
 
   let focused_workspace = state
     .focused_container()
@@ -356,16 +361,31 @@ fn find_scratchpad_config<'a>(
     .find(|cfg| cfg.name == name)
 }
 
-/// Finds an existing managed window matching a `ScratchpadConfig`'s criteria.
+/// Finds an existing managed window matching a `ScratchpadConfig`'s
+/// criteria, skipping windows already bound to another scratchpad.
 fn find_matching_window(
   cfg: &ScratchpadConfig,
   state: &WmState,
+) -> Option<WindowContainer> {
+  let claimed_ids: std::collections::HashSet<uuid::Uuid> =
+    state.scratchpads.values().copied().collect();
+  find_unclaimed_matching_window(state.windows(), &claimed_ids, cfg)
+}
+
+fn find_unclaimed_matching_window(
+  windows: impl IntoIterator<Item = WindowContainer>,
+  claimed_ids: &std::collections::HashSet<uuid::Uuid>,
+  cfg: &ScratchpadConfig,
 ) -> Option<WindowContainer> {
   if cfg.match_window.is_empty() {
     return None;
   }
 
-  state.windows().into_iter().find(|window| {
+  windows.into_iter().find(|window| {
+    if claimed_ids.contains(&window.id()) {
+      return false;
+    }
+
     let props = window.native_properties();
     cfg.match_window.iter().any(|m| {
       let proc_ok = m
@@ -392,4 +412,65 @@ fn find_matching_window(
       proc_ok && title_ok && class_ok
     })
   })
+}
+
+#[cfg(test)]
+mod tests {
+  use std::collections::HashSet;
+
+  use wm_common::{MatchType, WindowMatchConfig};
+
+  use super::*;
+  use crate::models::TilingWindow;
+
+  fn term_cfg(name: &str) -> ScratchpadConfig {
+    ScratchpadConfig {
+      name: name.to_string(),
+      command: None,
+      match_window: vec![WindowMatchConfig {
+        window_process: Some(MatchType::Equals {
+          equals: "wezterm-gui".to_string(),
+        }),
+        window_title: None,
+        window_class: None,
+      }],
+      width: None,
+      height: None,
+      centered: true,
+      shown_on_top: true,
+    }
+  }
+
+  #[test]
+  fn find_unclaimed_matching_window_never_steals_already_claimed_scratchpad()
+  {
+    let w1: WindowContainer = TilingWindow::mock()
+      .process_name("wezterm-gui".to_string())
+      .title("scratch-1".to_string())
+      .call()
+      .into();
+    let w2: WindowContainer = TilingWindow::mock()
+      .process_name("wezterm-gui".to_string())
+      .title("scratch-2".to_string())
+      .call()
+      .into();
+
+    let cfg = term_cfg("term2");
+    let mut claimed = HashSet::new();
+    claimed.insert(w1.id());
+
+    // `w1` is already claimed by another scratchpad -> must pick `w2`.
+    let found = find_unclaimed_matching_window(
+      vec![w1.clone(), w2.clone()],
+      &claimed,
+      &cfg,
+    );
+    assert_eq!(found.map(|w| w.id()), Some(w2.id()));
+
+    // When both are claimed, returns `None` rather than stealing.
+    claimed.insert(w2.id());
+    assert!(
+      find_unclaimed_matching_window(vec![w1, w2], &claimed, &cfg).is_none()
+    );
+  }
 }

@@ -180,9 +180,6 @@ pub fn handle_mouse_control(
 ) -> anyhow::Result<()> {
   #[cfg(target_os = "windows")]
   {
-    const MIN_RESIZE_WIDTH: i32 = 150;
-    const MIN_RESIZE_HEIGHT: i32 = 100;
-
     match event {
       MouseControlEvent::MoveStart { position }
       | MouseControlEvent::ResizeStart { position }
@@ -198,79 +195,100 @@ pub fn handle_mouse_control(
         start_active_mouse_control(position, true, state, config)?;
       }
       MouseControlEvent::DragMove { position } => {
-        let Some(active) = state.active_mouse_control.clone() else {
-          return Ok(());
-        };
-
-        let Some(window) = state
-          .container_by_id(active.window_id)
-          .and_then(|c| c.as_window_container().ok())
-        else {
-          state.active_mouse_control = None;
-          clear_drag_preview_animation();
-          state.drag_preview_overlay.hide();
-          return Ok(());
-        };
-
-        let dx = position.x - active.start_cursor.x;
-        let dy = position.y - active.start_cursor.y;
-
-        let (new_visible_rect, flags) = match active.mode {
-          MouseControlMode::Move => (
-            Rect {
-              left: active.start_frame.left + dx,
-              top: active.start_frame.top + dy,
-              right: active.start_frame.right + dx,
-              bottom: active.start_frame.bottom + dy,
-            },
-            SWP_NOACTIVATE
-              | SWP_NOSIZE
-              | SWP_NOZORDER
-              | SWP_NOOWNERZORDER
-              | SWP_ASYNCWINDOWPOS,
-          ),
-          MouseControlMode::Resize(edge) => (
-            compute_resized_rect(
-              &active.start_frame,
-              edge,
-              dx,
-              dy,
-              MIN_RESIZE_WIDTH,
-              MIN_RESIZE_HEIGHT,
-            ),
-            SWP_NOACTIVATE
-              | SWP_NOZORDER
-              | SWP_NOOWNERZORDER
-              | SWP_ASYNCWINDOWPOS,
-          ),
-        };
-
-        let win32_rect =
-          new_visible_rect.apply_delta(&active.total_border_delta, None);
-        let _ = window.native().set_window_pos(
-          &WindowZOrder::Normal,
-          &win32_rect,
-          flags,
-        );
-
-        window.update_native_properties(|properties| {
-          properties.frame = new_visible_rect.clone();
-        });
-
-        if matches!(active.mode, MouseControlMode::Move) {
-          update_drag_state(
-            &window,
-            &new_visible_rect,
-            Some(&position),
-            state,
-            config,
-          )?;
-        }
+        apply_mouse_control_move(&position, state, config)?;
       }
-      MouseControlEvent::DragEnd => {
+      MouseControlEvent::DragEnd { position } => {
+        if let Some(pos) = position {
+          if state.active_mouse_control.is_some() {
+            apply_mouse_control_move(&pos, state, config)?;
+          }
+        }
         finish_active_mouse_control(state, config)?;
       }
     }
+  }
+
+  Ok(())
+}
+
+/// Applies a cursor position update to an active modifier + mouse move or
+/// resize session.
+#[cfg(target_os = "windows")]
+fn apply_mouse_control_move(
+  position: &Point,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<()> {
+  const MIN_RESIZE_WIDTH: i32 = 150;
+  const MIN_RESIZE_HEIGHT: i32 = 100;
+
+  let Some(active) = state.active_mouse_control.clone() else {
+    return Ok(());
+  };
+
+  let Some(window) = state
+    .container_by_id(active.window_id)
+    .and_then(|c| c.as_window_container().ok())
+  else {
+    state.active_mouse_control = None;
+    clear_drag_preview_animation();
+    state.drag_preview_overlay.hide();
+    return Ok(());
+  };
+
+  let dx = position.x - active.start_cursor.x;
+  let dy = position.y - active.start_cursor.y;
+
+  let (new_visible_rect, flags) = match active.mode {
+    MouseControlMode::Move => (
+      Rect {
+        left: active.start_frame.left + dx,
+        top: active.start_frame.top + dy,
+        right: active.start_frame.right + dx,
+        bottom: active.start_frame.bottom + dy,
+      },
+      SWP_NOACTIVATE
+        | SWP_NOSIZE
+        | SWP_NOZORDER
+        | SWP_NOOWNERZORDER
+        | SWP_ASYNCWINDOWPOS,
+    ),
+    MouseControlMode::Resize(edge) => (
+      compute_resized_rect(
+        &active.start_frame,
+        edge,
+        dx,
+        dy,
+        MIN_RESIZE_WIDTH,
+        MIN_RESIZE_HEIGHT,
+      ),
+      SWP_NOACTIVATE
+        | SWP_NOZORDER
+        | SWP_NOOWNERZORDER
+        | SWP_ASYNCWINDOWPOS,
+    ),
+  };
+
+  let win32_rect =
+    new_visible_rect.apply_delta(&active.total_border_delta, None);
+  let _ = window.native().set_window_pos(
+    &WindowZOrder::Normal,
+    &win32_rect,
+    flags,
+  );
+
+  window.update_native_properties(|properties| {
+    properties.frame = new_visible_rect.clone();
+  });
+
+  if matches!(active.mode, MouseControlMode::Move) {
+    update_drag_state(
+      &window,
+      &new_visible_rect,
+      Some(position),
+      state,
+      config,
+    )?;
   }
 
   Ok(())
@@ -326,6 +344,7 @@ fn start_active_mouse_control(
   if state
     .focused_container()
     .is_none_or(|c| c.id() != window.id())
+    || !state.is_focus_synced
   {
     set_focused_descendant(&window.as_container(), None);
     let _ = window.native().focus();

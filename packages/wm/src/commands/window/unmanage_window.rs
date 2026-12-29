@@ -7,7 +7,10 @@ use crate::{
       detach_container, flatten_child_split_containers,
       set_focused_descendant,
     },
-    general::{cancel_window_animation, clear_drag_preview_animation},
+    general::{
+      cancel_window_animation, clear_drag_preview_animation,
+      forget_window_border_generation,
+    },
     workspace::repair_master_stack_after_removal,
   },
   models::WindowContainer,
@@ -45,6 +48,7 @@ pub fn unmanage_window(
     state.drag_preview_overlay.hide();
   }
   cancel_window_animation(native_id);
+  forget_window_border_generation(native_id);
   wm_platform::forget_window_handle(native_id);
   if state
     .prev_effects_window
@@ -59,6 +63,7 @@ pub fn unmanage_window(
   state.title_bar_hidden_windows.remove(&native_id);
   state.hidden_scratchpads.remove(&window_id);
   state.sticky_windows.remove(&window_id);
+  state.pending_manage_rule_windows.remove(&window_id);
   state.scratchpads.retain(|_, id| *id != window_id);
 
   detach_container(window.clone().into())?;

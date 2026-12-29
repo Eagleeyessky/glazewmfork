@@ -286,13 +286,16 @@ pub(crate) fn rasterize_overlay_bgra(
       let pw = (prev_w as usize).min(stride);
       let ph = (prev_h as usize).min(cap_rows);
       if pw > 0 && ph > 0 {
-        let m = margin.min(pw / 2).min(ph / 2);
-        if m * 2 >= pw || m * 2 >= ph {
+        // Check against the unclamped `margin` so odd dimensions (e.g.
+        // `101x101` with `margin = 64`) clear the center row/column too.
+        if margin.saturating_mul(2) >= pw || margin.saturating_mul(2) >= ph
+        {
           for y in 0..ph {
             let row = y * stride * 4;
             pixels[row..row + pw * 4].fill(0);
           }
         } else {
+          let m = margin;
           for y in 0..m {
             let row = y * stride * 4;
             pixels[row..row + pw * 4].fill(0);
@@ -820,6 +823,56 @@ mod tests {
 
     for px in buf10.chunks_exact(4).chain(buf_clipped.chunks_exact(4)) {
       assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
+    }
+  }
+
+  #[test]
+  fn hollow_ring_clear_handles_odd_dimensions_without_ghost_stripe() {
+    let style = OverlayStyle {
+      fill_color: None,
+      border_color: Color {
+        r: 137,
+        g: 180,
+        b: 250,
+        a: 255,
+      },
+      gradient_color: None,
+      gradient_angle_deg: 0.0,
+      border_width: 3,
+      corner_radius: 4,
+      glow_radius: 0,
+      glow_intensity: 0.0,
+      edge_insets: None,
+      inner_highlight: false,
+    };
+
+    // Simulate a reused 128-stride DIB containing stale pixels across an
+    // odd 101x101 previous frame whose margin (64) exceeds half its size.
+    let stride = 128u32;
+    let mut buf = vec![0xFFu8; (stride * 128 * 4) as usize];
+    rasterize_overlay_bgra(
+      96,
+      96,
+      stride,
+      &style,
+      &mut buf,
+      ClearRegion::HollowRing {
+        prev_w: 101,
+        prev_h: 101,
+        margin: 64,
+      },
+    );
+
+    // The exact odd center pixel (50, 50) of the 101x101 previous frame
+    // MUST be cleared to transparent (0), not left as a 1px ghost stripe.
+    let odd_center = (50 * stride as usize + 50) * 4;
+    assert_eq!(buf[odd_center + 3], 0);
+    // And the entire interior of the new 96x96 hollow frame must be clear.
+    for y in 10..86 {
+      for x in 10..86 {
+        let idx = (y * stride as usize + x) * 4;
+        assert_eq!(buf[idx + 3], 0, "stale pixel at ({x}, {y})");
+      }
     }
   }
 }

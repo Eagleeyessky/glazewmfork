@@ -148,6 +148,50 @@ pub trait CommonGetters {
     }
   }
 
+  /// Zero-allocation DFS lookup for the highest-priority focused leaf
+  /// descendant that is NOT filtered out by `should_skip`.
+  ///
+  /// When a `Workspace` has children in `child_focus_order` but *every*
+  /// child is skipped (e.g. sole hidden scratchpad or sole minimized
+  /// window), returns the `Workspace` itself so focus resets cleanly to
+  /// the desktop rather than resurrecting a hidden scratchpad.
+  fn first_focused_descendant_skipping(
+    &self,
+    should_skip: &dyn Fn(&Container) -> bool,
+  ) -> Option<Container> {
+    fn dfs(
+      node: &Container,
+      root_id: Uuid,
+      should_skip: &dyn Fn(&Container) -> bool,
+    ) -> Option<Container> {
+      if node.id() != root_id && should_skip(node) {
+        return None;
+      }
+
+      if !node.has_children() {
+        return (node.id() != root_id).then(|| node.clone());
+      }
+
+      let order = node.borrow_child_focus_order();
+      let children = node.borrow_children();
+      for child_id in order.iter() {
+        if let Some(child) = children.iter().find(|c| c.id() == *child_id) {
+          if let Some(found) = dfs(child, root_id, should_skip) {
+            return Some(found);
+          }
+        }
+      }
+
+      if node.id() != root_id && node.is_workspace() {
+        return Some(node.clone());
+      }
+
+      None
+    }
+
+    dfs(&self.as_container(), self.id(), should_skip)
+  }
+
   /// Zero-allocation DFS lookup for a container (including `self`) by
   /// `Uuid`.
   fn find_descendant_by_id(&self, target_id: Uuid) -> Option<Container> {
@@ -511,5 +555,95 @@ mod tests {
     assert_eq!(ws.first_focused_descendant().map(|c| c.id()), Some(f1.id()));
     assert_eq!(ws.find_descendant_by_id(w1.id()).map(|c| c.id()), Some(w1.id()));
     assert!(!ws.has_multiple_tiling_windows());
+  }
+
+  #[test]
+  fn first_focused_descendant_skipping_returns_workspace_for_sole_hidden_scratchpad()
+  {
+    let scratch = NonTilingWindow::mock().title("term".to_string()).call();
+    let ws = Workspace::mock()
+      .non_tiling_windows(vec![scratch.clone()])
+      .call();
+    let monitor = Monitor::mock().workspaces(vec![ws.clone()]).call();
+
+    let hidden_id = scratch.id();
+    let focused = monitor
+      .first_focused_descendant_skipping(&|c| c.id() == hidden_id);
+
+    // Must resolve to the workspace itself — NOT the hidden scratchpad!
+    assert_eq!(focused.map(|c| c.id()), Some(ws.id()));
+  }
+
+  #[test]
+  fn first_focused_descendant_skipping_skips_hidden_scratchpad_to_visible_sibling()
+  {
+    let visible = TilingWindow::mock().title("editor".to_string()).call();
+    let scratch = NonTilingWindow::mock().title("term".to_string()).call();
+    let ws = Workspace::mock()
+      .tiling_containers(vec![visible.clone().into()])
+      .non_tiling_windows(vec![scratch.clone()])
+      .call();
+    let monitor = Monitor::mock().workspaces(vec![ws.clone()]).call();
+
+    // Put the hidden scratchpad first in focus order.
+    {
+      let mut order = ws.borrow_child_focus_order_mut();
+      order.clear();
+      order.push_back(scratch.id());
+      order.push_back(visible.id());
+    }
+
+    let hidden_id = scratch.id();
+    let focused = monitor
+      .first_focused_descendant_skipping(&|c| c.id() == hidden_id);
+    assert_eq!(focused.map(|c| c.id()), Some(visible.id()));
+  }
+
+  #[test]
+  fn first_focused_descendant_skipping_returns_workspace_for_sole_minimized_window()
+  {
+    use crate::traits::WindowGetters;
+
+    let min_win = NonTilingWindow::mock()
+      .state(wm_common::WindowState::Minimized)
+      .call();
+    let ws = Workspace::mock()
+      .non_tiling_windows(vec![min_win])
+      .call();
+    let monitor = Monitor::mock().workspaces(vec![ws.clone()]).call();
+
+    let focused = monitor.first_focused_descendant_skipping(&|c| {
+      c.as_window_container()
+        .is_ok_and(|w| w.state() == wm_common::WindowState::Minimized)
+    });
+    assert_eq!(focused.map(|c| c.id()), Some(ws.id()));
+  }
+
+  #[test]
+  fn first_focused_descendant_skipping_descends_into_nested_splits() {
+    use crate::models::{RootContainer, SplitContainer};
+
+    let w1 = TilingWindow::mock().call();
+    let w2 = TilingWindow::mock().call();
+    let split = SplitContainer::mock()
+      .tiling_containers(vec![w1.clone().into(), w2.clone().into()])
+      .call();
+    let ws = Workspace::mock()
+      .tiling_containers(vec![split.into()])
+      .call();
+    let monitor = Monitor::mock().workspaces(vec![ws]).call();
+    let root = RootContainer::new();
+    crate::commands::container::attach_container(
+      &monitor.into(),
+      &root.clone().into(),
+      None,
+    )
+    .unwrap();
+
+    // Skipping `w1` cleanly resolves to sibling `w2` inside the split.
+    let skip_id = w1.id();
+    let focused =
+      root.first_focused_descendant_skipping(&|c| c.id() == skip_id);
+    assert_eq!(focused.map(|c| c.id()), Some(w2.id()));
   }
 }
