@@ -15,6 +15,7 @@ mod native_window;
 mod overlay_window;
 mod platform_event;
 mod platform_impl;
+mod tab_bar_overlay;
 mod thread_bound;
 mod window_listener;
 
@@ -29,6 +30,7 @@ pub use mouse_listener::*;
 pub use native_window::*;
 pub use overlay_window::*;
 pub use platform_event::*;
+pub use tab_bar_overlay::*;
 pub use thread_bound::*;
 pub use window_listener::*;
 

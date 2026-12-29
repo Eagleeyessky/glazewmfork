@@ -442,7 +442,7 @@ pub(crate) fn layout_insertion_target(
         Ok((workspace.clone().into(), workspace.child_count()))
       }
     }
-    TilingLayout::Manual | TilingLayout::Monocle => {
+    TilingLayout::Manual | TilingLayout::Monocle | TilingLayout::Tabbed => {
       let sibling = focused_container
         .filter(|c| c.is_tiling_window())
         .cloned()

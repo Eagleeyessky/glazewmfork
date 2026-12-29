@@ -22,7 +22,7 @@ use crate::{
   wm_state::WmState,
 };
 
-#[allow(clippy::needless_pass_by_value)]
+#[allow(clippy::needless_pass_by_value, clippy::too_many_lines)]
 pub fn ignore_window(
   window: WindowContainer,
   state: &mut WmState,
@@ -70,6 +70,9 @@ pub fn ignore_window(
   }
   cancel_window_animation(native_id);
   forget_window_border_generation(native_id);
+  if let Some(overlay) = state.unfocused_border_overlays.remove(&native_id) {
+    overlay.hide();
+  }
   wm_platform::forget_window_handle(native_id);
   if state
     .prev_effects_window

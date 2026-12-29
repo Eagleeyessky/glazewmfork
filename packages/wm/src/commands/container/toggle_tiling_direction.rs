@@ -17,6 +17,7 @@ const fn is_managed_direction_layout(layout: TilingLayout) -> bool {
   matches!(
     layout,
     TilingLayout::Monocle
+      | TilingLayout::Tabbed
       | TilingLayout::Columns
       | TilingLayout::MasterStack
   )
@@ -133,6 +134,7 @@ mod tests {
   #[test]
   fn managed_layouts_block_manual_tiling_direction_toggle() {
     assert!(is_managed_direction_layout(TilingLayout::Monocle));
+    assert!(is_managed_direction_layout(TilingLayout::Tabbed));
     assert!(is_managed_direction_layout(TilingLayout::Columns));
     assert!(is_managed_direction_layout(TilingLayout::MasterStack));
     assert!(!is_managed_direction_layout(TilingLayout::Manual));

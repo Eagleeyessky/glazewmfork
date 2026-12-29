@@ -382,7 +382,17 @@ pub fn handle_window_moved_or_resized(
           )?;
         }
       }
-      _ => {}
+      WindowState::Tiling => {
+        // Re-sync frame-tracked custom overlay borders when an app
+        // self-adjusts its frame (e.g. enforcing minimum size constraints).
+        #[cfg(target_os = "windows")]
+        if config.value.window_effects.focused_window.border.use_overlay
+          || config.value.window_effects.other_windows.border.use_overlay
+        {
+          state.pending_sync.queue_focused_effect_update();
+        }
+      }
+      WindowState::Minimized => {}
     }
   }
 
@@ -621,6 +631,7 @@ pub(crate) fn update_drag_state(
           current_window.native().id(),
           animate,
           config.value.animations.max_fps,
+          config.value.animations.easing,
         );
       } else {
         clear_drag_preview_animation();

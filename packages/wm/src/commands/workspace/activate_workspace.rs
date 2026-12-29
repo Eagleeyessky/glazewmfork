@@ -78,6 +78,8 @@ pub fn activate_workspace(
   workspace.set_default_layout(config.value.window_behavior.layout);
   workspace
     .set_default_master_ratio(config.value.window_behavior.master_ratio);
+  let tb = &config.value.window_effects.tab_bar;
+  workspace.set_tab_bar_metrics(tb.enabled, tb.height_px, tb.gap_px);
 
   // Attach the created workspace to the specified monitor.
   attach_container(

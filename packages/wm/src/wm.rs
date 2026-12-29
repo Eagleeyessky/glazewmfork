@@ -34,7 +34,7 @@ use crate::{
     workspace::{
       adjust_master_ratio, cycle_workspace_layout, focus_workspace,
       move_workspace_in_direction, set_workspace_layout, toggle_monocle,
-      update_workspace_config, workspace_of,
+      toggle_tabbed, update_workspace_config, workspace_of,
     },
   },
   events::{
@@ -799,6 +799,10 @@ impl WindowManager {
       InvokeCommand::ToggleMonocle => {
         let workspace = workspace_of(&subject_container)?;
         toggle_monocle(&workspace, state, config)
+      }
+      InvokeCommand::ToggleTabbed => {
+        let workspace = workspace_of(&subject_container)?;
+        toggle_tabbed(&workspace, state, config)
       }
       InvokeCommand::ToggleSticky => {
         toggle_sticky(&subject_container, state, config)

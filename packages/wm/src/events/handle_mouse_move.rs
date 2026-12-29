@@ -328,10 +328,10 @@ fn start_active_mouse_control(
     if !window.native().is_resizable().unwrap_or(true) {
       return Ok(());
     }
-    // Do not resize tiling windows inside a Monocle workspace, where
-    // hidden splits would be distorted invisibly.
+    // Do not resize tiling windows inside a Monocle or Tabbed workspace,
+    // where hidden splits would be distorted invisibly.
     if window.is_tiling_window()
-      && window.workspace().is_some_and(|ws| ws.is_monocle())
+      && window.workspace().is_some_and(|ws| ws.is_monocle_or_tabbed())
     {
       return Ok(());
     }

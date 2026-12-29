@@ -38,6 +38,10 @@ struct WorkspaceInner {
   active_layout: Option<TilingLayout>,
   active_master_ratio: Option<f32>,
   prev_layout_before_monocle: Option<TilingLayout>,
+  prev_layout_before_tabbed: Option<TilingLayout>,
+  tab_bar_enabled: bool,
+  tab_bar_height_px: u32,
+  tab_bar_gap_px: u32,
 }
 
 impl Workspace {
@@ -59,6 +63,10 @@ impl Workspace {
       active_layout: None,
       active_master_ratio: None,
       prev_layout_before_monocle: None,
+      prev_layout_before_tabbed: None,
+      tab_bar_enabled: true,
+      tab_bar_height_px: 30,
+      tab_bar_gap_px: 4,
     };
 
     Self(Rc::new(RefCell::new(workspace)))
@@ -180,6 +188,112 @@ impl Workspace {
     self.effective_layout_with_default() == TilingLayout::Monocle
   }
 
+  /// Whether this workspace is currently displaying in `Tabbed` mode.
+  #[must_use]
+  pub fn is_tabbed(&self) -> bool {
+    self.effective_layout_with_default() == TilingLayout::Tabbed
+  }
+
+  /// Whether this workspace uses a full-pane stacked layout (`Monocle` or
+  /// `Tabbed`) where tiling windows share the workspace canvas.
+  #[must_use]
+  pub fn is_monocle_or_tabbed(&self) -> bool {
+    matches!(
+      self.effective_layout_with_default(),
+      TilingLayout::Monocle | TilingLayout::Tabbed
+    )
+  }
+
+  /// Mirrors the configured tab bar geometry metrics so `to_rect()` can
+  /// reserve the top tab bar strip cleanly without requiring `&UserConfig`.
+  pub fn set_tab_bar_metrics(
+    &self,
+    enabled: bool,
+    height_px: u32,
+    gap_px: u32,
+  ) {
+    let mut inner = self.0.borrow_mut();
+    inner.tab_bar_enabled = enabled;
+    inner.tab_bar_height_px = height_px;
+    inner.tab_bar_gap_px = gap_px;
+  }
+
+  /// Returns the DPI-scaled tab bar height in physical pixels (or `0` when
+  /// the tab bar is disabled).
+  #[must_use]
+  #[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+  )]
+  pub fn scaled_tab_bar_height(&self) -> i32 {
+    let (enabled, height_px) = {
+      let inner = self.0.borrow();
+      (inner.tab_bar_enabled, inner.tab_bar_height_px)
+    };
+    if !enabled || height_px == 0 {
+      return 0;
+    }
+    let scale = self.monitor().map_or(1.0, |m| m.scale_factor());
+    ((height_px as f32) * scale).round().max(1.0) as i32
+  }
+
+  /// Returns the DPI-scaled gap between the tab bar and tiled content.
+  #[must_use]
+  #[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+  )]
+  pub fn scaled_tab_bar_gap(&self) -> i32 {
+    let (enabled, gap_px) = {
+      let inner = self.0.borrow();
+      (inner.tab_bar_enabled, inner.tab_bar_gap_px)
+    };
+    if !enabled || gap_px == 0 {
+      return 0;
+    }
+    let scale = self.monitor().map_or(1.0, |m| m.scale_factor());
+    ((gap_px as f32) * scale).round().max(0.0) as i32
+  }
+
+  /// Computes the screen rect occupied by the native tab bar when this
+  /// workspace is in `Tabbed` layout and the tab bar is enabled.
+  pub fn tab_bar_rect(&self) -> anyhow::Result<Option<Rect>> {
+    if !self.is_tabbed() {
+      return Ok(None);
+    }
+    let h = self.scaled_tab_bar_height();
+    if h <= 0 {
+      return Ok(None);
+    }
+    let ws = self.to_rect()?;
+    Ok(Some(Rect {
+      left: ws.left,
+      top: ws.top,
+      right: ws.right,
+      bottom: (ws.top + h).min(ws.bottom),
+    }))
+  }
+
+  /// Computes the tiling window content rect in `Tabbed` layout (workspace
+  /// rect inset at the top by the tab bar height + gap).
+  pub fn tabbed_content_rect(&self) -> anyhow::Result<Rect> {
+    let ws = self.to_rect()?;
+    let h = self.scaled_tab_bar_height();
+    if h <= 0 {
+      return Ok(ws);
+    }
+    let gap = self.scaled_tab_bar_gap();
+    let top = (ws.top + h + gap).min(ws.bottom - 1);
+    Ok(Rect {
+      left: ws.left,
+      top,
+      right: ws.right,
+      bottom: ws.bottom,
+    })
+  }
+
   /// Gets the saved layout from before `toggle-monocle` was activated.
   #[must_use]
   pub fn prev_layout_before_monocle(&self) -> Option<TilingLayout> {
@@ -192,6 +306,20 @@ impl Workspace {
     layout: Option<TilingLayout>,
   ) {
     self.0.borrow_mut().prev_layout_before_monocle = layout;
+  }
+
+  /// Gets the saved layout from before `toggle-tabbed` was activated.
+  #[must_use]
+  pub fn prev_layout_before_tabbed(&self) -> Option<TilingLayout> {
+    self.0.borrow().prev_layout_before_tabbed
+  }
+
+  /// Stores the layout to restore when exiting `toggle-tabbed`.
+  pub fn set_prev_layout_before_tabbed(
+    &self,
+    layout: Option<TilingLayout>,
+  ) {
+    self.0.borrow_mut().prev_layout_before_tabbed = layout;
   }
 
   /// Sets a runtime master ratio override (`0.1..=0.9`) on this workspace.
@@ -401,5 +529,38 @@ mod tests {
     });
 
     assert_eq!(ws.outer_gaps(), outer);
+  }
+
+  #[test]
+  fn tab_bar_metrics_scale_with_monitor_dpi_and_disable_cleanly() {
+    let ws = Workspace::mock().call();
+    let _monitor = Monitor::mock()
+      .bounds(Rect::from_xy(0, 0, 2560, 1440))
+      .working_area(Rect::from_xy(0, 0, 2560, 1440))
+      .scale_factor(1.5)
+      .workspaces(vec![ws.clone()])
+      .call();
+
+    ws.set_active_layout(TilingLayout::Tabbed);
+    ws.set_tab_bar_metrics(true, 30, 4);
+
+    assert_eq!(ws.scaled_tab_bar_height(), 45);
+    assert_eq!(ws.scaled_tab_bar_gap(), 6);
+    assert_eq!(
+      ws.tab_bar_rect().unwrap(),
+      Some(Rect::from_xy(0, 0, 2560, 45))
+    );
+    assert_eq!(
+      ws.tabbed_content_rect().unwrap(),
+      Rect::from_xy(0, 51, 2560, 1389)
+    );
+
+    // Disabling tab bar gives 100% height back to tiled content.
+    ws.set_tab_bar_metrics(false, 30, 4);
+    assert_eq!(ws.tab_bar_rect().unwrap(), None);
+    assert_eq!(
+      ws.tabbed_content_rect().unwrap(),
+      Rect::from_xy(0, 0, 2560, 1440)
+    );
   }
 }

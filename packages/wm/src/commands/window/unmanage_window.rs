@@ -49,6 +49,9 @@ pub fn unmanage_window(
   }
   cancel_window_animation(native_id);
   forget_window_border_generation(native_id);
+  if let Some(overlay) = state.unfocused_border_overlays.remove(&native_id) {
+    overlay.hide();
+  }
   wm_platform::forget_window_handle(native_id);
   if state
     .prev_effects_window

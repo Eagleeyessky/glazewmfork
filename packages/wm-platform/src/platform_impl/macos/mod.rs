@@ -13,6 +13,7 @@ mod native_window;
 mod notification_center;
 mod overlay_window;
 mod single_instance;
+mod tab_bar_overlay;
 mod window_listener;
 
 pub(crate) use application::*;
@@ -29,4 +30,5 @@ pub(crate) use native_window::*;
 pub(crate) use notification_center::*;
 pub(crate) use overlay_window::*;
 pub(crate) use single_instance::*;
+pub(crate) use tab_bar_overlay::*;
 pub(crate) use window_listener::*;

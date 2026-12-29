@@ -39,6 +39,9 @@ pub fn set_workspace_layout(
   if layout != TilingLayout::Monocle {
     workspace.set_prev_layout_before_monocle(None);
   }
+  if layout != TilingLayout::Tabbed {
+    workspace.set_prev_layout_before_tabbed(None);
+  }
 
   match layout {
     TilingLayout::Columns => {
@@ -51,8 +54,10 @@ pub fn set_workspace_layout(
       reorganize_as_master_stack(workspace, config)?;
       enforce_master_ratio(workspace, config);
     }
-    TilingLayout::Manual | TilingLayout::Dwindle | TilingLayout::Monocle => {
-    }
+    TilingLayout::Manual
+    | TilingLayout::Dwindle
+    | TilingLayout::Tabbed
+    | TilingLayout::Monocle => {}
   }
 
   state
@@ -108,6 +113,35 @@ pub fn toggle_monocle(
   } else {
     workspace.set_prev_layout_before_monocle(Some(current));
     set_workspace_layout(workspace, TilingLayout::Monocle, state, config)
+  }
+}
+
+/// Toggles `TilingLayout::Tabbed` on `workspace`, restoring its previous
+/// layout when toggled back off.
+pub fn toggle_tabbed(
+  workspace: &Workspace,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<()> {
+  let current =
+    workspace.effective_layout(config.value.window_behavior.layout);
+
+  if current == TilingLayout::Tabbed {
+    let restore = workspace
+      .prev_layout_before_tabbed()
+      .filter(|&l| l != TilingLayout::Tabbed)
+      .unwrap_or_else(|| {
+        let global = config.value.window_behavior.layout;
+        if global == TilingLayout::Tabbed {
+          TilingLayout::Manual
+        } else {
+          global
+        }
+      });
+    set_workspace_layout(workspace, restore, state, config)
+  } else {
+    workspace.set_prev_layout_before_tabbed(Some(current));
+    set_workspace_layout(workspace, TilingLayout::Tabbed, state, config)
   }
 }
 
@@ -309,10 +343,10 @@ mod tests {
   }
 
   #[test]
-  fn layout_cycle_visits_all_five_layouts_and_wraps() {
+  fn layout_cycle_visits_all_six_layouts_and_wraps() {
     let mut cur = TilingLayout::Manual;
     let mut seen = vec![cur];
-    for _ in 0..5 {
+    for _ in 0..6 {
       cur = cur.next();
       seen.push(cur);
     }
@@ -323,6 +357,7 @@ mod tests {
         TilingLayout::Dwindle,
         TilingLayout::MasterStack,
         TilingLayout::Columns,
+        TilingLayout::Tabbed,
         TilingLayout::Monocle,
         TilingLayout::Manual,
       ]
@@ -488,5 +523,41 @@ mod tests {
     flatten_all_splits_in_workspace(&ws).unwrap();
     let ids: Vec<_> = ws.tiling_children().map(|c| c.id()).collect();
     assert_eq!(ids, vec![w1.id(), w2.id(), w3.id()]);
+  }
+
+  #[test]
+  fn tabbed_layout_reserves_top_tab_bar_rect_and_preserves_split_sizes() {
+    let w1 = TilingWindow::mock().call();
+    let w2 = TilingWindow::mock().call();
+    let ws = Workspace::mock()
+      .tiling_direction(TilingDirection::Horizontal)
+      .tiling_containers(vec![w1.clone().into(), w2.clone().into()])
+      .call();
+    let _monitor = Monitor::mock()
+      .bounds(Rect::from_xy(0, 0, 1920, 1080))
+      .working_area(Rect::from_xy(0, 0, 1920, 1080))
+      .workspaces(vec![ws.clone()])
+      .call();
+
+    w1.set_tiling_size(0.65);
+    w2.set_tiling_size(0.35);
+    ws.set_tab_bar_metrics(true, 30, 4);
+    ws.set_active_layout(TilingLayout::Tabbed);
+
+    let bar = ws.tab_bar_rect().unwrap().expect("expected tab bar rect");
+    assert_eq!(bar, Rect::from_xy(0, 0, 1920, 30));
+
+    let expected_content = Rect::from_xy(0, 34, 1920, 1046);
+    assert_eq!(w1.to_rect().unwrap(), expected_content);
+    assert_eq!(w2.to_rect().unwrap(), expected_content);
+    // Underlying split proportions stay completely intact.
+    assert!((w1.tiling_size() - 0.65).abs() < 1e-6);
+    assert!((w2.tiling_size() - 0.35).abs() < 1e-6);
+
+    // Exiting Tabbed restores original split geometry immediately.
+    ws.set_active_layout(TilingLayout::Manual);
+    assert_eq!(ws.tab_bar_rect().unwrap(), None);
+    assert!(w1.to_rect().unwrap().width() > w2.to_rect().unwrap().width());
+    assert_eq!(w1.to_rect().unwrap().y(), 0);
   }
 }

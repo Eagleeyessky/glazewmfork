@@ -26,17 +26,19 @@ use wm_common::{
 #[cfg(target_os = "macos")]
 use wm_platform::DispatcherExtMacOs;
 use wm_platform::{
-  Dispatcher, DisplayListener, EventLoop, KeybindingListener,
-  MouseControlModifiers, MouseControlsHook, MouseEventKind, MouseListener,
-  PlatformEvent, SingleInstance, WindowListener,
+  subscribe_tab_bar_clicks, Dispatcher, DisplayListener, EventLoop,
+  KeybindingListener, MouseControlModifiers, MouseControlsHook,
+  MouseEventKind, MouseListener, PlatformEvent, SingleInstance,
+  WindowListener,
 };
 
 use crate::{
-  ipc_server::IpcServer, sys_tray::SystemTray, user_config::UserConfig,
-  wm::WindowManager,
+  config_watcher::ConfigWatcher, ipc_server::IpcServer,
+  sys_tray::SystemTray, user_config::UserConfig, wm::WindowManager,
 };
 
 mod commands;
+mod config_watcher;
 mod events;
 mod ipc_server;
 mod models;
@@ -241,6 +243,18 @@ async fn start_wm(
   cleanup_interval
     .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+  // Automatic debounced config hot-reload watcher (zero directory locks,
+  // atomic-save safe across VS Code / Neovim / Notepad++).
+  let mut config_watcher =
+    ConfigWatcher::new(config.path.clone(), &config.value_str);
+  let mut config_poll_interval =
+    tokio::time::interval(Duration::from_millis(350));
+  config_poll_interval
+    .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+  // Native clickable `Tabbed` workspace tab bar event stream.
+  let mut tab_bar_clicks = subscribe_tab_bar_clicks();
+
   loop {
     let res = tokio::select! {
       _ = signal::ctrl_c() => {
@@ -263,6 +277,33 @@ async fn start_wm(
         tracing::debug!("Received mouse control event: {:?}", event);
         wm.process_event(PlatformEvent::MouseControl(event), &mut config)
       },
+      Some(clicked_native_id) = tab_bar_clicks.recv() => {
+        if wm.state.is_paused {
+          Ok(())
+        } else {
+          use crate::traits::CommonGetters;
+          if let Some(window) = wm
+            .state
+            .root_container
+            .find_window_by_native_id(clicked_native_id)
+          {
+            let ws = window.workspace();
+            crate::commands::container::set_focused_descendant(
+              &window.as_container(),
+              None,
+            );
+            wm.state
+              .pending_sync
+              .queue_focus_change()
+              .queue_focused_effect_update();
+            if let Some(workspace) = ws {
+              wm.state.pending_sync.queue_workspace_to_reorder(workspace);
+            }
+            crate::commands::general::platform_sync(&mut wm.state, &config)?;
+          }
+          Ok(())
+        }
+      },
       Some(event) = window_listener.next_event() => {
         tracing::debug!("Received window event: {:?}", event);
         wm.process_event(PlatformEvent::Window(event), &mut config)
@@ -283,6 +324,31 @@ async fn start_wm(
           if wm.state.pending_sync.has_changes() {
             crate::commands::general::platform_sync(&mut wm.state, &config)?;
           }
+          Ok(())
+        }
+      },
+      _ = config_poll_interval.tick() => {
+        if !wm.state.is_paused && config.value.general.auto_reload_config {
+          if let Some(changed_hash) = config_watcher.poll(std::time::Instant::now()) {
+            tracing::info!("Detected config.yaml change on disk; hot-reloading.");
+            match wm.process_commands(
+              &vec![InvokeCommand::WmReloadConfig],
+              None,
+              &mut config,
+            ) {
+              Ok(_) => {
+                config_watcher.mark_loaded(&config.value_str);
+                Ok(())
+              }
+              Err(err) => {
+                config_watcher.mark_failed(changed_hash);
+                Err(err)
+              }
+            }
+          } else {
+            Ok(())
+          }
+        } else {
           Ok(())
         }
       },
@@ -328,6 +394,7 @@ async fn start_wm(
         }
 
         if matches!(wm_event, WmEvent::UserConfigChanged { .. }) {
+          config_watcher.mark_loaded(&config.value_str);
           let mouse_events = enabled_mouse_events(
             config.value.general.focus_follows_cursor,
           );

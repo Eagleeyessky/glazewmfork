@@ -274,6 +274,9 @@ pub enum InvokeCommand {
   /// Toggles `monocle` mode on the focused workspace, remembering its
   /// previous layout.
   ToggleMonocle,
+  /// Toggles `tabbed` mode on the focused workspace, remembering its
+  /// previous layout.
+  ToggleTabbed,
   /// Pins or unpins the focused window as sticky so it follows across
   /// workspace switches on its monitor.
   ToggleSticky,

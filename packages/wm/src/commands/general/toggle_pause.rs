@@ -35,6 +35,12 @@ pub fn toggle_pause(
     clear_border_overlay_follower();
     clear_drag_preview_animation();
     state.border_overlay.hide();
+    for overlay in state.unfocused_border_overlays.values() {
+      overlay.hide();
+    }
+    for tab_bar in state.tab_bar_overlays.values() {
+      tab_bar.hide();
+    }
     state.drag_preview_overlay.hide();
   } else {
     let pending_ids: Vec<uuid::Uuid> =

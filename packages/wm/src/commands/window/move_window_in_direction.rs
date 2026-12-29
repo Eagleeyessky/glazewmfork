@@ -7,7 +7,7 @@ use crate::{
     container::{
       enforce_master_ratio, flatten_child_split_containers,
       flatten_split_container, move_container_within_tree, promote_master,
-      resize_tiling_container, set_focused_descendant,
+      resize_tiling_container, set_focused_descendant, swap_tiling_windows,
       wrap_in_split_container,
     },
     window::layout_insertion_target,
@@ -69,6 +69,41 @@ fn move_tiling_window(
   // In Monocle layout, never mutate hidden underlying splits; allow moving
   // across monitors cleanly.
   if active_layout == TilingLayout::Monocle {
+    return move_to_workspace_in_direction(
+      &window_to_move.into(),
+      direction,
+      state,
+      config,
+    );
+  }
+
+  // In Tabbed layout, Left/Right reorders the active tab in visual tab
+  // order (falling back to cross-monitor move at boundaries), while
+  // Up/Down crosses monitors cleanly.
+  if active_layout == TilingLayout::Tabbed {
+    if matches!(direction, Direction::Left | Direction::Right) {
+      let tabs: Vec<TilingWindow> = workspace
+        .descendants()
+        .filter_map(|c| c.as_tiling_window().cloned())
+        .collect();
+      if let Some(idx) = tabs.iter().position(|w| w.id() == window_to_move.id())
+      {
+        let swap_idx = match direction {
+          Direction::Left if idx > 0 => Some(idx - 1),
+          Direction::Right if idx + 1 < tabs.len() => Some(idx + 1),
+          _ => None,
+        };
+        if let Some(other_idx) = swap_idx {
+          swap_tiling_windows(&window_to_move, &tabs[other_idx])?;
+          set_focused_descendant(&window_to_move.clone().into(), None);
+          state
+            .pending_sync
+            .queue_focused_effect_update()
+            .queue_workspace_to_reorder(workspace);
+          return Ok(());
+        }
+      }
+    }
     return move_to_workspace_in_direction(
       &window_to_move.into(),
       direction,

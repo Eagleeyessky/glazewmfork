@@ -19,12 +19,12 @@ pub fn focus_in_direction(
 ) -> anyhow::Result<()> {
   let focus_target = match origin_container {
     Container::TilingWindow(_) => {
-      // In Monocle layout, step Left/Right without wrapping so boundaries
-      // and Up/Down can escape to an adjacent monitor; if no monitor exists
-      // in that direction, wrap around within Monocle cleanly.
+      // In Monocle or Tabbed layout, step Left/Right without wrapping so
+      // boundaries and Up/Down can escape to an adjacent monitor; if no
+      // monitor exists in that direction, wrap around cleanly.
       if let Some(workspace) = origin_container
         .workspace()
-        .filter(crate::models::Workspace::is_monocle)
+        .filter(crate::models::Workspace::is_monocle_or_tabbed)
       {
         if let Some(target) = monocle_focus_target(
           origin_container,

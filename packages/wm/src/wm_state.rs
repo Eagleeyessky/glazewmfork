@@ -102,6 +102,14 @@ pub struct WmState {
   /// Win11, configurable width/radius/offset/gradient).
   pub border_overlay: OverlayWindow,
 
+  /// Pooled click-through layered overlays for non-focused window borders
+  /// when `window_effects.other_windows.border.use_overlay` is enabled.
+  pub unfocused_border_overlays: HashMap<WindowId, OverlayWindow>,
+
+  /// Native clickable glass tab bar overlays indexed by workspace ID for
+  /// workspaces in `Tabbed` layout.
+  pub tab_bar_overlays: HashMap<Uuid, wm_platform::TabBarOverlay>,
+
   /// Click-through topmost layered overlay used to preview tiling drop
   /// zones during interactive window drags.
   pub drag_preview_overlay: OverlayWindow,
@@ -212,6 +220,8 @@ impl WmState {
       dispatcher,
       pending_sync: PendingSync::default(),
       border_overlay,
+      unfocused_border_overlays: HashMap::new(),
+      tab_bar_overlays: HashMap::new(),
       drag_preview_overlay,
       last_rendered_rects: HashMap::new(),
       scratchpads: HashMap::new(),

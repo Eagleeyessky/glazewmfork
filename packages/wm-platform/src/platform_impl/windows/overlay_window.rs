@@ -174,6 +174,13 @@ enum PendingOverlayOp {
   Hide,
 }
 
+/// Posts a task onto the dedicated `glazewm-overlay` Win32 UI thread.
+pub(super) fn post_on_overlay_thread(
+  task: impl FnOnce() + Send + 'static,
+) -> bool {
+  OverlayThread::global().post(task)
+}
+
 /// Persistent reusable high-water-mark 32-bit top-down BGRA DIB surface
 /// owned exclusively by the dedicated overlay thread.
 ///
@@ -761,7 +768,7 @@ fn apply_overlay_op(inner: &Arc<OverlayInner>, op: PendingOverlayOp) -> bool {
 }
 
 /// Returns whether `hwnd` currently has the `WS_EX_TOPMOST` extended style.
-fn is_hwnd_topmost(hwnd: HWND) -> bool {
+pub(super) fn is_hwnd_topmost(hwnd: HWND) -> bool {
   let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
   #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
   let ex_bits = ex_style as u32;

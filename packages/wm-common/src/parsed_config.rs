@@ -219,6 +219,9 @@ pub struct GeneralConfig {
   /// Whether to include the built-in Windows application compatibility
   /// ruleset (`PowerToys`, dialogs, `PiP`, Steam/Discord/Office popups, etc.).
   pub use_default_window_rules: bool,
+
+  /// Whether to automatically hot-reload `config.yaml` when saved on disk.
+  pub auto_reload_config: bool,
 }
 
 /// Modifier key required for Hyprland/Astur-style anywhere move/resize.
@@ -268,6 +271,7 @@ impl Default for GeneralConfig {
       disable_window_transitions: false,
       mouse_controls: MouseControlsConfig::default(),
       use_default_window_rules: true,
+      auto_reload_config: true,
     }
   }
 }
@@ -337,6 +341,11 @@ pub enum TilingLayout {
   /// ultrawide monitors).
   Columns,
 
+  /// Stacks all tiling windows in the workspace behind a native glass
+  /// tab bar at the top of the workspace while preserving underlying split
+  /// proportions intact.
+  Tabbed,
+
   /// Maximizes the focused tiling window to fill 100% of the workspace
   /// area while preserving the underlying split tree intact.
   Monocle,
@@ -344,14 +353,15 @@ pub enum TilingLayout {
 
 impl TilingLayout {
   /// Returns the next layout in the standard cycle order
-  /// (`Manual -> Dwindle -> MasterStack -> Columns -> Monocle -> Manual`).
+  /// (`Manual -> Dwindle -> MasterStack -> Columns -> Tabbed -> Monocle -> Manual`).
   #[must_use]
   pub const fn next(self) -> Self {
     match self {
       Self::Manual => Self::Dwindle,
       Self::Dwindle => Self::MasterStack,
       Self::MasterStack => Self::Columns,
-      Self::Columns => Self::Monocle,
+      Self::Columns => Self::Tabbed,
+      Self::Tabbed => Self::Monocle,
       Self::Monocle => Self::Manual,
     }
   }
@@ -453,6 +463,109 @@ pub struct WindowEffectsConfig {
   /// Interactive translucent drop-zone preview shown while dragging a
   /// tiling window.
   pub drag_preview: DragPreviewConfig,
+
+  /// Native clickable glassmorphic tab bar rendered at the top of
+  /// workspaces in `tabbed` layout (Windows-only).
+  pub tab_bar: TabBarConfig,
+}
+
+/// Visual styling for the native clickable `tabbed` workspace tab bar.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, rename_all(serialize = "camelCase"))]
+pub struct TabBarConfig {
+  /// Whether to display the native tab bar on `tabbed` workspaces.
+  pub enabled: bool,
+
+  /// Logical height of the tab bar in pixels (scaled by monitor DPI).
+  pub height_px: u32,
+
+  /// Logical gap in pixels between the tab bar and tiled window content.
+  pub gap_px: u32,
+
+  /// Corner radius of the tab bar and individual tab pills in pixels.
+  pub corner_radius_px: u32,
+
+  /// Background color of the outer tab bar container.
+  pub background_color: Color,
+
+  /// Background color of the active tab pill.
+  pub active_tab_color: Color,
+
+  /// Background color of inactive tab pills.
+  pub inactive_tab_color: Color,
+
+  /// Background color of a hovered inactive tab pill.
+  pub hover_tab_color: Color,
+
+  /// Text color of the active tab label.
+  pub active_text_color: Color,
+
+  /// Text color of inactive tab labels.
+  pub inactive_text_color: Color,
+
+  /// Bottom accent indicator color on the active tab pill.
+  pub accent_color: Color,
+
+  /// Font family used to render tab labels (e.g. `"Segoe UI"`).
+  pub font_family: String,
+
+  /// Logical font size in pixels (scaled by monitor DPI).
+  pub font_size_px: u32,
+}
+
+impl Default for TabBarConfig {
+  fn default() -> Self {
+    Self {
+      enabled: true,
+      height_px: 30,
+      gap_px: 4,
+      corner_radius_px: 8,
+      background_color: Color {
+        r: 24,
+        g: 24,
+        b: 37,
+        a: 224,
+      },
+      active_tab_color: Color {
+        r: 49,
+        g: 50,
+        b: 68,
+        a: 245,
+      },
+      inactive_tab_color: Color {
+        r: 30,
+        g: 30,
+        b: 46,
+        a: 190,
+      },
+      hover_tab_color: Color {
+        r: 69,
+        g: 71,
+        b: 90,
+        a: 225,
+      },
+      active_text_color: Color {
+        r: 205,
+        g: 214,
+        b: 244,
+        a: 255,
+      },
+      inactive_text_color: Color {
+        r: 166,
+        g: 173,
+        b: 200,
+        a: 220,
+      },
+      accent_color: Color {
+        r: 137,
+        g: 180,
+        b: 250,
+        a: 255,
+      },
+      font_family: "Segoe UI".to_string(),
+      font_size_px: 13,
+    }
+  }
 }
 
 /// Visual styling for the interactive drag drop-zone preview overlay.
@@ -526,6 +639,7 @@ pub struct WindowEffectConfig {
   pub transparency: TransparencyEffectConfig,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all(serialize = "camelCase"))]
 pub struct BorderEffectConfig {
@@ -579,6 +693,11 @@ pub struct BorderEffectConfig {
 
   /// Peak opacity multiplier (`0.0..=1.0`) for the soft outer glow halo.
   pub glow_intensity: f32,
+
+  /// When `use_overlay` is enabled, track each window's real OS DWM frame
+  /// (`DWMWA_EXTENDED_FRAME_BOUNDS`) so apps with minimum-size constraints
+  /// or custom DPI scaling always get pixel-accurate borders.
+  pub track_native_frame: bool,
 }
 
 impl Default for BorderEffectConfig {
@@ -603,6 +722,7 @@ impl Default for BorderEffectConfig {
       gradient_angle_deg: 45.0,
       glow_radius_px: 0,
       glow_intensity: 0.45,
+      track_native_frame: true,
     }
   }
 }

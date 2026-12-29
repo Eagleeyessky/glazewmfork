@@ -163,9 +163,9 @@ pub fn handle_window_moved_or_resized_end(
         .last_rendered_rects
         .insert(window.native().id(), rendered_rect);
 
-      // In Monocle layout, do not write the fullscreen-ish monocle frame
+      // In Monocle or Tabbed layout, do not write the full-pane frame
       // dimensions back into underlying split proportions.
-      if !window.workspace().is_some_and(|ws| ws.is_monocle()) {
+      if !window.workspace().is_some_and(|ws| ws.is_monocle_or_tabbed()) {
         // Update the window's size based on the new frame position. This
         // means we use the actual window dimensions as the source of truth.
         set_window_size(
@@ -215,13 +215,14 @@ fn drop_as_tiling_window(
     .or_else(|| moved_window.workspace())
     .context("Couldn't find workspace for window drop.")?;
 
-  // Respect Monocle / Columns / MasterStack workspace layout invariants on
-  // drop instead of creating arbitrary nested splits inside them.
+  // Respect Monocle / Tabbed / Columns / MasterStack workspace layout
+  // invariants on drop instead of creating arbitrary nested splits.
   let target_layout =
     mouse_workspace.effective_layout(config.value.window_behavior.layout);
   if matches!(
     target_layout,
     TilingLayout::Monocle
+      | TilingLayout::Tabbed
       | TilingLayout::Columns
       | TilingLayout::MasterStack
   ) {
@@ -407,7 +408,9 @@ fn layout_drop_preview_rect(
   master_ratio: f32,
 ) -> Option<Rect> {
   match layout {
-    TilingLayout::Monocle => Some(workspace_rect.clone()),
+    TilingLayout::Monocle | TilingLayout::Tabbed => {
+      Some(workspace_rect.clone())
+    }
     TilingLayout::Columns => {
       if existing_tiling_count == 0 {
         return Some(workspace_rect.clone());
@@ -480,7 +483,11 @@ pub(crate) fn compute_drop_preview_rect(
 
   let layout =
     mouse_workspace.effective_layout(config.value.window_behavior.layout);
-  let ws_rect = mouse_workspace.to_rect().ok()?;
+  let ws_rect = if layout == TilingLayout::Tabbed {
+    mouse_workspace.tabbed_content_rect().ok()?
+  } else {
+    mouse_workspace.to_rect().ok()?
+  };
   let existing_tiling_count = mouse_workspace
     .descendants()
     .filter(|c| c.is_tiling_window() && c.id() != dragged_window.id())
@@ -667,10 +674,20 @@ mod tests {
   fn layout_drop_preview_rect_handles_monocle_columns_and_master_stack() {
     let ws = Rect::from_xy(0, 0, 1920, 1080);
 
-    // Monocle always previews full workspace rect.
+    // Monocle and Tabbed preview the full content rect.
     assert_eq!(
       layout_drop_preview_rect(
         TilingLayout::Monocle,
+        &ws,
+        &TilingDirection::Horizontal,
+        3,
+        0.55
+      ),
+      Some(ws.clone())
+    );
+    assert_eq!(
+      layout_drop_preview_rect(
+        TilingLayout::Tabbed,
         &ws,
         &TilingDirection::Horizontal,
         3,

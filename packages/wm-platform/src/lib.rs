@@ -16,6 +16,7 @@ mod overlay_window;
 mod platform_event;
 mod platform_impl;
 mod single_instance;
+mod tab_bar_overlay;
 mod thread_bound;
 mod window_listener;
 
@@ -35,6 +36,7 @@ pub use native_window::*;
 pub use overlay_window::*;
 pub use platform_event::*;
 pub use single_instance::*;
+pub use tab_bar_overlay::*;
 pub use thread_bound::*;
 pub use window_listener::*;
 // TODO: Avoid exposing `windows` crate types in the public API.

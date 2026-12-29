@@ -38,6 +38,14 @@ pub fn handle_window_title_changed(
       state,
       config,
     )? {
+      // Refresh the native tab bar overlay whenever a tiling window's
+      // title changes on a `Tabbed` workspace.
+      if window.is_tiling_window()
+        && window.workspace().is_some_and(|ws| ws.is_tabbed())
+      {
+        state.pending_sync.queue_focused_effect_update();
+      }
+
       state.emit_event_lazy(&SubscribableEvent::WindowTitleChanged, || {
         Ok(WmEvent::WindowTitleChanged {
           window: window.to_dto()?,

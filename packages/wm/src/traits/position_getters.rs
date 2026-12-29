@@ -16,12 +16,15 @@ macro_rules! impl_position_getters_as_resizable {
   ($struct_name:ident) => {
     impl PositionGetters for $struct_name {
       fn to_rect(&self) -> anyhow::Result<Rect> {
-        // In Monocle layout, every tiling pane fills 100% of the workspace
-        // area while the underlying split tree and tiling sizes remain
-        // completely intact for instant restoration.
+        // In Monocle or Tabbed layout, every tiling pane fills the
+        // workspace (or tabbed content) canvas while the underlying split
+        // tree and tiling sizes remain completely intact for restoration.
         if let Some(workspace) = self.workspace() {
           if workspace.is_monocle() {
             return workspace.to_rect();
+          }
+          if workspace.is_tabbed() {
+            return workspace.tabbed_content_rect();
           }
         }
 

@@ -258,6 +258,8 @@ fn update_workspace_configs(
 
     workspace.set_default_layout(new_global_layout);
     workspace.set_default_master_ratio(new_global_ratio);
+    let tb = &config.value.window_effects.tab_bar;
+    workspace.set_tab_bar_metrics(tb.enabled, tb.height_px, tb.gap_px);
 
     match workspace_config {
       None => {
@@ -277,6 +279,7 @@ fn update_workspace_configs(
         if ws_layout_changed || global_layout_changed {
           workspace.clear_active_layout();
           workspace.set_prev_layout_before_monocle(None);
+          workspace.set_prev_layout_before_tabbed(None);
         }
         if ws_ratio_changed || global_ratio_changed {
           workspace.clear_active_master_ratio();
@@ -305,6 +308,7 @@ fn update_workspace_configs(
             }
             TilingLayout::Manual
             | TilingLayout::Dwindle
+            | TilingLayout::Tabbed
             | TilingLayout::Monocle => {}
           }
           state

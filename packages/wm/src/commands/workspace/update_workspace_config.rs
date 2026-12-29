@@ -80,6 +80,9 @@ pub fn update_workspace_config(
     if layout != TilingLayout::Monocle {
       workspace.set_prev_layout_before_monocle(None);
     }
+    if layout != TilingLayout::Tabbed {
+      workspace.set_prev_layout_before_tabbed(None);
+    }
 
     if layout != prev_layout {
       match layout {
@@ -96,6 +99,7 @@ pub fn update_workspace_config(
         }
         TilingLayout::Manual
         | TilingLayout::Dwindle
+        | TilingLayout::Tabbed
         | TilingLayout::Monocle => {}
       }
 
