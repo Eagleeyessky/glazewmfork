@@ -112,13 +112,13 @@ pub fn move_window_to_workspace(
     // When moving a focused window within the tree to another workspace,
     // the target workspace will get displayed. If moving the window e.g.
     // from monitor 1 -> 2, and the target workspace is hidden on that
-    // monitor, we want to reset focus to the workspace that was displayed
-    // on that monitor.
+    // monitor, reset focus inside `target_monitor` WITHOUT shifting
+    // `target_monitor` itself to index 0 of `root_container`.
     if let Some(focus_reset_target) = focus_reset_target {
-      set_focused_descendant(
-        &focus_reset_target,
-        Some(&target_monitor.into()),
-      );
+      let stop_at = focus_reset_target
+        .workspace()
+        .map_or_else(|| focus_reset_target.clone(), Into::into);
+      set_focused_descendant(&focus_reset_target, Some(&stop_at));
     }
 
     // Retain focus within the workspace from where the window was moved.

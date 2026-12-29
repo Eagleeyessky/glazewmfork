@@ -7,8 +7,11 @@ use wm_platform::{
 
 use crate::{
   commands::{
-    container::{detach_container, flatten_child_split_containers},
-    general::cancel_window_animation,
+    container::{
+      detach_container, flatten_child_split_containers,
+      set_focused_descendant,
+    },
+    general::{cancel_window_animation, clear_drag_preview_animation},
     workspace::repair_master_stack_after_removal,
   },
   models::WindowContainer,
@@ -24,9 +27,7 @@ pub fn ignore_window(
   // Create iterator of parent, grandparent, and great-grandparent.
   let ancestors = window.ancestors().take(3).collect::<Vec<_>>();
   let workspace = window.workspace();
-  let was_focused = state
-    .focused_container()
-    .is_some_and(|focused| focused.id() == window.id());
+  let focus_target = state.focus_target_after_removal(&window);
 
   // Reset any Windows visual effects before releasing the window.
   #[cfg(target_os = "windows")]
@@ -56,13 +57,23 @@ pub fn ignore_window(
     .is_some_and(|mc| mc.window_id == window_id)
   {
     state.active_mouse_control = None;
+    clear_drag_preview_animation();
     state.drag_preview_overlay.hide();
   }
   window.set_is_sticky(false);
   if window.active_drag().is_some() {
+    clear_drag_preview_animation();
     state.drag_preview_overlay.hide();
   }
   cancel_window_animation(native_id);
+  wm_platform::forget_window_handle(native_id);
+  if state
+    .prev_effects_window
+    .as_ref()
+    .is_some_and(|prev| prev.id() == window_id)
+  {
+    state.prev_effects_window = None;
+  }
   state.last_rendered_rects.remove(&native_id);
   state.window_effect_overrides.remove(&native_id);
   state.initialized_effect_windows.remove(&native_id);
@@ -94,6 +105,7 @@ pub fn ignore_window(
 
   // Sibling containers need to be redrawn if the window was tiling.
   if window.state() == WindowState::Tiling {
+    state.pending_sync.queue_focused_effect_update();
     if repaired_master_stack {
       if let Some(ws) = workspace {
         state
@@ -112,8 +124,15 @@ pub fn ignore_window(
     }
   }
 
-  if was_focused {
-    state.pending_sync.queue_focus_change();
+  // When a user manually runs `ignore` on a focused window, move focus to
+  // a valid fallback container (skipping hidden scratchpads and minimized
+  // windows). When `ignore` fires from a `Manage` window rule on a newly
+  // opened popup/launcher, do NOT steal OS focus away from that popup.
+  if !state.is_managing_window {
+    if let Some(focus_target) = focus_target {
+      set_focused_descendant(&focus_target, None);
+      state.pending_sync.queue_focus_change();
+    }
   }
 
   state.emit_event(WmEvent::WindowUnmanaged {

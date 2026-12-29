@@ -55,9 +55,15 @@ pub fn move_to_scratchpad(
     config,
   )?;
 
+  // Moving a sticky window into a scratchpad unpins it so workspace
+  // switches do not keep relocating a tucked-away scratchpad.
+  window.set_is_sticky(false);
+  state.sticky_windows.remove(&window.id());
+
   // If this scratchpad name previously held a different hidden window,
   // restore it cleanly before rebinding the name so it is never orphaned
-  // permanently hidden in `state.hidden_scratchpads`.
+  // permanently hidden in `state.hidden_scratchpads`. Only uncloak/show
+  // immediately if it belongs to a currently displayed workspace.
   if let Some(&prev_id) = state.scratchpads.get(name) {
     if prev_id != window.id() && state.hidden_scratchpads.remove(&prev_id)
     {
@@ -65,23 +71,28 @@ pub fn move_to_scratchpad(
         .container_by_id(prev_id)
         .and_then(|c| c.as_window_container().ok())
       {
-        prev_window.set_display_state(DisplayState::Showing);
-        #[cfg(target_os = "windows")]
-        {
-          if config.value.general.hide_method == HideMethod::Cloak {
-            let _ = prev_window.native().set_cloaked(false);
-            let _ = prev_window.native().set_taskbar_visibility(true);
-          } else {
-            let _ = prev_window.native().show();
+        let on_displayed_ws = prev_window
+          .workspace()
+          .is_some_and(|ws| ws.is_displayed());
+        if on_displayed_ws {
+          prev_window.set_display_state(DisplayState::Shown);
+          #[cfg(target_os = "windows")]
+          {
+            if config.value.general.hide_method == HideMethod::Cloak {
+              let _ = prev_window.native().set_cloaked(false);
+              let _ = prev_window.native().set_taskbar_visibility(true);
+            } else {
+              let _ = prev_window.native().show();
+            }
           }
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-          if let Ok(rect) = prev_window.to_rect() {
-            let _ = prev_window.native().set_frame(&rect);
+          #[cfg(not(target_os = "windows"))]
+          {
+            if let Ok(rect) = prev_window.to_rect() {
+              let _ = prev_window.native().set_frame(&rect);
+            }
           }
+          state.pending_sync.queue_container_to_redraw(prev_window);
         }
-        state.pending_sync.queue_container_to_redraw(prev_window);
       }
     }
   }
@@ -189,7 +200,8 @@ fn hide_scratchpad_window(
   state.hidden_scratchpads.insert(window.id());
   cancel_window_animation(window.native().id());
 
-  // Shift focus away from the scratchpad if it is currently focused.
+  // Shift focus away from the scratchpad if it is currently focused,
+  // skipping minimized windows and arming the OS focus-override guard.
   if state
     .focused_container()
     .is_some_and(|focused| focused.id() == window.id())
@@ -198,12 +210,18 @@ fn hide_scratchpad_window(
       let fallback = workspace
         .descendant_focus_order()
         .find(|c| {
-          c.id() != window.id() && !state.hidden_scratchpads.contains(&c.id())
+          c.id() != window.id()
+            && !state.hidden_scratchpads.contains(&c.id())
+            && c
+              .as_window_container()
+              .is_ok_and(|w| w.state() != WindowState::Minimized)
         })
         .unwrap_or_else(|| workspace.clone().into());
 
       set_focused_descendant(&fallback, None);
       state.pending_sync.queue_focus_change();
+      state.unmanaged_or_minimized_timestamp =
+        Some(std::time::Instant::now());
     }
   }
 
@@ -293,7 +311,10 @@ fn show_scratchpad_window(
     )?;
   }
 
-  window.set_display_state(DisplayState::Showing);
+  // Mark `DisplayState::Shown` directly after unhiding/uncloaking so
+  // `platform_sync` doesn't duplicate the visibility call and
+  // `PlaceInCorner` never gets stuck in `DisplayState::Showing`.
+  window.set_display_state(DisplayState::Shown);
 
   #[cfg(target_os = "windows")]
   {

@@ -63,7 +63,15 @@ pub fn update_workspace_config(
     gaps: current_config.gaps,
   };
 
+  let old_name = current_config.name.clone();
+  let new_name_effective = updated_config.name.clone();
   workspace.set_config(updated_config);
+
+  if old_name != new_name_effective
+    && state.recent_workspace_name.as_deref() == Some(old_name.as_str())
+  {
+    state.recent_workspace_name = Some(new_name_effective);
+  }
 
   let mut needs_redraw = false;
 

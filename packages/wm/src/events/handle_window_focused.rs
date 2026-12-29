@@ -1,6 +1,12 @@
 use anyhow::Context;
 use tracing::info;
-use wm_common::{DisplayState, WindowRuleEvent, WmEvent};
+#[cfg(target_os = "windows")]
+use wm_common::HideMethod;
+use wm_common::{
+  DisplayState, SubscribableEvent, WindowRuleEvent, WmEvent,
+};
+#[cfg(target_os = "windows")]
+use wm_platform::NativeWindowWindowsExt;
 use wm_platform::NativeWindow;
 
 use crate::{
@@ -59,6 +65,23 @@ pub fn handle_window_focused(
   if let Some(window) = found_window {
     let workspace = window.workspace().context("No workspace")?;
 
+    // If an application externally self-activates a hidden scratchpad
+    // (e.g. notification click or single-instance relaunch), cleanly
+    // unhide it so WM state stays in sync with OS visibility.
+    if state.hidden_scratchpads.remove(&window.id()) {
+      window.set_display_state(DisplayState::Shown);
+      #[cfg(target_os = "windows")]
+      {
+        if config.value.general.hide_method == HideMethod::Cloak {
+          let _ = window.native().set_cloaked(false);
+          let _ = window.native().set_taskbar_visibility(true);
+        } else {
+          let _ = window.native().show();
+        }
+      }
+      state.pending_sync.queue_container_to_redraw(window.clone());
+    }
+
     // Native focus has been synced to the WM's focused container.
     if focused_container == window.clone().into() {
       state.is_focus_synced = true;
@@ -68,10 +91,13 @@ pub fn handle_window_focused(
 
     info!("Window manually focused: {window}");
 
-    // Handle focus events from windows on hidden workspaces. For example,
-    // if Discord is forcefully shown by the OS when it's on a hidden
-    // workspace, switch focus to Discord's workspace.
-    if window.display_state() == DisplayState::Hidden {
+    // Handle focus events from windows on hidden workspaces. Only switch
+    // workspaces if `workspace` is not already displayed (prevents
+    // `toggle_workspace_on_refocus` from flipping away from the active
+    // workspace).
+    if window.display_state() == DisplayState::Hidden
+      && !workspace.is_displayed()
+    {
       info!("Focusing off-screen window: {window}");
 
       focus_workspace(
@@ -101,10 +127,13 @@ pub fn handle_window_focused(
       .pending_sync
       .queue_workspace_to_reorder(updated_workspace);
 
-    // Broadcast the focus change event.
-    state.emit_event(WmEvent::FocusChanged {
-      focused_container: window.to_dto()?,
-    });
+    // Broadcast the focus change event (lazily skipped if no IPC client
+    // subscribes to `FocusChanged`).
+    state.emit_event_lazy(&SubscribableEvent::FocusChanged, || {
+      Ok(WmEvent::FocusChanged {
+        focused_container: window.to_dto()?,
+      })
+    })?;
   }
 
   Ok(())

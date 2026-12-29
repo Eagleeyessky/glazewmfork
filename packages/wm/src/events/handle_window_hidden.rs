@@ -3,7 +3,10 @@ use wm_common::{DisplayState, HideMethod};
 use wm_platform::NativeWindow;
 
 use crate::{
-  commands::{general::cancel_window_animation, window::unmanage_window},
+  commands::{
+    general::{cancel_window_animation, clear_drag_preview_animation},
+    window::unmanage_window,
+  },
   traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
@@ -19,7 +22,18 @@ pub fn handle_window_hidden(
   if let Some(window) = found_window {
     info!("Window hidden: {window}");
 
+    #[cfg(target_os = "windows")]
+    if state
+      .active_mouse_control
+      .as_ref()
+      .is_some_and(|mc| mc.window_id == window.id())
+    {
+      state.active_mouse_control = None;
+      clear_drag_preview_animation();
+      state.drag_preview_overlay.hide();
+    }
     if window.active_drag().is_some() {
+      clear_drag_preview_animation();
       state.drag_preview_overlay.hide();
       window.set_active_drag(None);
     }

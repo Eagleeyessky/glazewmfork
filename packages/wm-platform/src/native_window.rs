@@ -565,6 +565,16 @@ pub fn defer_window_positions(
   platform_impl::defer_window_positions(updates)
 }
 
+/// Prunes platform-side per-window bookkeeping (such as `WS_EX_LAYERED`
+/// ownership and pending z-order generations) when a window is unmanaged
+/// or ignored, preventing stale state if the OS later reuses the handle.
+pub fn forget_window_handle(window_id: WindowId) {
+  #[cfg(target_os = "windows")]
+  platform_impl::forget_window_handle(window_id);
+  #[cfg(not(target_os = "windows"))]
+  let _ = window_id;
+}
+
 #[derive(Clone, Debug)]
 pub struct NativeWindow {
   pub(crate) inner: platform_impl::NativeWindow,

@@ -47,17 +47,22 @@ pub fn manage_window(
     config
   ));
 
+  let prev_focused = state.focused_container();
+
   // Set the newly added window as focus descendant. This means the window
   // rules will be run as if the window is focused.
   set_focused_descendant(&window.clone().into(), None);
 
   // Window might be detached if `ignore` command has been invoked.
-  let updated_window = run_window_rules(
+  state.is_managing_window = true;
+  let rules_res = run_window_rules(
     window.clone(),
     &WindowRuleEvent::Manage,
     state,
     config,
-  )?;
+  );
+  state.is_managing_window = false;
+  let updated_window = rules_res?;
 
   if let Some(window) = updated_window {
     info!("New window managed: {window}");
@@ -95,6 +100,15 @@ pub fn manage_window(
     state
       .pending_sync
       .queue_container_to_redraw(container_to_redraw);
+  } else {
+    // Window was ignored by a `Manage` rule (e.g. PowerToys Run / popup).
+    // Restore WM's internal focus pointer without stealing OS focus from
+    // the ignored popup.
+    if let Some(prev) = prev_focused.filter(|c| !c.is_detached()) {
+      set_focused_descendant(&prev, None);
+    }
+    state.is_focus_synced = false;
+    state.pending_sync.queue_focused_effect_update();
   }
 
   Ok(())

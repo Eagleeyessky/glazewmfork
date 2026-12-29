@@ -133,6 +133,8 @@ async fn start_wm(
   let mut wm = WindowManager::new(&mut config, dispatcher.clone())?;
 
   let mut ipc_server = IpcServer::start().await?;
+  wm.state
+    .set_subscribed_event_mask(ipc_server.subscribed_event_mask());
 
   // On Windows, start watcher process for restoring hidden windows on
   // crash. macOS' hidden windows are always accessible.

@@ -1,11 +1,19 @@
-use std::{iter, net::SocketAddr};
+use std::{
+  collections::HashMap,
+  iter,
+  net::SocketAddr,
+  sync::{
+    atomic::{AtomicU32, Ordering},
+    Arc, Mutex,
+  },
+};
 
 use anyhow::{bail, Context};
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
   net::{TcpListener, TcpStream},
-  sync::{broadcast, mpsc},
+  sync::{broadcast, mpsc, oneshot},
   task,
 };
 use tokio_tungstenite::{
@@ -33,24 +41,90 @@ use crate::{
   wm::WindowManager,
 };
 
+/// Bounded outgoing message queue per WebSocket connection so a stalled or
+/// suspended client/widget cannot grow WM memory unboundedly.
+const CLIENT_OUTBOUND_QUEUE_CAPACITY: usize = 256;
+
+/// Maps a [`SubscribableEvent`] variant to a single bit inside a `u32`
+/// interest bitmask so `WmState` can skip recursive `to_dto()` tree
+/// serialization whenever no IPC client is subscribed to that event type.
+#[must_use]
+pub(crate) const fn subscribable_event_bit(
+  event: &SubscribableEvent,
+) -> u32 {
+  match event {
+    SubscribableEvent::All => u32::MAX,
+    SubscribableEvent::ApplicationExiting => 1 << 0,
+    SubscribableEvent::BindingModesChanged => 1 << 1,
+    SubscribableEvent::FocusChanged => 1 << 2,
+    SubscribableEvent::FocusedContainerMoved => 1 << 3,
+    SubscribableEvent::MonitorAdded => 1 << 4,
+    SubscribableEvent::MonitorUpdated => 1 << 5,
+    SubscribableEvent::MonitorRemoved => 1 << 6,
+    SubscribableEvent::TilingDirectionChanged => 1 << 7,
+    SubscribableEvent::UserConfigChanged => 1 << 8,
+    SubscribableEvent::WindowManaged => 1 << 9,
+    SubscribableEvent::WindowTitleChanged => 1 << 10,
+    SubscribableEvent::WindowUnmanaged => 1 << 11,
+    SubscribableEvent::WindowUpdated => 1 << 12,
+    SubscribableEvent::WorkspaceActivated => 1 << 13,
+    SubscribableEvent::WorkspaceDeactivated => 1 << 14,
+    SubscribableEvent::WorkspaceUpdated => 1 << 15,
+    SubscribableEvent::PauseChanged => 1 << 16,
+  }
+}
+
+fn recompute_event_mask(
+  subs: &HashMap<Uuid, (oneshot::Sender<()>, u32)>,
+  mask: &AtomicU32,
+) {
+  let combined = subs.values().fold(0u32, |acc, &(_, bits)| acc | bits);
+  mask.store(combined, Ordering::Relaxed);
+}
+
+/// Shared map of active subscription IDs to their oneshot cancel channel
+/// and subscribed-event bitmask.
+type UnsubscribeMap =
+  Arc<Mutex<HashMap<Uuid, (oneshot::Sender<()>, u32)>>>;
+
+/// RAII guard that prunes the subscription entry and recomputes the live
+/// subscribed-events bitmask whenever a subscription task exits.
+struct SubscriptionGuard {
+  subscription_id: Uuid,
+  subscribed_event_mask: Arc<AtomicU32>,
+  unsubscribe_map: UnsubscribeMap,
+}
+
+impl Drop for SubscriptionGuard {
+  fn drop(&mut self) {
+    let mut map = self
+      .unsubscribe_map
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.remove(&self.subscription_id);
+    recompute_event_mask(&map, &self.subscribed_event_mask);
+  }
+}
+
 pub struct IpcServer {
   abort_handle: task::AbortHandle,
   pub message_rx: mpsc::UnboundedReceiver<(
     String,
-    mpsc::UnboundedSender<Message>,
+    mpsc::Sender<Message>,
     broadcast::Sender<()>,
   )>,
   _event_rx: broadcast::Receiver<(SubscribableEvent, WmEvent)>,
   event_tx: broadcast::Sender<(SubscribableEvent, WmEvent)>,
-  _unsubscribe_rx: broadcast::Receiver<Uuid>,
-  unsubscribe_tx: broadcast::Sender<Uuid>,
+  unsubscribe_map: UnsubscribeMap,
+  subscribed_event_mask: Arc<AtomicU32>,
 }
 
 impl IpcServer {
   pub async fn start() -> anyhow::Result<Self> {
     let (message_tx, message_rx) = mpsc::unbounded_channel();
     let (event_tx, _event_rx) = broadcast::channel(256);
-    let (unsubscribe_tx, _unsubscribe_rx) = broadcast::channel(64);
+    let unsubscribe_map = Arc::new(Mutex::new(HashMap::new()));
+    let subscribed_event_mask = Arc::new(AtomicU32::new(0));
 
     let server_addr = format!("127.0.0.1:{DEFAULT_IPC_PORT}");
     let server = TcpListener::bind(server_addr.clone()).await?;
@@ -76,10 +150,17 @@ impl IpcServer {
       _event_rx,
       event_tx,
       message_rx,
-      unsubscribe_tx,
-      #[allow(clippy::used_underscore_binding)]
-      _unsubscribe_rx,
+      unsubscribe_map,
+      subscribed_event_mask,
     })
+  }
+
+  /// Returns the shared live event-interest bitmask so `WmState` can skip
+  /// recursive `to_dto()` serialization for event types with zero active
+  /// IPC subscribers.
+  #[must_use]
+  pub fn subscribed_event_mask(&self) -> Arc<AtomicU32> {
+    Arc::clone(&self.subscribed_event_mask)
   }
 
   async fn handle_connection(
@@ -87,7 +168,7 @@ impl IpcServer {
     addr: SocketAddr,
     message_tx: mpsc::UnboundedSender<(
       String,
-      mpsc::UnboundedSender<Message>,
+      mpsc::Sender<Message>,
       broadcast::Sender<()>,
     )>,
   ) -> anyhow::Result<()> {
@@ -121,7 +202,8 @@ impl IpcServer {
     .context("Error during websocket handshake.")?;
 
     let (mut outgoing, mut incoming) = ws_stream.split();
-    let (response_tx, mut response_rx) = mpsc::unbounded_channel();
+    let (response_tx, mut response_rx) =
+      mpsc::channel(CLIENT_OUTBOUND_QUEUE_CAPACITY);
     let (disconnection_tx, _) = broadcast::channel(16);
 
     let res = async {
@@ -155,8 +237,10 @@ impl IpcServer {
 
     info!("IPC disconnection from: {}.", addr);
 
-    if let Err(err) = disconnection_tx.send(()) {
-      warn!("Failed to broadcast disconnection: {}", err);
+    // Only broadcast disconnection when active subscriptions exist on this
+    // socket (avoids spurious warnings for one-shot CLI queries/commands).
+    if disconnection_tx.receiver_count() > 0 {
+      let _ = disconnection_tx.send(());
     }
 
     res
@@ -165,7 +249,7 @@ impl IpcServer {
   pub fn process_message(
     &self,
     message: String,
-    response_tx: &mpsc::UnboundedSender<Message>,
+    response_tx: &mpsc::Sender<Message>,
     disconnection_tx: &broadcast::Sender<()>,
     wm: &mut WindowManager,
     config: &mut UserConfig,
@@ -190,7 +274,7 @@ impl IpcServer {
 
     // Respond to the client with the result of the command.
     response_tx
-      .send(Self::to_client_response_msg(message, response_data)?)
+      .try_send(Self::to_client_response_msg(message, response_data)?)
       .map_err(|err| {
         anyhow::anyhow!("Failed to send response: {}", err)
       })?;
@@ -202,7 +286,7 @@ impl IpcServer {
   fn handle_app_command(
     &self,
     app_command: AppCommand,
-    response_tx: &mpsc::UnboundedSender<Message>,
+    response_tx: &mpsc::Sender<Message>,
     disconnection_tx: &broadcast::Sender<()>,
     wm: &mut WindowManager,
     config: &mut UserConfig,
@@ -342,10 +426,29 @@ impl IpcServer {
 
         let response_tx = response_tx.clone();
         let mut event_rx = self.event_tx.subscribe();
-        let mut unsubscribe_rx = self.unsubscribe_tx.subscribe();
         let mut disconnection_rx = disconnection_tx.subscribe();
+        let (unsub_tx, mut unsub_rx) = oneshot::channel::<()>();
+        let event_bits = events
+          .iter()
+          .fold(0u32, |acc, ev| acc | subscribable_event_bit(ev));
+
+        {
+          let mut map = self
+            .unsubscribe_map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+          map.insert(subscription_id, (unsub_tx, event_bits));
+          recompute_event_mask(&map, &self.subscribed_event_mask);
+        }
+
+        let guard = SubscriptionGuard {
+          subscription_id,
+          subscribed_event_mask: Arc::clone(&self.subscribed_event_mask),
+          unsubscribe_map: Arc::clone(&self.unsubscribe_map),
+        };
 
         task::spawn(async move {
+          let _guard = guard;
           loop {
             tokio::select! {
               disconnect_res = disconnection_rx.recv() => {
@@ -357,18 +460,8 @@ impl IpcServer {
                   ) => break,
                 }
               }
-              unsub_res = unsubscribe_rx.recv() => {
-                match unsub_res {
-                  Ok(id) if id == subscription_id => break,
-                  Ok(_) => {}
-                  Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    warn!(
-                      "IPC unsubscribe channel lagged by {} messages for {}.",
-                      skipped, subscription_id
-                    );
-                  }
-                  Err(broadcast::error::RecvError::Closed) => break,
-                }
+              _ = &mut unsub_rx => {
+                break;
               }
               event_res = event_rx.recv() => {
                 match event_res {
@@ -377,19 +470,28 @@ impl IpcServer {
                     if events.contains(&event_type)
                       || events.contains(&SubscribableEvent::All)
                     {
-                      let send_result = Self::to_event_subscription_msg(
+                      match Self::to_event_subscription_msg(
                         subscription_id,
                         event,
-                      )
-                      .and_then(|event_msg| {
-                        response_tx
-                          .send(event_msg)
-                          .map_err(anyhow::Error::from)
-                      });
-
-                      if let Err(err) = send_result {
-                        warn!("Error emitting WM event: {}", err);
-                        break;
+                      ) {
+                        Ok(event_msg) => {
+                          match response_tx.try_send(event_msg) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                              warn!(
+                                "IPC client queue full for subscription {}; dropping event.",
+                                subscription_id
+                              );
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                              break;
+                            }
+                          }
+                        }
+                        Err(err) => {
+                          warn!("Error serializing WM event: {}", err);
+                          break;
+                        }
                       }
                     }
                   }
@@ -411,10 +513,18 @@ impl IpcServer {
         })
       }
       AppCommand::Unsub { subscription_id } => {
-        self
-          .unsubscribe_tx
-          .send(subscription_id)
-          .context("Failed to unsubscribe from event.")?;
+        let removed = {
+          let mut map = self
+            .unsubscribe_map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+          let entry = map.remove(&subscription_id);
+          recompute_event_mask(&map, &self.subscribed_event_mask);
+          entry
+        };
+        if let Some((unsub_tx, _)) = removed {
+          let _ = unsub_tx.send(());
+        }
 
         ClientResponseData::EventUnsubscribe
       }

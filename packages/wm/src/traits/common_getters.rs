@@ -125,6 +125,113 @@ pub trait CommonGetters {
     )
   }
 
+  /// Fast zero-allocation lookup for the single highest-priority focused
+  /// leaf descendant (equivalent to `descendant_focus_order().next()`).
+  fn first_focused_descendant(&self) -> Option<Container> {
+    let mut current = self.as_container();
+    let root_id = self.id();
+
+    loop {
+      if current.id() != root_id && !current.has_children() {
+        return Some(current);
+      }
+
+      let next_child = {
+        let order = current.borrow_child_focus_order();
+        let children = current.borrow_children();
+        order.iter().find_map(|id| {
+          children.iter().find(|c| c.id() == *id).cloned()
+        })
+      };
+
+      current = next_child?;
+    }
+  }
+
+  /// Zero-allocation DFS lookup for a container (including `self`) by
+  /// `Uuid`.
+  fn find_descendant_by_id(&self, target_id: Uuid) -> Option<Container> {
+    if self.id() == target_id {
+      return Some(self.as_container());
+    }
+    let children = self.borrow_children();
+    for child in children.iter() {
+      if let Some(found) = child.find_descendant_by_id(target_id) {
+        return Some(found);
+      }
+    }
+    None
+  }
+
+  /// Zero-allocation DFS lookup for a managed window matching `window_id`.
+  fn find_window_by_native_id(
+    &self,
+    window_id: wm_platform::WindowId,
+  ) -> Option<WindowContainer> {
+    use crate::traits::WindowGetters;
+
+    let children = self.borrow_children();
+    for child in children.iter() {
+      match child {
+        Container::TilingWindow(w) if w.native().id() == window_id => {
+          return Some(w.clone().into());
+        }
+        Container::NonTilingWindow(w) if w.native().id() == window_id => {
+          return Some(w.clone().into());
+        }
+        _ => {
+          if let Some(found) = child.find_window_by_native_id(window_id) {
+            return Some(found);
+          }
+        }
+      }
+    }
+    None
+  }
+
+  /// Zero-allocation check for whether any descendant window currently
+  /// has an active drag.
+  fn has_active_drag_descendant(&self) -> bool {
+    use crate::traits::WindowGetters;
+
+    let children = self.borrow_children();
+    for child in children.iter() {
+      match child {
+        Container::TilingWindow(w) if w.active_drag().is_some() => {
+          return true;
+        }
+        Container::NonTilingWindow(w) if w.active_drag().is_some() => {
+          return true;
+        }
+        _ if child.has_active_drag_descendant() => return true,
+        _ => {}
+      }
+    }
+    false
+  }
+
+  /// Zero-allocation check for whether this subtree contains at least 2
+  /// tiling windows (stops immediately on the 2nd match).
+  fn has_multiple_tiling_windows(&self) -> bool {
+    fn count_up_to_two(container: &Container, count: &mut usize) -> bool {
+      let children = container.borrow_children();
+      for child in children.iter() {
+        if child.is_tiling_window() {
+          *count += 1;
+          if *count >= 2 {
+            return true;
+          }
+        } else if child.has_children() && count_up_to_two(child, count) {
+          return true;
+        }
+      }
+      false
+    }
+
+    let mut count = 0;
+    count_up_to_two(&self.as_container(), &mut count)
+  }
+
   /// Leaf nodes (i.e. windows and workspaces) in order of last focus.
   fn descendant_focus_order(
     &self,
@@ -399,5 +506,10 @@ mod tests {
 
     let ids: Vec<Uuid> = ws.child_focus_order().map(|c| c.id()).collect();
     assert_eq!(ids, vec![f1.id(), w1.id()]);
+
+    // Zero-alloc helpers must match iterator semantics identically.
+    assert_eq!(ws.first_focused_descendant().map(|c| c.id()), Some(f1.id()));
+    assert_eq!(ws.find_descendant_by_id(w1.id()).map(|c| c.id()), Some(w1.id()));
+    assert!(!ws.has_multiple_tiling_windows());
   }
 }

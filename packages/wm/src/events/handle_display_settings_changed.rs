@@ -1,13 +1,19 @@
 use anyhow::Context;
-use wm_common::try_warn;
+use wm_common::{try_warn, TilingLayout};
+use wm_platform::Rect;
 
 use crate::{
-  commands::monitor::{
-    add_monitor, move_bounded_workspaces_to_new_monitor, remove_monitor,
-    sort_monitors, update_monitor,
+  commands::{
+    monitor::{
+      add_monitor, move_bounded_workspaces_to_new_monitor, remove_monitor,
+      sort_monitors, update_monitor,
+    },
+    workspace::repair_master_stack_after_removal,
   },
   models::{Monitor, NativeMonitorProperties},
-  traits::{CommonGetters, PositionGetters, WindowGetters},
+  traits::{
+    CommonGetters, PositionGetters, TilingDirectionGetters, WindowGetters,
+  },
   user_config::UserConfig,
   wm_state::WmState,
 };
@@ -81,6 +87,20 @@ pub fn handle_display_settings_changed(
     move_bounded_workspaces_to_new_monitor(&new_monitor, state, config)?;
   }
 
+  // Re-evaluate MasterStack primary axis when monitors rotate between
+  // landscape and portrait orientations.
+  for workspace in state.workspaces() {
+    if workspace.effective_layout(config.value.window_behavior.layout)
+      == TilingLayout::MasterStack
+    {
+      let preferred = workspace.preferred_master_direction();
+      if workspace.tiling_direction() != preferred {
+        workspace.set_tiling_direction(preferred);
+        let _ = repair_master_stack_after_removal(&workspace);
+      }
+    }
+  }
+
   for window in state.windows() {
     // Display setting changes can spread windows out sporadically, so mark
     // all windows as needing a DPI adjustment (just in case).
@@ -90,27 +110,30 @@ pub fn handle_display_settings_changed(
     // disconnected or if the primary display is changed. The primary
     // display dictates the position of 0,0.
     let workspace = window.workspace().context("No workspace.")?;
+    let workspace_rect = workspace.to_rect()?;
+    let placement = window.floating_placement();
+
+    let exceeds_bounds = placement.width() > workspace_rect.width()
+      || placement.height() > workspace_rect.height();
 
     let should_recenter = if window.has_custom_floating_placement() {
-      let workspace_rect = workspace.to_rect()?;
-
-      // Keep the placement if it still intersects the workspace, since
-      // `PlatformEvent::DisplaySettingsChanged` can be triggered by
-      // non-monitor changes (e.g. unplugging a USB device).
-      window
-        .floating_placement()
-        .intersection_area(&workspace_rect)
-        == 0
+      // Keep the placement if it still intersects the workspace and fits
+      // within the monitor, since `DisplaySettingsChanged` can fire on
+      // non-monitor events (e.g. unplugging a USB device).
+      placement.intersection_area(&workspace_rect) == 0 || exceeds_bounds
     } else {
       true
     };
 
     if should_recenter {
-      window.set_floating_placement(
-        window
-          .floating_placement()
-          .translate_to_center(&workspace.to_rect()?),
-      );
+      let clamped = Rect::from_xy(
+        placement.x(),
+        placement.y(),
+        placement.width().min(workspace_rect.width()),
+        placement.height().min(workspace_rect.height()),
+      )
+      .translate_to_center(&workspace_rect);
+      window.set_floating_placement(clamped);
     }
   }
 

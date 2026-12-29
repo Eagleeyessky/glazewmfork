@@ -17,6 +17,7 @@ use wm_platform::{MouseButton, MouseControlEvent, MouseEvent};
 use crate::{
   commands::general::{
     cancel_window_animation, clear_border_overlay_follower,
+    clear_drag_preview_animation,
   },
   events::{handle_window_moved_or_resized_end, update_drag_state},
   traits::WindowGetters,
@@ -147,9 +148,19 @@ pub fn handle_mouse_move(
         .monitor()
         .context("Focused container has no monitor.")?;
 
-      // Avoid setting focus to the same monitor.
+      // Avoid setting focus to the same monitor, and avoid focusing a
+      // hidden scratchpad on an otherwise-empty monitor.
       if cursor_monitor.id() != focused_monitor.id() {
-        set_focused_descendant(&cursor_monitor.as_container(), None);
+        let target = cursor_monitor
+          .displayed_workspace()
+          .and_then(|ws| {
+            let found = ws
+              .descendant_focus_order()
+              .find(|c| !state.hidden_scratchpads.contains(&c.id()));
+            found.or_else(|| Some(ws.into()))
+          })
+          .unwrap_or_else(|| cursor_monitor.as_container());
+        set_focused_descendant(&target, None);
         state.pending_sync.queue_focus_change();
       }
     }
@@ -196,6 +207,7 @@ pub fn handle_mouse_control(
           .and_then(|c| c.as_window_container().ok())
         else {
           state.active_mouse_control = None;
+          clear_drag_preview_animation();
           state.drag_preview_overlay.hide();
           return Ok(());
         };
@@ -246,7 +258,13 @@ pub fn handle_mouse_control(
         });
 
         if matches!(active.mode, MouseControlMode::Move) {
-          update_drag_state(&window, &new_visible_rect, state, config)?;
+          update_drag_state(
+            &window,
+            &new_visible_rect,
+            Some(&position),
+            state,
+            config,
+          )?;
         }
       }
       MouseControlEvent::DragEnd => {
@@ -369,6 +387,7 @@ fn finish_active_mouse_control(
     .container_by_id(active.window_id)
     .and_then(|c| c.as_window_container().ok())
   else {
+    clear_drag_preview_animation();
     state.drag_preview_overlay.hide();
     return Ok(());
   };

@@ -7,7 +7,7 @@ use crate::{
       detach_container, flatten_child_split_containers,
       set_focused_descendant,
     },
-    general::cancel_window_animation,
+    general::{cancel_window_animation, clear_drag_preview_animation},
     workspace::repair_master_stack_after_removal,
   },
   models::WindowContainer,
@@ -37,12 +37,22 @@ pub fn unmanage_window(
     .is_some_and(|mc| mc.window_id == window_id)
   {
     state.active_mouse_control = None;
+    clear_drag_preview_animation();
     state.drag_preview_overlay.hide();
   }
   if window.active_drag().is_some() {
+    clear_drag_preview_animation();
     state.drag_preview_overlay.hide();
   }
   cancel_window_animation(native_id);
+  wm_platform::forget_window_handle(native_id);
+  if state
+    .prev_effects_window
+    .as_ref()
+    .is_some_and(|prev| prev.id() == window_id)
+  {
+    state.prev_effects_window = None;
+  }
   state.last_rendered_rects.remove(&native_id);
   state.window_effect_overrides.remove(&native_id);
   state.initialized_effect_windows.remove(&native_id);
@@ -88,8 +98,12 @@ pub fn unmanage_window(
       Some(std::time::Instant::now());
   }
 
-  // Sibling containers need to be redrawn if the window was tiling.
+  // Sibling containers need to be redrawn if the window was tiling, and
+  // focused effects updated (e.g. `hide_on_single_window` borders when
+  // dropping from 2 -> 1 tiling windows, even if the closed window wasn't
+  // focused).
   if window.state() == WindowState::Tiling {
+    state.pending_sync.queue_focused_effect_update();
     if repaired_master_stack {
       if let Some(ws) = workspace {
         state

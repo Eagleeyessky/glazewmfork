@@ -1,6 +1,6 @@
 use tokio::sync::mpsc;
 
-use crate::{platform_impl, Dispatcher, Point};
+use crate::{platform_impl, Dispatcher, Point, WindowId};
 
 /// Bitmask flags for exact modifier matching in [`MouseControlsHook`].
 pub(crate) const MOD_ALT: u8 = 0b0001;
@@ -115,6 +115,17 @@ impl MouseControlsHook {
 /// and releasing `Win` does not open the Start Menu.
 pub fn suppress_modifier_menu() {
   platform_impl::suppress_modifier_menu();
+}
+
+/// Updates the set of managed, eligible window handles that
+/// [`MouseControlsHook`] is allowed to intercept on modifier + click.
+///
+/// Clicks over the desktop, taskbar, ignored apps, or fullscreen games
+/// pass straight through to the OS untouched.
+pub fn update_mouse_control_targets(
+  targets: impl IntoIterator<Item = WindowId>,
+) {
+  platform_impl::update_mouse_control_targets(targets);
 }
 
 #[cfg(test)]

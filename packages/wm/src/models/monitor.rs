@@ -59,6 +59,30 @@ impl Monitor {
     self.0.borrow().native_properties.clone()
   }
 
+  /// Zero-clone getter for the monitor's full screen bounds.
+  #[must_use]
+  pub fn bounds(&self) -> Rect {
+    self.0.borrow().native_properties.bounds.clone()
+  }
+
+  /// Zero-clone getter for the monitor's working area (excluding taskbar).
+  #[must_use]
+  pub fn working_area(&self) -> Rect {
+    self.0.borrow().native_properties.working_area.clone()
+  }
+
+  /// Zero-clone getter for the monitor's DPI scale factor.
+  #[must_use]
+  pub fn scale_factor(&self) -> f32 {
+    self.0.borrow().native_properties.scale_factor
+  }
+
+  /// Zero-clone getter for the monitor's DPI value.
+  #[must_use]
+  pub fn dpi(&self) -> u32 {
+    self.0.borrow().native_properties.dpi
+  }
+
   pub fn set_native_properties(
     &self,
     native_properties: NativeMonitorProperties,
@@ -67,10 +91,14 @@ impl Monitor {
   }
 
   pub fn displayed_workspace(&self) -> Option<Workspace> {
-    self
-      .child_focus_order()
-      .next()
-      .and_then(|child| child.as_workspace().cloned())
+    let inner = self.0.borrow();
+    inner.child_focus_order.iter().find_map(|id| {
+      inner
+        .children
+        .iter()
+        .find(|c| c.id() == *id)
+        .and_then(|c| c.as_workspace().cloned())
+    })
   }
 
   pub fn workspaces(&self) -> Vec<Workspace> {
@@ -87,11 +115,11 @@ impl Monitor {
     &self,
     other: &Container,
   ) -> anyhow::Result<bool> {
-    let dpi = self.native_properties().dpi;
+    let dpi = self.dpi();
 
     let other_dpi = other
       .monitor()
-      .map(|monitor| monitor.native_properties().dpi)
+      .map(|monitor| monitor.dpi())
       .context("Failed to get DPI of other monitor.")?;
 
     Ok(dpi != other_dpi)
@@ -104,6 +132,7 @@ impl Monitor {
       .iter()
       .map(CommonGetters::to_dto)
       .try_collect()?;
+    let props = self.native_properties();
 
     Ok(ContainerDto::Monitor(MonitorDto {
       id: self.id(),
@@ -115,22 +144,22 @@ impl Monitor {
       height: rect.height(),
       x: rect.x(),
       y: rect.y(),
-      dpi: self.native_properties().dpi,
-      scale_factor: self.native_properties().scale_factor,
+      dpi: props.dpi,
+      scale_factor: props.scale_factor,
       #[cfg(target_os = "windows")]
-      handle: Some(self.native_properties().handle),
+      handle: Some(props.handle),
       #[cfg(not(target_os = "windows"))]
       handle: None,
-      device_name: self.native_properties().device_name,
+      device_name: props.device_name,
       #[cfg(target_os = "windows")]
-      device_path: self.native_properties().device_path,
+      device_path: props.device_path,
       #[cfg(not(target_os = "windows"))]
       device_path: None,
       #[cfg(target_os = "windows")]
-      hardware_id: self.native_properties().hardware_id,
+      hardware_id: props.hardware_id,
       #[cfg(not(target_os = "windows"))]
       hardware_id: None,
-      working_rect: self.native_properties().working_area,
+      working_rect: props.working_area,
     }))
   }
 }

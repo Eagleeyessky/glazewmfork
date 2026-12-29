@@ -1,6 +1,6 @@
 use anyhow::Context;
 use tracing::info;
-use wm_common::{TilingDirection, TilingLayout, WmEvent};
+use wm_common::{SubscribableEvent, TilingDirection, TilingLayout, WmEvent};
 
 use crate::{
   commands::container::{
@@ -61,9 +61,11 @@ pub fn set_workspace_layout(
     .queue_workspace_to_reorder(workspace.clone())
     .queue_focused_effect_update();
 
-  state.emit_event(WmEvent::WorkspaceUpdated {
-    updated_workspace: workspace.to_dto()?,
-  });
+  state.emit_event_lazy(&SubscribableEvent::WorkspaceUpdated, || {
+    Ok(WmEvent::WorkspaceUpdated {
+      updated_workspace: workspace.to_dto()?,
+    })
+  })?;
 
   Ok(())
 }
@@ -131,9 +133,11 @@ pub fn adjust_master_ratio(
     .pending_sync
     .queue_container_to_redraw(workspace.clone());
 
-  state.emit_event(WmEvent::WorkspaceUpdated {
-    updated_workspace: workspace.to_dto()?,
-  });
+  state.emit_event_lazy(&SubscribableEvent::WorkspaceUpdated, || {
+    Ok(WmEvent::WorkspaceUpdated {
+      updated_workspace: workspace.to_dto()?,
+    })
+  })?;
 
   Ok(())
 }

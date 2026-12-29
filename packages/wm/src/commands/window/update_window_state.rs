@@ -1,6 +1,6 @@
 use anyhow::Context;
 use tracing::{info, warn};
-use wm_common::{TilingLayout, WindowState, WmEvent};
+use wm_common::{SubscribableEvent, TilingLayout, WindowState, WmEvent};
 
 use crate::{
   commands::{
@@ -39,11 +39,11 @@ pub fn update_window_state(
     _ => set_non_tiling(window, target_state, state),
   }?;
 
-  if let Ok(dto) = updated.to_dto() {
-    state.emit_event(WmEvent::WindowUpdated {
-      updated_window: dto,
-    });
-  }
+  let _ = state.emit_event_lazy(&SubscribableEvent::WindowUpdated, || {
+    Ok(WmEvent::WindowUpdated {
+      updated_window: updated.to_dto()?,
+    })
+  });
 
   Ok(updated)
 }
@@ -157,6 +157,16 @@ fn set_non_tiling(
   }
 
   let workspace = window.workspace().context("No workspace.")?;
+
+  // Unpin sticky windows when transitioning to Minimized or Fullscreen so
+  // workspace switches do not keep relocating them across workspaces.
+  if matches!(
+    target_state,
+    WindowState::Minimized | WindowState::Fullscreen(_)
+  ) && state.sticky_windows.remove(&window.id())
+  {
+    window.set_is_sticky(false);
+  }
 
   match window {
     WindowContainer::NonTilingWindow(window) => {

@@ -22,6 +22,10 @@ impl OverlayWindow {
 
   /// No-op on macOS.
   #[allow(clippy::unused_self)]
+  pub(crate) fn ensure_z_order(&self, _z_order: OverlayZOrder) {}
+
+  /// No-op on macOS.
+  #[allow(clippy::unused_self)]
   pub(crate) fn hide(&self) {}
 }
 

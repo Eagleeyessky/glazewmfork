@@ -55,12 +55,41 @@ pub fn move_window_in_direction(
   }
 }
 
+#[allow(clippy::too_many_lines)]
 fn move_tiling_window(
   window_to_move: TilingWindow,
   direction: &Direction,
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
+  let workspace = window_to_move.workspace().context("No workspace.")?;
+  let active_layout =
+    workspace.effective_layout(config.value.window_behavior.layout);
+
+  // In Monocle layout, never mutate hidden underlying splits; allow moving
+  // across monitors cleanly.
+  if active_layout == TilingLayout::Monocle {
+    return move_to_workspace_in_direction(
+      &window_to_move.into(),
+      direction,
+      state,
+      config,
+    );
+  }
+
+  // In Columns layout, keep the workspace strictly horizontal: Up/Down
+  // only cross monitors instead of inverting the workspace to Vertical.
+  if active_layout == TilingLayout::Columns
+    && matches!(direction, Direction::Up | Direction::Down)
+  {
+    return move_to_workspace_in_direction(
+      &window_to_move.into(),
+      direction,
+      state,
+      config,
+    );
+  }
+
   // Flatten the parent split container if it only contains the window.
   if let Some(split_parent) = window_to_move
     .parent()
@@ -83,12 +112,19 @@ fn move_tiling_window(
     if let Some(sibling) =
       tiling_sibling_in_direction(&window_to_move, direction)
     {
-      return move_to_sibling_container(
+      let res = move_to_sibling_container(
         window_to_move,
         sibling,
         direction,
         state,
       );
+      if active_layout == TilingLayout::MasterStack {
+        let _ = repair_master_stack_after_removal(&workspace);
+        state
+          .pending_sync
+          .queue_containers_to_redraw(workspace.tiling_children());
+      }
+      return res;
     }
   }
 
@@ -116,7 +152,16 @@ fn move_tiling_window(
 
   match target_ancestor {
     // If there is no suitable ancestor, then change the tiling direction
-    // of the workspace.
+    // of the workspace (except in `MasterStack`, where we preserve the
+    // master/stack axis and try cross-monitor movement instead).
+    None if active_layout == TilingLayout::MasterStack => {
+      move_to_workspace_in_direction(
+        &window_to_move.into(),
+        direction,
+        state,
+        config,
+      )
+    }
     None => invert_workspace_tiling_direction(
       window_to_move,
       direction,
@@ -125,12 +170,21 @@ fn move_tiling_window(
     ),
     // Otherwise, move the container into the given ancestor. This could
     // simply be the container's direct parent.
-    Some(target_ancestor) => insert_into_ancestor(
-      &window_to_move,
-      &target_ancestor,
-      direction,
-      state,
-    ),
+    Some(target_ancestor) => {
+      let res = insert_into_ancestor(
+        &window_to_move,
+        &target_ancestor,
+        direction,
+        state,
+      );
+      if active_layout == TilingLayout::MasterStack {
+        let _ = repair_master_stack_after_removal(&workspace);
+        state
+          .pending_sync
+          .queue_containers_to_redraw(workspace.tiling_children());
+      }
+      res
+    }
   }
 }
 

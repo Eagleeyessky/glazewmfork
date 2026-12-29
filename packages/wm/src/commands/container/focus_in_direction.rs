@@ -102,7 +102,7 @@ pub fn focus_in_direction(
   Ok(())
 }
 
-fn monocle_focus_target(
+pub(crate) fn monocle_focus_target(
   origin_container: &Container,
   workspace: &crate::models::Workspace,
   direction: &Direction,

@@ -465,6 +465,10 @@ impl NativeWindow {
     rect: &Rect,
     flags: SET_WINDOW_POS_FLAGS,
   ) -> crate::Result<()> {
+    if !flags.contains(SWP_NOZORDER) {
+      let _ = bump_z_order_generation(self.handle);
+    }
+
     let z_order_hwnd = match z_order {
       WindowZOrder::TopMost => HWND_TOPMOST,
       WindowZOrder::Top => HWND_TOP,
@@ -642,27 +646,36 @@ impl NativeWindow {
 
     unsafe { SetWindowPos(self.hwnd(), z_order_hwnd, 0, 0, 0, 0, flags) }?;
 
-    // Z-order can sometimes still be incorrect after the above call.
-    // Guard with a generation token and validate any target HWND before
-    // retrying so stale or destroyed targets cannot corrupt stacking.
+    // Always bump generation so any earlier pending retry is cancelled.
     let handle = self.handle;
-    let z_order_raw = z_order_hwnd.0;
-    let is_after_window = matches!(z_order, WindowZOrder::AfterWindow(_));
     let gen = bump_z_order_generation(handle);
-    task::spawn(async move {
-      tokio::time::sleep(Duration::from_millis(10)).await;
-      if !is_latest_z_order_generation(handle, gen) {
-        return;
-      }
-      let hwnd = HWND(handle);
-      let target = HWND(z_order_raw);
-      if unsafe { IsWindow(hwnd) }.as_bool()
-        && (!is_after_window || unsafe { IsWindow(target) }.as_bool())
-      {
-        let _ =
-          unsafe { SetWindowPos(hwnd, target, 0, 0, 0, 0, flags) };
-      }
-    });
+
+    // Only retry relative/topmost stacking (`AfterWindow` / `TopMost`).
+    // Retrying `WindowZOrder::Normal` (`HWND_NOTOPMOST`) after 10 ms would
+    // raise the focused window right back *above* its non-topmost focus
+    // border overlay.
+    if matches!(
+      z_order,
+      WindowZOrder::AfterWindow(_) | WindowZOrder::TopMost
+    ) {
+      let z_order_raw = z_order_hwnd.0;
+      let is_after_window =
+        matches!(z_order, WindowZOrder::AfterWindow(_));
+      task::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        if !is_latest_z_order_generation(handle, gen) {
+          return;
+        }
+        let hwnd = HWND(handle);
+        let target = HWND(z_order_raw);
+        if unsafe { IsWindow(hwnd) }.as_bool()
+          && (!is_after_window || unsafe { IsWindow(target) }.as_bool())
+        {
+          let _ =
+            unsafe { SetWindowPos(hwnd, target, 0, 0, 0, 0, flags) };
+        }
+      });
+    }
 
     Ok(())
   }
@@ -1210,6 +1223,10 @@ pub(crate) fn defer_window_positions(
   let mut fallback = false;
 
   for &(window, z_order, rect, flags) in updates {
+    if !flags.contains(SWP_NOZORDER) {
+      let _ = bump_z_order_generation(window.inner.handle);
+    }
+
     let z_order_hwnd = match z_order {
       WindowZOrder::TopMost => HWND_TOPMOST,
       WindowZOrder::Top => HWND_TOP,
@@ -1248,6 +1265,19 @@ pub(crate) fn defer_window_positions(
   }
 
   Ok(())
+}
+
+/// Implements [`crate::forget_window_handle`].
+pub(crate) fn forget_window_handle(window_id: WindowId) {
+  let handle = window_id.0;
+  wm_layered_windows()
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .remove(&handle);
+  z_order_generations()
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .remove(&handle);
 }
 
 /// Gets the `NativeWindow` instance of the desktop window.

@@ -4,7 +4,7 @@ use wm_common::{
   FloatingStateConfig, FullscreenStateConfig, HideMethod, WindowState,
 };
 #[cfg(target_os = "windows")]
-use wm_platform::{NativeWindowWindowsExt, OverlayStyle, OverlayZOrder};
+use wm_platform::{NativeWindowWindowsExt, OverlayStyle};
 #[cfg(target_os = "macos")]
 use wm_platform::{LengthValue, MouseButton, RectDelta};
 use wm_platform::{NativeWindow, Rect};
@@ -12,7 +12,11 @@ use wm_platform::{NativeWindow, Rect};
 use crate::{
   commands::{
     container::{flatten_split_container, move_container_within_tree},
-    general::{cancel_window_animation, clear_border_overlay_follower},
+    general::{
+      animate_drag_preview, cancel_window_animation,
+      clear_border_overlay_follower, clear_drag_preview_animation,
+      is_window_animating,
+    },
     window::update_window_state,
   },
   events::handle_window_moved_or_resized_end,
@@ -38,12 +42,18 @@ pub fn handle_window_moved_or_resized(
 
   if let Some(window) = found_window {
     // Ignore OS `EVENT_OBJECT_LOCATIONCHANGE` echoes while a manual
-    // modifier + mouse drag/resize owns this window.
+    // modifier + mouse drag/resize owns this window, OR while GlazeWM's
+    // own DWM animation worker is stepping this window (prevents clobbering
+    // floating placements, `Spring` overshoot false-fullscreen triggers,
+    // and hundreds of wasted DWM syscalls/sec).
     #[cfg(target_os = "windows")]
     if state
       .active_mouse_control
       .as_ref()
       .is_some_and(|mc| mc.window_id == window.id())
+      || (!is_interactive_start
+        && !is_interactive_end
+        && is_window_animating(window.native().id()))
     {
       return Ok(());
     }
@@ -82,7 +92,13 @@ pub fn handle_window_moved_or_resized(
         return handle_window_moved_or_resized_end(&window, state, config);
       }
 
-      return update_drag_state(&window, &frame_position, state, config);
+      return update_drag_state(
+        &window,
+        &frame_position,
+        None,
+        state,
+        config,
+      );
     }
 
     let old_is_maximized = window.native_properties().is_maximized;
@@ -205,7 +221,7 @@ pub fn handle_window_moved_or_resized(
       }));
 
       #[cfg(target_os = "windows")]
-      update_drag_state(&window, &frame_position, state, config)?;
+      update_drag_state(&window, &frame_position, None, state, config)?;
 
       return Ok(());
     }
@@ -440,6 +456,8 @@ pub fn update_floating_window_position(
 pub(crate) fn update_drag_state(
   window: &WindowContainer,
   frame_position: &Rect,
+  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+  cursor_override: Option<&wm_platform::Point>,
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
@@ -545,8 +563,7 @@ pub(crate) fn update_drag_state(
   }
 
   // Update interactive drop-zone preview overlay while dragging a tiling
-  // window (Windows-only; caller-side deduped & coalesced in
-  // `OverlayWindow`).
+  // window (Windows-only; animated morph + alpha fade-in on DWM VSync).
   #[cfg(target_os = "windows")]
   {
     let preview_cfg = &config.value.window_effects.drag_preview;
@@ -555,14 +572,12 @@ pub(crate) fn update_drag_state(
       && matches!(current_window.state(), WindowState::Floating(_))
       && preview_cfg.enabled
     {
-      clear_border_overlay_follower();
-      state.border_overlay.hide();
+      let cursor_pos = cursor_override
+        .cloned()
+        .or_else(|| state.dispatcher.cursor_position().ok());
 
-      if let Some((preview_rect, scale_factor)) = state
-        .dispatcher
-        .cursor_position()
-        .ok()
-        .and_then(|pos| {
+      if let Some((preview_rect, scale_factor)) =
+        cursor_pos.and_then(|pos| {
           let rect = crate::events::compute_drop_preview_rect(
             &current_window,
             &pos,
@@ -593,15 +608,20 @@ pub(crate) fn update_drag_state(
             .max(0.0) as u32,
           glow_radius: 0,
           glow_intensity: 0.0,
+          edge_insets: None,
+          inner_highlight: true,
         };
-        // Place the translucent drop-zone preview cleanly *underneath*
-        // the dragged window (like Win11 Snap Assist / Hyprland).
-        state.drag_preview_overlay.show(
+        let animate = config.value.animations.enabled
+          && config.value.animations.duration_ms > 0;
+        animate_drag_preview(
+          &state.drag_preview_overlay,
           &preview_rect,
           &style,
-          OverlayZOrder::Below(current_window.native().id()),
+          current_window.native().id(),
+          animate,
         );
       } else {
+        clear_drag_preview_animation();
         state.drag_preview_overlay.hide();
       }
     }

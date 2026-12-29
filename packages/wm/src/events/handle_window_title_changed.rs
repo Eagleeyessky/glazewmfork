@@ -1,5 +1,7 @@
 use tracing::info;
-use wm_common::{try_warn, WindowRuleEvent, WmEvent};
+use wm_common::{
+  try_warn, SubscribableEvent, WindowRuleEvent, WmEvent,
+};
 use wm_platform::NativeWindow;
 
 use crate::{
@@ -36,9 +38,11 @@ pub fn handle_window_title_changed(
       state,
       config,
     )? {
-      state.emit_event(WmEvent::WindowTitleChanged {
-        window: window.to_dto()?,
-      });
+      state.emit_event_lazy(&SubscribableEvent::WindowTitleChanged, || {
+        Ok(WmEvent::WindowTitleChanged {
+          window: window.to_dto()?,
+        })
+      })?;
     }
   }
 

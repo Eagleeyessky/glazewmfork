@@ -6,8 +6,12 @@ use wm_platform::{LengthValue, Point, Rect};
 
 use crate::{
   commands::{
-    container::{move_container_within_tree, wrap_in_split_container},
-    window::{set_window_size, update_window_state},
+    container::{
+      enforce_master_ratio, move_container_within_tree,
+      wrap_in_split_container,
+    },
+    general::clear_drag_preview_animation,
+    window::{layout_insertion_target, set_window_size, update_window_state},
   },
   events::update_floating_window_position,
   models::{
@@ -29,11 +33,13 @@ use crate::{
 ///
 /// TODO: Move this to a better location - maybe a new `active_drag_ext`
 /// mod.
+#[allow(clippy::too_many_lines)]
 pub fn handle_window_moved_or_resized_end(
   window: &WindowContainer,
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
+  clear_drag_preview_animation();
   state.drag_preview_overlay.hide();
 
   let Some(active_drag) = window.active_drag() else {
@@ -113,6 +119,21 @@ pub fn handle_window_moved_or_resized_end(
         window.set_active_drag(None);
         state.pending_sync.queue_focused_effect_update();
       } else {
+        // Record the window's actual post-drag outer frame in
+        // `last_rendered_rects` so animations glide smoothly from where
+        // the user dropped it instead of teleporting back to pre-drag.
+        let post_drag_frame = window.native_properties().frame;
+        #[cfg(target_os = "windows")]
+        let rendered_rect = window.total_border_delta().map_or_else(
+          |_| post_drag_frame.clone(),
+          |delta| post_drag_frame.apply_delta(&delta, None),
+        );
+        #[cfg(not(target_os = "windows"))]
+        let rendered_rect = post_drag_frame;
+        state
+          .last_rendered_rects
+          .insert(window.native().id(), rendered_rect);
+
         // Window is a temporary floating window that should be
         // reverted back to tiling.
         let window = drop_as_tiling_window(window, state, config)?;
@@ -127,6 +148,19 @@ pub fn handle_window_moved_or_resized_end(
       );
 
       let frame = window.native_properties().frame;
+
+      // Keep `last_rendered_rects` synced with the resized frame so any
+      // snap-back animation starts from the actual post-resize bounds.
+      #[cfg(target_os = "windows")]
+      let rendered_rect = window.total_border_delta().map_or_else(
+        |_| frame.clone(),
+        |delta| frame.apply_delta(&delta, None),
+      );
+      #[cfg(not(target_os = "windows"))]
+      let rendered_rect = frame.clone();
+      state
+        .last_rendered_rects
+        .insert(window.native().id(), rendered_rect);
 
       // In Monocle layout, do not write the fullscreen-ish monocle frame
       // dimensions back into underlying split proportions.
@@ -179,6 +213,55 @@ fn drop_as_tiling_window(
     .and_then(|monitor| monitor.displayed_workspace())
     .or_else(|| moved_window.workspace())
     .context("Couldn't find workspace for window drop.")?;
+
+  // Respect Monocle / Columns / MasterStack workspace layout invariants on
+  // drop instead of creating arbitrary nested splits inside them.
+  let target_layout =
+    mouse_workspace.effective_layout(config.value.window_behavior.layout);
+  if matches!(
+    target_layout,
+    wm_common::TilingLayout::Monocle
+      | wm_common::TilingLayout::Columns
+      | wm_common::TilingLayout::MasterStack
+  ) {
+    moved_window.set_insertion_target(None);
+    if moved_window
+      .workspace()
+      .is_none_or(|ws| ws.id() != mouse_workspace.id())
+    {
+      move_container_within_tree(
+        &moved_window.clone().into(),
+        &mouse_workspace.clone().into(),
+        mouse_workspace.child_count(),
+        state,
+      )?;
+    }
+
+    let (target_parent, target_index) =
+      layout_insertion_target(&mouse_workspace, None, config)?;
+    let moved_window = update_window_state(
+      moved_window.as_window_container()?,
+      WindowState::Tiling,
+      state,
+      config,
+    )?;
+    if moved_window
+      .parent()
+      .is_none_or(|p| p.id() != target_parent.id())
+    {
+      move_container_within_tree(
+        &moved_window.clone().into(),
+        &target_parent,
+        target_index,
+        state,
+      )?;
+    }
+    enforce_master_ratio(&mouse_workspace, config);
+    state
+      .pending_sync
+      .queue_container_to_redraw(mouse_workspace);
+    return Ok(moved_window);
+  }
 
   // Get the workspace, split containers, and other windows under the
   // dragged window.
@@ -344,24 +427,22 @@ pub(crate) fn compute_drop_preview_rect(
     .children()
     .into_iter()
     .filter_map(|container| container.as_tiling_container().ok())
-    .fold(None, |acc: Option<TilingContainer>, container| {
-      let Ok(rect) = container.to_rect() else {
-        return acc;
-      };
-      match acc {
-        Some(prev) => {
-          let prev_dist = prev
-            .to_rect()
-            .map_or(f32::MAX, |r| r.distance_to_point(mouse_pos));
-          if prev_dist < rect.distance_to_point(mouse_pos) {
-            Some(prev)
-          } else {
-            Some(container)
+    .fold(
+      None,
+      |acc: Option<(TilingContainer, f32)>, container| {
+        let Ok(rect) = container.to_rect() else {
+          return acc;
+        };
+        let dist = rect.distance_to_point(mouse_pos);
+        match acc {
+          Some((prev, prev_dist)) if prev_dist < dist => {
+            Some((prev, prev_dist))
           }
+          _ => Some((container, dist)),
         }
-        None => Some(container),
-      }
-    })?;
+      },
+    )
+    .map(|(container, _)| container)?;
 
   let nearest_rect = nearest_container.to_rect().ok()?;
   Some(drop_preview_half_rect(

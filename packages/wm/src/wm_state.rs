@@ -1,5 +1,9 @@
 use std::{
   collections::{HashMap, HashSet},
+  sync::{
+    atomic::{AtomicU32, Ordering},
+    Arc,
+  },
   time::Instant,
 };
 
@@ -7,7 +11,9 @@ use anyhow::Context;
 use tokio::sync::mpsc::{self};
 use tracing::warn;
 use uuid::Uuid;
-use wm_common::{BindingModeConfig, HideCorner, WindowState, WmEvent};
+use wm_common::{
+  BindingModeConfig, HideCorner, SubscribableEvent, WindowState, WmEvent,
+};
 #[cfg(target_os = "windows")]
 use wm_platform::{
   BackdropStyle, CornerStyle, NativeWindowWindowsExt, OpacityValue,
@@ -167,11 +173,20 @@ pub struct WmState {
   /// Whether the OS focused window is the same as the WM focused window.
   pub is_focus_synced: bool,
 
+  /// Whether the WM is currently evaluating `Manage` window rules for a
+  /// newly discovered window (suppresses OS focus stealing if a rule
+  /// immediately ignores the popup/launcher).
+  pub is_managing_window: bool,
+
   /// Whether the initial state has been populated.
   has_initialized: bool,
 
   /// Sender for emitting WM-related events.
   event_tx: mpsc::UnboundedSender<WmEvent>,
+
+  /// Shared bitmask of `SubscribableEvent` types with active IPC
+  /// subscribers (enables zero-cost lazy DTO skipping when unsubscribed).
+  subscribed_event_mask: Option<Arc<AtomicU32>>,
 
   /// Sender for gracefully shutting down the WM.
   exit_tx: mpsc::UnboundedSender<()>,
@@ -211,10 +226,18 @@ impl WmState {
       ignored_windows: Vec::new(),
       is_paused: false,
       is_focus_synced: false,
+      is_managing_window: false,
       has_initialized: false,
       event_tx,
+      subscribed_event_mask: None,
       exit_tx,
     }
+  }
+
+  /// Attaches the live IPC subscribed-event bitmask so high-frequency
+  /// events skip recursive `to_dto()` serialization when unsubscribed.
+  pub fn set_subscribed_event_mask(&mut self, mask: Arc<AtomicU32>) {
+    self.subscribed_event_mask = Some(mask);
   }
 
   /// Populates the initial WM state by creating containers for all
@@ -463,15 +486,23 @@ impl WmState {
       .collect()
   }
 
-  /// Gets window that corresponds to the given `NativeWindow`.
+  /// Gets window that corresponds to the given `NativeWindow` using a
+  /// zero-allocation DFS walk.
   pub fn window_from_native(
     &self,
     native_window: &NativeWindow,
   ) -> Option<WindowContainer> {
     self
-      .windows()
-      .into_iter()
-      .find(|window| &*window.native() == native_window)
+      .root_container
+      .find_window_by_native_id(native_window.id())
+  }
+
+  /// Zero-allocation check for whether any managed window currently has
+  /// an active interactive drag.
+  #[cfg(target_os = "windows")]
+  #[must_use]
+  pub fn has_active_drag(&self) -> bool {
+    self.root_container.has_active_drag_descendant()
   }
 
   pub fn workspace_by_name(
@@ -603,44 +634,64 @@ impl WmState {
       WorkspaceTarget::Next => {
         let workspaces = &config.value.workspaces;
         let origin_name = origin_workspace.config().name.clone();
-        let origin_index = workspaces
+        if let Some(origin_index) = workspaces
           .iter()
           .position(|workspace| workspace.name == origin_name)
-          .context("Failed to get index of given workspace.")?;
+        {
+          let next_workspace_config = workspaces
+            .get(origin_index + 1)
+            .or_else(|| workspaces.first());
 
-        let next_workspace_config = workspaces
-          .get(origin_index + 1)
-          .or_else(|| workspaces.first());
+          let next_workspace_name =
+            next_workspace_config.map(|config| config.name.clone());
 
-        let next_workspace_name =
-          next_workspace_config.map(|config| config.name.clone());
+          let next_workspace = next_workspace_name
+            .as_ref()
+            .and_then(|name| self.workspace_by_name(name));
 
-        let next_workspace = next_workspace_name
-          .as_ref()
-          .and_then(|name| self.workspace_by_name(name));
-
-        (next_workspace_name, next_workspace)
+          (next_workspace_name, next_workspace)
+        } else {
+          // Renamed runtime workspace: fall back gracefully to sorted
+          // active workspaces rather than erroring.
+          let active = self.sorted_workspaces(config);
+          let next = active
+            .iter()
+            .position(|w| w.id() == origin_workspace.id())
+            .and_then(|idx| active.get(idx + 1).or_else(|| active.first()))
+            .cloned();
+          (next.as_ref().map(|w| w.config().name), next)
+        }
       }
       WorkspaceTarget::Previous => {
         let workspaces = &config.value.workspaces;
         let origin_name = origin_workspace.config().name.clone();
-        let origin_index = workspaces
+        if let Some(origin_index) = workspaces
           .iter()
           .position(|workspace| workspace.name == origin_name)
-          .context("Failed to get index of given workspace.")?;
+        {
+          let previous_workspace_config = workspaces.get(
+            origin_index.checked_sub(1).unwrap_or(workspaces.len() - 1),
+          );
 
-        let previous_workspace_config = workspaces.get(
-          origin_index.checked_sub(1).unwrap_or(workspaces.len() - 1),
-        );
+          let previous_workspace_name =
+            previous_workspace_config.map(|config| config.name.clone());
 
-        let previous_workspace_name =
-          previous_workspace_config.map(|config| config.name.clone());
+          let previous_workspace = previous_workspace_name
+            .as_ref()
+            .and_then(|name| self.workspace_by_name(name));
 
-        let previous_workspace = previous_workspace_name
-          .as_ref()
-          .and_then(|name| self.workspace_by_name(name));
-
-        (previous_workspace_name, previous_workspace)
+          (previous_workspace_name, previous_workspace)
+        } else {
+          let active = self.sorted_workspaces(config);
+          let prev = active
+            .iter()
+            .position(|w| w.id() == origin_workspace.id())
+            .and_then(|idx| {
+              active.get(idx.checked_sub(1).unwrap_or(active.len() - 1))
+            })
+            .cloned();
+          (prev.as_ref().map(|w| w.config().name), prev)
+        }
       }
 
       WorkspaceTarget::Direction(direction) => {
@@ -679,10 +730,38 @@ impl WmState {
       .collect()
   }
 
-  /// Gets the currently focused container. This can either be a window or
-  /// a workspace without any descendant windows.
+  /// Gets the currently focused container in O(depth) with zero heap
+  /// allocations.
   pub fn focused_container(&self) -> Option<Container> {
-    self.root_container.descendant_focus_order().next()
+    self.root_container.first_focused_descendant()
+  }
+
+  /// Lazily constructs and emits a `WmEvent` ONLY if the WM is
+  /// initialized, unpaused, AND at least one IPC subscriber is listening
+  /// for `event_type` — skipping recursive `to_dto()` tree serialization
+  /// on unsubscribed hot paths (e.g. `WindowTitleChanged`, `FocusChanged`).
+  pub fn emit_event_lazy<F>(
+    &self,
+    event_type: &SubscribableEvent,
+    build: F,
+  ) -> anyhow::Result<()>
+  where
+    F: FnOnce() -> anyhow::Result<WmEvent>,
+  {
+    if !self.has_initialized || self.is_paused {
+      return Ok(());
+    }
+
+    if let Some(mask) = &self.subscribed_event_mask {
+      let bit = crate::ipc_server::subscribable_event_bit(event_type);
+      if (mask.load(Ordering::Relaxed) & bit) == 0 {
+        return Ok(());
+      }
+    }
+
+    let event = build()?;
+    self.emit_event(event);
+    Ok(())
   }
 
   /// Emits a WM event through an MSPC channel.
@@ -708,10 +787,7 @@ impl WmState {
   }
 
   pub fn container_by_id(&self, id: Uuid) -> Option<Container> {
-    self
-      .root_container
-      .self_and_descendants()
-      .find(|container| container.id() == id)
+    self.root_container.find_descendant_by_id(id)
   }
 
   /// Gets container to focus after the given window is unmanaged,
@@ -812,6 +888,52 @@ impl WmState {
     for window in invalid_windows {
       tracing::info!("Removing invalid window: {}", window);
       unmanage_window(window, self)?;
+    }
+
+    // Clean up any non-displayed empty workspaces left behind by dead
+    // windows (relocating any hidden scratchpads first).
+    let empty_workspaces: Vec<Workspace> = self
+      .workspaces()
+      .into_iter()
+      .filter(|ws| {
+        !ws.config().keep_alive
+          && !ws.is_displayed()
+          && !ws
+            .children()
+            .iter()
+            .any(|c| !self.hidden_scratchpads.contains(&c.id()))
+      })
+      .collect();
+
+    for workspace in empty_workspaces {
+      let fallback = workspace
+        .monitor()
+        .and_then(|m| m.displayed_workspace())
+        .filter(|w| w.id() != workspace.id())
+        .or_else(|| {
+          self
+            .workspaces()
+            .into_iter()
+            .find(|w| w.id() != workspace.id())
+        });
+      if let Some(dest) = fallback {
+        let hidden: Vec<_> = workspace
+          .children()
+          .into_iter()
+          .filter(|c| self.hidden_scratchpads.contains(&c.id()))
+          .collect();
+        for child in hidden {
+          let _ = crate::commands::container::move_container_within_tree(
+            &child,
+            &dest.clone().into(),
+            dest.child_count(),
+            self,
+          );
+        }
+      }
+      let _ = crate::commands::workspace::deactivate_workspace(
+        workspace, self,
+      );
     }
 
     // Prune ignored windows that are no longer valid.

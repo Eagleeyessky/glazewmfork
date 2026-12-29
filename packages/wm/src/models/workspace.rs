@@ -117,7 +117,7 @@ impl Workspace {
     }
 
     if let Some(monitor) = self.monitor() {
-      let bounds = monitor.native_properties().bounds;
+      let bounds = monitor.bounds();
       if bounds.height() > bounds.width() {
         return TilingDirection::Vertical;
       }
@@ -238,11 +238,7 @@ impl Workspace {
   /// tiling window (across all nested splits), otherwise falls back to
   /// `outer_gap`.
   pub fn outer_gaps(&self) -> RectDelta {
-    let is_single_window = self
-      .descendants()
-      .filter(Container::is_tiling_window)
-      .nth(1)
-      .is_none();
+    let is_single_window = !self.has_multiple_tiling_windows();
 
     let gaps_config = &self.0.borrow().gaps_config;
     let gaps = if is_single_window {
@@ -268,17 +264,16 @@ impl Workspace {
 
     let gaps_config = &self.0.borrow().gaps_config;
     let scale_factor = if gaps_config.scale_with_dpi {
-      monitor.native_properties().scale_factor
+      monitor.scale_factor()
     } else {
       1.
     };
 
-    // Get the delta between the monitor's bounds and its working area.
-    let monitor_bounds = monitor.native_properties().bounds;
-    let working_area_delta = monitor
-      .native_properties()
-      .working_area
-      .delta(&monitor_bounds);
+    // Get the delta between the monitor's bounds and its working area
+    // using zero-clone getters (avoids cloning device name strings on
+    // every `to_rect()` call).
+    let monitor_bounds = monitor.bounds();
+    let working_area_delta = monitor.working_area().delta(&monitor_bounds);
 
     Ok(
       monitor_bounds

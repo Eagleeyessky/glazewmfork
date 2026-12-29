@@ -94,6 +94,20 @@ fn set_tiling_window_length(
     if container_to_resize.tiling_size() - tiling_size != 0. {
       resize_tiling_container(&container_to_resize, tiling_size);
 
+      // Persist manual master-pane resizes into `active_master_ratio` so
+      // subsequent window opens/closes in `MasterStack` respect the user's
+      // chosen split proportion instead of snapping back.
+      if let Some(workspace) = parent.as_workspace() {
+        if workspace.effective_layout_with_default()
+          == wm_common::TilingLayout::MasterStack
+        {
+          let top_children: Vec<_> = workspace.tiling_children().collect();
+          if top_children.len() == 2 {
+            workspace.set_active_master_ratio(top_children[0].tiling_size());
+          }
+        }
+      }
+
       state
         .pending_sync
         .queue_containers_to_redraw(parent.tiling_children());

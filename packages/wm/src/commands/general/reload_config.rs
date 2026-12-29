@@ -1,7 +1,7 @@
 use anyhow::Context;
 use tracing::{info, warn};
 #[cfg(target_os = "windows")]
-use wm_common::{HideMethod, ParsedConfig};
+use wm_common::{DisplayState, HideMethod, ParsedConfig};
 use wm_common::{TilingDirection, TilingLayout, WindowRuleEvent, WmEvent};
 #[cfg(target_os = "windows")]
 use wm_platform::{
@@ -26,6 +26,7 @@ use crate::{
   wm_state::WmState,
 };
 
+#[allow(clippy::too_many_lines)]
 pub fn reload_config(
   state: &mut WmState,
   config: &mut UserConfig,
@@ -41,20 +42,58 @@ pub fn reload_config(
   // Re-evaluate user config file and set its values in state.
   config.reload()?;
 
-  // Clear per-window overrides before re-evaluating window rules so
-  // deleted `set-transparency` / `set-title-bar-visibility` rules revert.
-  state.window_effect_overrides.clear();
+  // Snapshot previous per-window effect overrides before clearing so any
+  // deleted `set-transparency` / `set-title-bar-visibility` rules revert
+  // cleanly on the OS window even when global defaults are disabled.
+  let prev_overrides = std::mem::take(&mut state.window_effect_overrides);
 
-  // Re-run window rules on all active visible windows (skip hidden
-  // scratchpads and sticky windows so rules don't re-tile them).
+  // Re-run window rules on all active non-scratchpad, non-sticky windows
+  // (preserve existing overrides on skipped scratchpad/sticky windows).
+  let scratchpad_ids: std::collections::HashSet<uuid::Uuid> =
+    state.scratchpads.values().copied().collect();
   for window in state.windows() {
-    if state.hidden_scratchpads.contains(&window.id())
-      || state.sticky_windows.contains(&window.id())
+    let win_id = window.id();
+    if state.hidden_scratchpads.contains(&win_id)
+      || state.sticky_windows.contains(&win_id)
+      || scratchpad_ids.contains(&win_id)
     {
+      let native_id = window.native().id();
+      if let Some(ov) = prev_overrides.get(&native_id) {
+        state.window_effect_overrides.insert(native_id, ov.clone());
+      }
       continue;
     }
     window.set_done_window_rules(Vec::new());
     run_window_rules(window, &WindowRuleEvent::Manage, state, config)?;
+  }
+
+  // Revert OS title-bar / transparency overrides on windows whose rules
+  // were removed from the reloaded config.
+  #[cfg(target_os = "windows")]
+  for window in state.windows() {
+    let native_id = window.native().id();
+    let Some(old_ov) = prev_overrides.get(&native_id) else {
+      continue;
+    };
+    let new_ov = state.window_effect_overrides.get(&native_id);
+    if old_ov.title_bar_visible == Some(false)
+      && new_ov.and_then(|o| o.title_bar_visible) != Some(false)
+      && !config.value.window_effects.focused_window.hide_title_bar.enabled
+      && !config.value.window_effects.other_windows.hide_title_bar.enabled
+      && state.title_bar_hidden_windows.remove(&native_id)
+    {
+      let _ = window.native().set_title_bar_visibility(true);
+      window.set_is_title_bar_hidden(false);
+    }
+    if old_ov.transparency.is_some()
+      && new_ov.and_then(|o| o.transparency.as_ref()).is_none()
+      && !config.value.window_effects.focused_window.transparency.enabled
+      && !config.value.window_effects.other_windows.transparency.enabled
+    {
+      let _ = window
+        .native()
+        .set_transparency(&OpacityValue::from_alpha(u8::MAX));
+    }
   }
 
   update_workspace_configs(
@@ -69,8 +108,10 @@ pub fn reload_config(
   #[cfg(target_os = "windows")]
   update_window_effects(&old_config, state, config);
 
-  // Ensure all non-scratchpad windows are properly unhidden/uncloaked when
-  // `hide_method` is changed.
+  // When `hide_method` changes, undo the previous hide method cleanly AND
+  // reset hidden windows' `display_state` to `Shown` so `platform_sync`
+  // immediately re-hides non-displayed workspace windows under the NEW
+  // `hide_method` instead of dumping them onto the active desktop.
   #[cfg(target_os = "windows")]
   if old_config.general.hide_method != config.value.general.hide_method {
     for window in state.windows() {
@@ -93,6 +134,10 @@ pub fn reload_config(
             let _ = window.native().show();
           }
         }
+      }
+
+      if window.workspace().is_some_and(|ws| !ws.is_displayed()) {
+        window.set_display_state(DisplayState::Shown);
       }
     }
   }

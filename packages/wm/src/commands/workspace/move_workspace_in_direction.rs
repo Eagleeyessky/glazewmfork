@@ -1,12 +1,17 @@
 use anyhow::Context;
-use wm_common::WmEvent;
-use wm_platform::Direction;
+use wm_common::{TilingLayout, WmEvent};
+use wm_platform::{Direction, Rect};
 
-use super::{activate_workspace, deactivate_workspace, sort_workspaces};
+use super::{
+  activate_workspace, deactivate_workspace,
+  repair_master_stack_after_removal, sort_workspaces,
+};
 use crate::{
   commands::container::move_container_within_tree,
   models::Workspace,
-  traits::{CommonGetters, PositionGetters, WindowGetters},
+  traits::{
+    CommonGetters, PositionGetters, TilingDirectionGetters, WindowGetters,
+  },
   user_config::UserConfig,
   wm_state::WmState,
 };
@@ -47,6 +52,18 @@ pub fn move_workspace_in_direction(
       state,
     )?;
 
+    // Adapt `MasterStack` axis if moving between landscape & portrait.
+    if workspace.effective_layout(config.value.window_behavior.layout)
+      == TilingLayout::MasterStack
+    {
+      let preferred = workspace.preferred_master_direction();
+      if workspace.tiling_direction() != preferred {
+        workspace.set_tiling_direction(preferred);
+        let _ = repair_master_stack_after_removal(workspace);
+      }
+    }
+
+    let workspace_rect = workspace.to_rect()?;
     let windows = workspace
       .descendants()
       .filter_map(|descendant| descendant.as_window_container().ok());
@@ -54,11 +71,15 @@ pub fn move_workspace_in_direction(
     for window in windows {
       window.set_has_pending_dpi_adjustment(true);
 
-      window.set_floating_placement(
-        window
-          .floating_placement()
-          .translate_to_center(&workspace.to_rect()?),
-      );
+      let placement = window.floating_placement();
+      let clamped = Rect::from_xy(
+        placement.x(),
+        placement.y(),
+        placement.width().min(workspace_rect.width()),
+        placement.height().min(workspace_rect.height()),
+      )
+      .translate_to_center(&workspace_rect);
+      window.set_floating_placement(clamped);
     }
 
     state

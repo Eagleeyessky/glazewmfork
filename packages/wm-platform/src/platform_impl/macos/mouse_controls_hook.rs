@@ -1,6 +1,6 @@
 use tokio::sync::mpsc;
 
-use crate::{Dispatcher, MouseControlEvent, MouseControlModifiers};
+use crate::{Dispatcher, MouseControlEvent, MouseControlModifiers, WindowId};
 
 /// No-op macOS stub for [`crate::MouseControlsHook`].
 pub(crate) struct MouseControlsHook;
@@ -27,3 +27,8 @@ impl MouseControlsHook {
 }
 
 pub(crate) fn suppress_modifier_menu() {}
+
+pub(crate) fn update_mouse_control_targets(
+  _targets: impl IntoIterator<Item = WindowId>,
+) {
+}
