@@ -13,7 +13,8 @@ use crate::{
     TilingContainer, TilingWindow, WindowContainer,
   },
   traits::{
-    CommonGetters, PositionGetters, TilingDirectionGetters, WindowGetters,
+    CommonGetters, PositionGetters, TilingDirectionGetters,
+    TilingSizeGetters, WindowGetters,
   },
   user_config::UserConfig,
   wm_state::WmState,
@@ -41,6 +42,7 @@ pub fn move_window_in_direction(
           &non_tiling_window.into(),
           direction,
           state,
+          config,
         ),
         _ => Ok(()),
       }
@@ -94,6 +96,7 @@ fn move_tiling_window(
       &window_to_move.into(),
       direction,
       state,
+      config,
     );
   }
 
@@ -210,6 +213,7 @@ fn move_to_workspace_in_direction(
   window_to_move: &WindowContainer,
   direction: &Direction,
   state: &mut WmState,
+  config: &UserConfig,
 ) -> anyhow::Result<()> {
   let parent = window_to_move.parent().context("No parent.")?;
   let workspace = window_to_move.workspace().context("No workspace.")?;
@@ -249,6 +253,11 @@ fn move_to_workspace_in_direction(
     // window and 2. fullscreen window, then we'd want to retain focus on a
     // tiling window on move.
     let focus_target = state.focus_target_after_removal(window_to_move);
+
+    if let WindowContainer::TilingWindow(tiling_window) = window_to_move {
+      tiling_window
+        .set_gaps_config(target_workspace.effective_gaps(&config.value.gaps));
+    }
 
     move_container_within_tree(
       &window_to_move.clone().into(),
@@ -297,7 +306,7 @@ fn invert_workspace_tiling_direction(
   if workspace_children.len() > 1 {
     let split_container = SplitContainer::new(
       workspace.tiling_direction(),
-      config.value.gaps.clone(),
+      workspace.effective_gaps(&config.value.gaps),
     );
 
     wrap_in_split_container(

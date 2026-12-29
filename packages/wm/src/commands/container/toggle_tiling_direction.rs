@@ -65,11 +65,14 @@ fn toggle_window_direction(
     };
   }
 
-  // Create a new split container to wrap the window.
-  let split_container = SplitContainer::new(
-    parent.tiling_direction().inverse(),
-    config.value.gaps.clone(),
+  // Create a new split container to wrap the window using the workspace's
+  // effective gaps config.
+  let gaps_config = parent.workspace().map_or_else(
+    || config.value.gaps.clone(),
+    |ws| ws.effective_gaps(&config.value.gaps),
   );
+  let split_container =
+    SplitContainer::new(parent.tiling_direction().inverse(), gaps_config);
 
   wrap_in_split_container(
     &split_container,

@@ -451,8 +451,13 @@ workspaces:
 scratchpads:
   - name: 'term'
     command: 'wt'
+    match:
+      - window_process: { equals: 'WindowsTerminal' }
     width: '70%'
     height: '60%'
+  - name: 'notes'
+    match_window:
+      - window_process: { equals: 'Obsidian' }
 ";
     let parsed: ParsedConfig = serde_yaml::from_str(yaml).unwrap();
     assert!(parsed.animations.enabled);
@@ -465,8 +470,11 @@ scratchpads:
     assert!(parsed.window_effects.focused_window.border.use_overlay);
     assert_eq!(parsed.window_effects.focused_window.border.width_px, 4);
     assert!(parsed.window_effects.focused_window.border.gradient_color.is_some());
-    assert_eq!(parsed.scratchpads.len(), 1);
+    assert_eq!(parsed.scratchpads.len(), 2);
     assert_eq!(parsed.scratchpads[0].name, "term");
+    assert_eq!(parsed.scratchpads[0].match_window.len(), 1);
+    assert_eq!(parsed.scratchpads[1].name, "notes");
+    assert_eq!(parsed.scratchpads[1].match_window.len(), 1);
 
     let resolved_gaps = parsed.workspaces[0]
       .gaps

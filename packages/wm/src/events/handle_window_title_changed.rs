@@ -23,11 +23,11 @@ pub fn handle_window_title_changed(
       return Ok(());
     }
 
-    info!("Window title changed: {window}");
-
     window.update_native_properties(|properties| {
       properties.title = title;
     });
+
+    info!("Window title changed: {window}");
 
     // Run window rules for title change events.
     if let Some(window) = run_window_rules(

@@ -1,6 +1,7 @@
 use crate::{Dispatcher, OverlayStyle, Rect, WindowId};
 
 /// macOS no-op stub for [`crate::OverlayWindow`].
+#[derive(Clone)]
 pub(crate) struct OverlayWindow;
 
 impl OverlayWindow {

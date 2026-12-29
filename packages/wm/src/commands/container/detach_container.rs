@@ -65,6 +65,14 @@ pub fn detach_container(child_to_remove: Container) -> anyhow::Result<()> {
     }
   }
 
+  // If `parent` is a split container left with only a single remaining
+  // child after removal, flatten it so no orphan 1-child split remains.
+  if let Some(split_parent) = parent.as_split() {
+    if split_parent.child_count() == 1 {
+      flatten_split_container(split_parent.clone())?;
+    }
+  }
+
   Ok(())
 }
 
@@ -75,16 +83,54 @@ mod tests {
 
   #[test]
   fn detach_when_sibling_at_min_size_does_not_produce_nan() {
-    let w1 = TilingWindow::mock().tiling_size(0.99).call();
-    let w2 = TilingWindow::mock().tiling_size(MIN_TILING_SIZE).call();
+    let w1 = TilingWindow::mock().call();
+    let w2 = TilingWindow::mock().call();
     let ws = Workspace::mock()
       .tiling_containers(vec![w1.clone().into(), w2.clone().into()])
       .call();
     let _monitor = Monitor::mock().workspaces(vec![ws]).call();
 
+    // Set asymmetric sizes AFTER `Workspace::mock` (which normalizes to
+    // 0.5/0.5 on attach) so the `available_size <= f32::EPSILON` branch
+    // is actually exercised.
+    w1.set_tiling_size(1.0 - MIN_TILING_SIZE);
+    w2.set_tiling_size(MIN_TILING_SIZE);
+
     detach_container(w1.into()).unwrap();
 
     assert!(w2.tiling_size().is_finite());
     assert!((w2.tiling_size() - 1.0).abs() < 1e-5);
+  }
+
+  #[test]
+  fn detach_flattens_orphan_single_child_perpendicular_split() {
+    use wm_common::TilingDirection;
+
+    use crate::models::SplitContainer;
+
+    let master = TilingWindow::mock().call();
+    let stack1 = TilingWindow::mock().call();
+    let stack2 = TilingWindow::mock().call();
+    let stack = SplitContainer::mock()
+      .tiling_direction(TilingDirection::Vertical)
+      .tiling_containers(vec![stack1.clone().into(), stack2.clone().into()])
+      .call();
+
+    let ws = Workspace::mock()
+      .tiling_direction(TilingDirection::Horizontal)
+      .tiling_containers(vec![master.clone().into(), stack.clone().into()])
+      .call();
+    let _monitor = Monitor::mock().workspaces(vec![ws.clone()]).call();
+
+    master.set_tiling_size(0.6);
+    stack.set_tiling_size(0.4);
+
+    // Detaching `stack2` must flatten the 1-child `stack` split so `stack1`
+    // becomes a direct child of `ws` with size 0.4.
+    detach_container(stack2.into()).unwrap();
+
+    assert_eq!(ws.children().len(), 2);
+    assert_eq!(ws.children()[1].id(), stack1.id());
+    assert!((stack1.tiling_size() - 0.4).abs() < 1e-5);
   }
 }

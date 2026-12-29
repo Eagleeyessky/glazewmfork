@@ -98,24 +98,28 @@ impl Workspace {
   }
 
   /// Resolves the effective master ratio (`0.1..=0.9`) for `master_stack`
-  /// layouts.
+  /// layouts, guarding against non-finite (`NaN`/`inf`) YAML values.
   #[must_use]
   pub fn effective_master_ratio(&self, global_ratio: f32) -> f32 {
-    self
-      .0
-      .borrow()
-      .config
-      .master_ratio
-      .unwrap_or(global_ratio)
-      .clamp(0.1, 0.9)
+    let raw = self.0.borrow().config.master_ratio.unwrap_or(global_ratio);
+    if raw.is_finite() {
+      raw.clamp(0.1, 0.9)
+    } else {
+      0.55
+    }
   }
 
   /// Effective outer gaps for this workspace.
   ///
-  /// Uses `single_window_outer_gap` when the workspace has a single tiling
-  /// window, otherwise falls back to `outer_gap`.
+  /// Uses `single_window_outer_gap` when the workspace has at most a single
+  /// tiling window (across all nested splits), otherwise falls back to
+  /// `outer_gap`.
   pub fn outer_gaps(&self) -> RectDelta {
-    let is_single_window = self.tiling_children().nth(1).is_none();
+    let is_single_window = self
+      .descendants()
+      .filter(Container::is_tiling_window)
+      .nth(1)
+      .is_none();
 
     let gaps_config = &self.0.borrow().gaps_config;
     let gaps = if is_single_window {
@@ -230,5 +234,52 @@ impl std::fmt::Display for Workspace {
       self.config().name,
       self.tiling_direction(),
     )
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use wm_common::GapsConfig;
+  use wm_platform::LengthValue;
+
+  use super::*;
+  use crate::models::{Monitor, SplitContainer, TilingWindow};
+
+  #[test]
+  fn effective_master_ratio_guards_against_nan_and_infinity() {
+    let ws = Workspace::mock().call();
+    assert!((ws.effective_master_ratio(f32::NAN) - 0.55).abs() < 1e-6);
+    assert!((ws.effective_master_ratio(f32::INFINITY) - 0.55).abs() < 1e-6);
+    assert!((ws.effective_master_ratio(0.01) - 0.1).abs() < 1e-6);
+    assert!((ws.effective_master_ratio(0.99) - 0.9).abs() < 1e-6);
+  }
+
+  #[test]
+  fn outer_gaps_does_not_treat_single_split_with_two_windows_as_single_window()
+  {
+    let w1 = TilingWindow::mock().call();
+    let w2 = TilingWindow::mock().call();
+    let split = SplitContainer::mock()
+      .tiling_direction(TilingDirection::Vertical)
+      .tiling_containers(vec![w1.into(), w2.into()])
+      .call();
+    let ws = Workspace::mock()
+      .tiling_containers(vec![split.into()])
+      .call();
+    let _monitor = Monitor::mock().workspaces(vec![ws.clone()]).call();
+
+    let outer = RectDelta::new(
+      LengthValue::from_px(20),
+      LengthValue::from_px(20),
+      LengthValue::from_px(20),
+      LengthValue::from_px(20),
+    );
+    ws.set_gaps_config(GapsConfig {
+      outer_gap: outer.clone(),
+      single_window_outer_gap: Some(RectDelta::zero()),
+      ..GapsConfig::default()
+    });
+
+    assert_eq!(ws.outer_gaps(), outer);
   }
 }

@@ -1,4 +1,5 @@
 use anyhow::Context;
+use wm_common::WmEvent;
 use wm_platform::Direction;
 
 use crate::{
@@ -7,7 +8,8 @@ use crate::{
     workspace_focus_target,
   },
   models::{Container, TilingWindow},
-  traits::{CommonGetters, WindowGetters},
+  traits::{CommonGetters, PositionGetters, TilingSizeGetters, WindowGetters},
+  user_config::UserConfig,
   wm_state::WmState,
 };
 
@@ -18,6 +20,7 @@ pub fn swap_window_in_direction(
   origin_window: &TilingWindow,
   direction: &Direction,
   state: &mut WmState,
+  config: &UserConfig,
 ) -> anyhow::Result<()> {
   let origin_container: Container = origin_window.clone().into();
 
@@ -27,8 +30,8 @@ pub fn swap_window_in_direction(
       |container| Ok(Some(container)),
     )?;
 
-  let Some(target_window) = target_container
-    .and_then(|c| c.as_tiling_window().cloned())
+  let Some(target_window) =
+    target_container.and_then(|c| c.as_tiling_window().cloned())
   else {
     return Ok(());
   };
@@ -48,13 +51,41 @@ pub fn swap_window_in_direction(
       .pending_sync
       .queue_container_to_redraw(origin_workspace);
   } else {
+    // Update per-workspace gaps and floating placements for both swapped
+    // windows when crossing workspaces/monitors.
+    origin_window
+      .set_gaps_config(target_workspace.effective_gaps(&config.value.gaps));
+    target_window
+      .set_gaps_config(origin_workspace.effective_gaps(&config.value.gaps));
+
+    if let Ok(target_rect) = target_workspace.to_rect() {
+      origin_window.set_floating_placement(
+        origin_window
+          .floating_placement()
+          .translate_to_center(&target_rect),
+      );
+    }
+    if let Ok(origin_rect) = origin_workspace.to_rect() {
+      target_window.set_floating_placement(
+        target_window
+          .floating_placement()
+          .translate_to_center(&origin_rect),
+      );
+    }
+
     origin_window.set_has_pending_dpi_adjustment(true);
     target_window.set_has_pending_dpi_adjustment(true);
     state
       .pending_sync
-      .queue_container_to_redraw(origin_workspace)
-      .queue_container_to_redraw(target_workspace);
+      .queue_container_to_redraw(origin_workspace.clone())
+      .queue_container_to_redraw(target_workspace.clone())
+      .queue_workspace_to_reorder(origin_workspace)
+      .queue_workspace_to_reorder(target_workspace);
   }
+
+  state.emit_event(WmEvent::FocusedContainerMoved {
+    focused_container: origin_container.to_dto()?,
+  });
 
   state
     .pending_sync

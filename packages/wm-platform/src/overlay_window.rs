@@ -26,11 +26,16 @@ pub struct OverlayStyle {
 /// Click-through, non-activating layered overlay window used for custom
 /// focus borders and interactive drag drop-zone previews.
 ///
+/// Cloning shares the same underlying native overlay handle so background
+/// animation workers can update the overlay position in lockstep with
+/// animating windows.
+///
 /// # Platform-specific
 ///
 /// - **Windows**: Uses a `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
 ///   | WS_EX_TOOLWINDOW` popup window rendered via `UpdateLayeredWindow`.
 /// - **macOS**: Currently a no-op stub.
+#[derive(Clone)]
 pub struct OverlayWindow {
   inner: platform_impl::OverlayWindow,
 }
@@ -73,15 +78,20 @@ pub fn dwm_flush() {
 /// gradient border, with optional translucent fill) into a 32-bit
 /// premultiplied BGRA buffer of size `width * height * 4`.
 ///
-/// In hollow border mode (`fill_color.is_none()`), interior pixels beyond
-/// the border/corner margin are skipped for sub-millisecond performance on
-/// high-resolution monitors.
+/// Only runs per-pixel SDF evaluation along the outer border/corner strips:
+/// - In hollow mode (`fill_color.is_none()`), interior pixels are untouched
+///   (or skipped when `already_zeroed` is `true`, avoiding unnecessary
+///   page faults on freshly created `CreateDIBSection` buffers).
+/// - In filled mode (`fill_color.is_some()`), the uniform interior is
+///   bulk-filled directly with the precomputed premultiplied BGRA pixel.
+#[cfg(any(target_os = "windows", test))]
 #[allow(clippy::too_many_lines)]
 pub(crate) fn rasterize_overlay_bgra(
   width: u32,
   height: u32,
   style: &OverlayStyle,
   pixels: &mut [u8],
+  already_zeroed: bool,
 ) {
   let w = width as usize;
   let h = height as usize;
@@ -89,7 +99,9 @@ pub(crate) fn rasterize_overlay_bgra(
     return;
   }
 
-  pixels[..w * h * 4].fill(0);
+  if !already_zeroed {
+    pixels[..w * h * 4].fill(0);
+  }
 
   #[allow(clippy::cast_precision_loss)]
   let wf = width as f32;
@@ -108,8 +120,10 @@ pub(crate) fn rasterize_overlay_bgra(
   let dir_y = rad.sin();
   let proj_extent = (hx * dir_x.abs() + hy * dir_y.abs()).max(1.0);
 
-  let is_hollow = style.fill_color.is_none();
-  let margin = (style.border_width + style.corner_radius + 2) as usize;
+  let margin = style
+    .border_width
+    .saturating_add(style.corner_radius)
+    .saturating_add(2) as usize;
 
   let write_pixel = |buf: &mut [u8], x: usize, y: usize| {
     #[allow(clippy::cast_precision_loss)]
@@ -176,15 +190,17 @@ pub(crate) fn rasterize_overlay_bgra(
     let idx = (y * w + x) * 4;
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     {
-      buf[idx] = out_b.round().clamp(0.0, 255.0) as u8;
-      buf[idx + 1] = out_g.round().clamp(0.0, 255.0) as u8;
-      buf[idx + 2] = out_r.round().clamp(0.0, 255.0) as u8;
-      buf[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+      // Enforce Win32 `AC_SRC_ALPHA` premultiplied invariant: R, G, B <= A.
+      let a = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+      buf[idx] = (out_b.round().clamp(0.0, 255.0) as u8).min(a);
+      buf[idx + 1] = (out_g.round().clamp(0.0, 255.0) as u8).min(a);
+      buf[idx + 2] = (out_r.round().clamp(0.0, 255.0) as u8).min(a);
+      buf[idx + 3] = a;
     }
   };
 
-  if is_hollow && margin * 2 < w && margin * 2 < h {
-    // Top and bottom full-width strips.
+  if margin.saturating_mul(2) < w && margin.saturating_mul(2) < h {
+    // Top and bottom full-width border/corner strips.
     for y in 0..margin {
       for x in 0..w {
         write_pixel(pixels, x, y);
@@ -195,11 +211,41 @@ pub(crate) fn rasterize_overlay_bgra(
         write_pixel(pixels, x, y);
       }
     }
-    // Left and right vertical strips only (skip interior).
+
+    // Precompute the uniform premultiplied interior fill pixel once if
+    // filled mode is enabled.
+    let interior_fill_bgra = style.fill_color.as_ref().map(|fill| {
+      let alpha = fill.a;
+      let af = f32::from(alpha) / 255.0;
+      #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+      let blue =
+        ((f32::from(fill.b) * af).round().clamp(0.0, 255.0) as u8)
+          .min(alpha);
+      #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+      let green =
+        ((f32::from(fill.g) * af).round().clamp(0.0, 255.0) as u8)
+          .min(alpha);
+      #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+      let red =
+        ((f32::from(fill.r) * af).round().clamp(0.0, 255.0) as u8)
+          .min(alpha);
+      [blue, green, red, alpha]
+    });
+
+    // Middle rows: SDF on left/right strips only; fast bulk-fill (or skip)
+    // for the interior span.
     for y in margin..(h - margin) {
       for x in 0..margin {
         write_pixel(pixels, x, y);
       }
+
+      if let Some(fill_px) = interior_fill_bgra {
+        let row_start = (y * w + margin) * 4;
+        let row_end = (y * w + (w - margin)) * 4;
+        let (chunks, _) = pixels[row_start..row_end].as_chunks_mut::<4>();
+        chunks.fill(fill_px);
+      }
+
       for x in (w - margin)..w {
         write_pixel(pixels, x, y);
       }
@@ -214,6 +260,7 @@ pub(crate) fn rasterize_overlay_bgra(
 }
 
 /// Linearly interpolates between two `u8` channels.
+#[cfg(any(target_os = "windows", test))]
 fn lerp_u8(a: u8, b: u8, t: f32) -> f32 {
   f32::from(a) + (f32::from(b) - f32::from(a)) * t
 }
@@ -245,7 +292,7 @@ mod tests {
 
     let (w, h) = (64u32, 64u32);
     let mut buf = vec![0u8; (w * h * 4) as usize];
-    rasterize_overlay_bgra(w, h, &style, &mut buf);
+    rasterize_overlay_bgra(w, h, &style, &mut buf, true);
 
     // Center pixel must remain completely transparent.
     let center = ((32 * 64 + 32) * 4) as usize;
@@ -259,6 +306,11 @@ mod tests {
     let left_edge = ((32 * 64 + 1) * 4) as usize;
     let right_edge = ((32 * 64 + 62) * 4) as usize;
     assert!(buf[right_edge + 2] > buf[left_edge + 2]);
+
+    // Every pixel must satisfy premultiplied alpha invariant (B, G, R <= A).
+    for px in buf.chunks_exact(4) {
+      assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
+    }
   }
 
   #[test]
@@ -282,10 +334,16 @@ mod tests {
       corner_radius: 4,
     };
 
-    let mut buf = vec![0u8; 32 * 32 * 4];
-    rasterize_overlay_bgra(32, 32, &style, &mut buf);
+    // Use a size large enough to exercise the fast interior bulk-fill path.
+    let mut buf = vec![0u8; 64 * 64 * 4];
+    rasterize_overlay_bgra(64, 64, &style, &mut buf, true);
 
-    let center = (16 * 32 + 16) * 4;
+    let center = (32 * 64 + 32) * 4;
     assert_eq!(buf[center + 3], 64);
+
+    // Premultiplied alpha invariant must hold across all pixels.
+    for px in buf.chunks_exact(4) {
+      assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
+    }
   }
 }

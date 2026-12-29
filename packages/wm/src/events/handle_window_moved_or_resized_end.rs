@@ -94,7 +94,10 @@ pub fn handle_window_moved_or_resized_end(
         } else {
           // Force a redraw to snap the window to the monitor edges.
           // TODO: Skip redraw if it's already matches fullscreen frame.
-          state.pending_sync.queue_container_to_redraw(window.clone());
+          state
+        .pending_sync
+        .queue_container_to_redraw(window.clone())
+        .queue_focused_effect_update();
         }
 
         return Ok(());
@@ -108,11 +111,13 @@ pub fn handle_window_moved_or_resized_end(
           state,
         )?;
         window.set_active_drag(None);
+        state.pending_sync.queue_focused_effect_update();
       } else {
         // Window is a temporary floating window that should be
         // reverted back to tiling.
         let window = drop_as_tiling_window(window, state, config)?;
         window.set_active_drag(None);
+        state.pending_sync.queue_focused_effect_update();
       }
     }
     WindowContainer::TilingWindow(window) => {
@@ -141,7 +146,10 @@ pub fn handle_window_moved_or_resized_end(
       //   to floating while being dragged.
       // - Resizing in a direction that doesn't change the window's tiling
       //   size.
-      state.pending_sync.queue_container_to_redraw(window.clone());
+      state
+        .pending_sync
+        .queue_container_to_redraw(window.clone())
+        .queue_focused_effect_update();
     }
   }
 
@@ -294,6 +302,7 @@ fn drop_as_tiling_window(
 /// Computes the screen rectangle where a dragged tiling window would land
 /// if dropped at `mouse_pos`, for rendering the live drop-zone preview
 /// overlay.
+#[cfg(target_os = "windows")]
 pub(crate) fn compute_drop_preview_rect(
   dragged_window: &WindowContainer,
   mouse_pos: &Point,
@@ -355,6 +364,7 @@ pub(crate) fn compute_drop_preview_rect(
 
 /// Computes the half-rect preview overlay inside `target_rect` for a
 /// resolved `DropPosition`.
+#[cfg(any(target_os = "windows", test))]
 fn drop_preview_half_rect(
   target_rect: &Rect,
   position: &DropPosition,

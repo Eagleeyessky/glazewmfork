@@ -6,8 +6,9 @@ use wm_platform::{
 };
 
 use crate::{
-  commands::container::{
-    detach_container, flatten_child_split_containers,
+  commands::{
+    container::{detach_container, flatten_child_split_containers},
+    general::cancel_window_animation,
   },
   models::WindowContainer,
   traits::{CommonGetters, WindowGetters},
@@ -29,6 +30,9 @@ pub fn ignore_window(
   #[cfg(target_os = "windows")]
   {
     let native = window.native();
+    if state.title_bar_hidden_windows.remove(&native.id()) {
+      let _ = native.set_title_bar_visibility(true);
+    }
     let _ = native.set_border_color(None);
     let _ = native.set_caption_color(None);
     let _ = native.set_text_color(None);
@@ -42,8 +46,14 @@ pub fn ignore_window(
 
   let window_id = window.id();
   let native_id = window.native().id();
+  if window.active_drag().is_some() {
+    state.drag_preview_overlay.hide();
+  }
+  cancel_window_animation(native_id);
   state.last_rendered_rects.remove(&native_id);
   state.window_effect_overrides.remove(&native_id);
+  state.initialized_effect_windows.remove(&native_id);
+  state.title_bar_hidden_windows.remove(&native_id);
   state.hidden_scratchpads.remove(&window_id);
   state.scratchpads.retain(|_, id| *id != window_id);
 

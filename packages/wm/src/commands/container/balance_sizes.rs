@@ -52,19 +52,25 @@ mod tests {
 
   #[test]
   fn equalizes_top_level_and_nested_split_sizes() {
-    let w1 = TilingWindow::mock().tiling_size(0.8).call();
-    let w2 = TilingWindow::mock().tiling_size(0.1).call();
-    let w3 = TilingWindow::mock().tiling_size(0.9).call();
+    let w1 = TilingWindow::mock().call();
+    let w2 = TilingWindow::mock().call();
+    let w3 = TilingWindow::mock().call();
     let split = SplitContainer::mock()
       .tiling_direction(TilingDirection::Vertical)
       .tiling_containers(vec![w2.clone().into(), w3.clone().into()])
       .call();
-    split.set_tiling_size(0.2);
 
     let ws = Workspace::mock()
       .tiling_containers(vec![w1.clone().into(), split.clone().into()])
       .call();
     let _monitor = Monitor::mock().workspaces(vec![ws.clone()]).call();
+
+    // Skew sizes AFTER tree construction so balancing genuinely modifies
+    // all four containers.
+    w1.set_tiling_size(0.8);
+    split.set_tiling_size(0.2);
+    w2.set_tiling_size(0.1);
+    w3.set_tiling_size(0.9);
 
     balance_direction_container(&ws.into());
 

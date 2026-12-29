@@ -3,10 +3,14 @@ use tracing::{info, warn};
 use wm_common::{WindowState, WmEvent};
 
 use crate::{
-  commands::container::{
-    move_container_within_tree, replace_container, resize_tiling_container,
+  commands::{
+    container::{
+      move_container_within_tree, replace_container,
+      resize_tiling_container,
+    },
+    window::layout_insertion_target,
   },
-  models::{Container, InsertionTarget, WindowContainer},
+  models::{InsertionTarget, WindowContainer},
   traits::{CommonGetters, TilingSizeGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
@@ -68,27 +72,13 @@ fn set_tiling(
         .is_some_and(|w| w.id() == workspace.id())
     });
 
-  // Get the position in the tree to insert the new tiling window. This
-  // will be the window's previous tiling position if it has one, or
-  // instead beside the last focused tiling window in the workspace.
-  let (target_parent, target_index) = insertion_target
-    .as_ref()
-    .map(|insertion_target| {
-      (
-        insertion_target.target_parent.clone(),
-        insertion_target.target_index,
-      )
-    })
-    // Fallback to the last focused tiling window within the workspace.
-    .or_else(|| {
-      let focused_window = workspace
-        .descendant_focus_order()
-        .find(Container::is_tiling_window)?;
-
-      Some((focused_window.parent()?, focused_window.index() + 1))
-    })
-    // Default to inserting at the end of the workspace.
-    .unwrap_or((workspace.clone().into(), workspace.child_count()));
+  // Get the position in the tree to insert the new tiling window. Use the
+  // window's previous tiling position if it has one (in `Manual` layout),
+  // otherwise follow the workspace's active autotiling layout.
+  let (target_parent, target_index) = match &insertion_target {
+    Some(target) => (target.target_parent.clone(), target.target_index),
+    None => layout_insertion_target(&workspace, None, config)?,
+  };
 
   let tiling_window =
     window.to_tiling(workspace.effective_gaps(&config.value.gaps));
@@ -121,7 +111,7 @@ fn set_tiling(
 
   state
     .pending_sync
-    .queue_containers_to_redraw(target_parent.tiling_children())
+    .queue_container_to_redraw(workspace.clone())
     .queue_workspace_to_reorder(workspace)
     .queue_focused_effect_update();
 

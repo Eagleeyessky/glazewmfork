@@ -231,7 +231,7 @@ workspaces:
 # scratchpads:
 #   - name: 'term'
 #     command: 'wt'
-#     match_window:
+#     match:
 #       - window_process: { equals: 'WindowsTerminal' }
 #     width: '70%'
 #     height: '65%'

@@ -1,15 +1,19 @@
 use anyhow::Context;
 use tracing::info;
+#[cfg(target_os = "windows")]
+use wm_common::HideMethod;
 use wm_common::{
-  FloatingStateConfig, HideMethod, ScratchpadConfig, WindowState,
+  DisplayState, FloatingStateConfig, ScratchpadConfig, WindowState,
 };
 #[cfg(target_os = "windows")]
 use wm_platform::NativeWindowWindowsExt;
 
+#[cfg(not(target_os = "windows"))]
+use crate::traits::PositionGetters;
 use crate::{
   commands::{
     container::{move_container_within_tree, set_focused_descendant},
-    general::shell_exec,
+    general::{cancel_window_animation, shell_exec},
     window::{
       set_window_position, set_window_size, update_window_state,
       WindowPositionTarget,
@@ -104,6 +108,30 @@ pub fn toggle_scratchpad(
     .is_some_and(|w| w.id() == focused_workspace.id());
 
   if !is_hidden && is_on_focused_workspace {
+    // Convert tiling windows to floating before hiding so hiding a newly
+    // claimed tiling window never leaves a cloaked blank hole in the
+    // tiling layout.
+    let window = if matches!(window.state(), WindowState::Floating(_)) {
+      window
+    } else {
+      let floating_cfg = FloatingStateConfig {
+        centered: scratchpad_cfg.as_ref().map_or(
+          config.value.window_behavior.state_defaults.floating.centered,
+          |c| c.centered,
+        ),
+        shown_on_top: scratchpad_cfg.as_ref().map_or(
+          config.value.window_behavior.state_defaults.floating.shown_on_top,
+          |c| c.shown_on_top,
+        ),
+      };
+      update_window_state(
+        window,
+        WindowState::Floating(floating_cfg),
+        state,
+        config,
+      )?
+    };
+    state.scratchpads.insert(name.to_string(), window.id());
     hide_scratchpad_window(&window, state, config);
     info!("Hid scratchpad '{name}': {window}");
   } else {
@@ -128,6 +156,7 @@ fn hide_scratchpad_window(
   config: &UserConfig,
 ) {
   state.hidden_scratchpads.insert(window.id());
+  cancel_window_animation(window.native().id());
 
   // Shift focus away from the scratchpad if it is currently focused.
   if state
@@ -147,19 +176,24 @@ fn hide_scratchpad_window(
     }
   }
 
-  // Immediately hide/cloak the scratchpad window.
+  // Transition `display_state` before hiding so `handle_window_hidden`
+  // recognizes the transition under `Hide` / `PlaceInCorner` and never
+  // unmanages the scratchpad window.
   #[cfg(target_os = "windows")]
   {
     if config.value.general.hide_method == HideMethod::Cloak {
+      window.set_display_state(DisplayState::Hidden);
       let _ = window.native().set_cloaked(true);
       let _ = window.native().set_taskbar_visibility(false);
     } else {
+      window.set_display_state(DisplayState::Hiding);
       let _ = window.native().hide();
     }
   }
   #[cfg(not(target_os = "windows"))]
   {
     let _ = config;
+    window.set_display_state(DisplayState::Hidden);
     let _ = window.native().minimize();
   }
 
@@ -228,6 +262,8 @@ fn show_scratchpad_window(
     )?;
   }
 
+  window.set_display_state(DisplayState::Showing);
+
   #[cfg(target_os = "windows")]
   {
     if config.value.general.hide_method == HideMethod::Cloak {
@@ -235,6 +271,12 @@ fn show_scratchpad_window(
       let _ = window.native().set_taskbar_visibility(true);
     } else {
       let _ = window.native().show();
+    }
+  }
+  #[cfg(not(target_os = "windows"))]
+  {
+    if let Ok(rect) = window.to_rect() {
+      let _ = window.native().set_frame(&rect);
     }
   }
 

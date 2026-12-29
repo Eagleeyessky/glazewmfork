@@ -4,19 +4,18 @@ use wm_common::{
   FloatingStateConfig, FullscreenStateConfig, HideMethod, WindowState,
 };
 #[cfg(target_os = "windows")]
-use wm_platform::NativeWindowWindowsExt;
+use wm_platform::{NativeWindowWindowsExt, OverlayStyle};
 #[cfg(target_os = "macos")]
 use wm_platform::{LengthValue, MouseButton, RectDelta};
-use wm_platform::{NativeWindow, OverlayStyle, Rect};
+use wm_platform::{NativeWindow, Rect};
 
 use crate::{
   commands::{
     container::{flatten_split_container, move_container_within_tree},
+    general::cancel_window_animation,
     window::update_window_state,
   },
-  events::{
-    compute_drop_preview_rect, handle_window_moved_or_resized_end,
-  },
+  events::handle_window_moved_or_resized_end,
   models::{Monitor, NonTilingWindow, WindowContainer},
   traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
@@ -169,6 +168,11 @@ pub fn handle_window_moved_or_resized(
 
     if is_drag_start {
       tracing::info!("Window started dragging: {window}");
+
+      // Cancel any running animation for this window and hide the focus
+      // border overlay while the user moves or resizes it.
+      cancel_window_animation(window.native().id());
+      state.border_overlay.hide();
 
       window.set_active_drag(Some(ActiveDrag {
         operation: None,
@@ -370,9 +374,14 @@ pub fn update_floating_window_position(
     window.as_window_container()?
   );
 
-  // Update state with the new location of the floating window.
+  // Update state with the new location of the floating window and keep
+  // `last_rendered_rects` + focus border overlay synchronized.
+  state
+    .last_rendered_rects
+    .insert(window.native().id(), frame_position.clone());
   window.set_floating_placement(frame_position);
   window.set_has_custom_floating_placement(true);
+  state.pending_sync.queue_focused_effect_update();
 
   let monitor = window.monitor().context("No monitor.")?;
 
@@ -405,6 +414,7 @@ pub fn update_floating_window_position(
 /// This function determines whether a window is being moved or resized and
 /// updates its operation state accordingly. If the window is being moved,
 /// it's set to floating mode.
+#[allow(clippy::too_many_lines)]
 fn update_drag_state(
   window: &WindowContainer,
   frame_position: &Rect,
@@ -442,11 +452,14 @@ fn update_drag_state(
     is_move
   };
 
+  let mut current_window = window.clone();
+
   // Transition window to be floating while it's being dragged, but only
   // after it has been moved at least 10px from its initial position. The
   // 10px threshold is to account for small movements that may be
   // accidental.
-  if is_move && !matches!(window.state(), WindowState::Floating(_)) {
+  if is_move && !matches!(current_window.state(), WindowState::Floating(_))
+  {
     let move_distance = frame_position
       .center_point()
       .distance_between(&active_drag.initial_position.center_point());
@@ -455,7 +468,7 @@ fn update_drag_state(
     // The OS immediately restores it while it's being dragged, so we need
     // to update state accordingly without a redraw.
     let is_maximized = matches!(
-      window.state(),
+      current_window.state(),
       WindowState::Fullscreen(FullscreenStateConfig {
         maximized: true,
         ..
@@ -463,14 +476,14 @@ fn update_drag_state(
     );
 
     if move_distance >= 10.0 || is_maximized {
-      let parent = window.parent().context("No parent")?;
+      let parent = current_window.parent().context("No parent")?;
 
       let is_fullscreen =
-        matches!(window.state(), WindowState::Fullscreen(_))
+        matches!(current_window.state(), WindowState::Fullscreen(_))
           && !is_maximized;
 
-      let window = update_window_state(
-        window.clone(),
+      current_window = update_window_state(
+        current_window,
         WindowState::Floating(FloatingStateConfig {
           centered: false,
           ..config.value.window_behavior.state_defaults.floating
@@ -486,7 +499,7 @@ fn update_drag_state(
       if !is_fullscreen {
         state
           .pending_sync
-          .dequeue_container_from_redraw(window.clone());
+          .dequeue_container_from_redraw(current_window.clone());
       }
 
       // Flatten the parent split container if it only contains the window.
@@ -503,39 +516,63 @@ fn update_drag_state(
           // descendant windows and store those instead.
           state
             .pending_sync
-            .queue_containers_to_redraw(window.tiling_siblings());
+            .queue_containers_to_redraw(current_window.tiling_siblings());
         }
       }
     }
   }
 
   // Update interactive drop-zone preview overlay while dragging a tiling
-  // window.
-  let preview_cfg = &config.value.window_effects.drag_preview;
-  if is_move
-    && !active_drag.is_from_floating
-    && matches!(window.state(), WindowState::Floating(_))
-    && preview_cfg.enabled
+  // window (Windows-only; caller-side deduped & coalesced in
+  // `OverlayWindow`).
+  #[cfg(target_os = "windows")]
   {
-    state.border_overlay.hide();
-
-    if let Some(preview_rect) = state
-      .dispatcher
-      .cursor_position()
-      .ok()
-      .and_then(|pos| compute_drop_preview_rect(window, &pos, state))
+    let preview_cfg = &config.value.window_effects.drag_preview;
+    if is_move
+      && !active_drag.is_from_floating
+      && matches!(current_window.state(), WindowState::Floating(_))
+      && preview_cfg.enabled
     {
-      let style = OverlayStyle {
-        fill_color: Some(preview_cfg.fill_color.clone()),
-        border_color: preview_cfg.border_color.clone(),
-        gradient_color: None,
-        gradient_angle_deg: 0.0,
-        border_width: preview_cfg.border_width,
-        corner_radius: preview_cfg.corner_radius,
-      };
-      state.drag_preview_overlay.show(&preview_rect, &style, None);
-    } else {
-      state.drag_preview_overlay.hide();
+      state.border_overlay.hide();
+
+      if let Some((preview_rect, scale_factor)) = state
+        .dispatcher
+        .cursor_position()
+        .ok()
+        .and_then(|pos| {
+          let rect = crate::events::compute_drop_preview_rect(
+            &current_window,
+            &pos,
+            state,
+          )?;
+          let scale = state
+            .monitor_at_point(&pos)
+            .map_or(1.0, |m| m.native_properties().scale_factor);
+          Some((rect, scale))
+        })
+      {
+        #[allow(
+          clippy::cast_possible_truncation,
+          clippy::cast_precision_loss,
+          clippy::cast_sign_loss
+        )]
+        let style = OverlayStyle {
+          fill_color: Some(preview_cfg.fill_color.clone()),
+          border_color: preview_cfg.border_color.clone(),
+          gradient_color: None,
+          gradient_angle_deg: 0.0,
+          border_width: ((preview_cfg.border_width as f32) * scale_factor)
+            .round()
+            .max(1.0) as u32,
+          corner_radius: ((preview_cfg.corner_radius as f32)
+            * scale_factor)
+            .round()
+            .max(0.0) as u32,
+        };
+        state.drag_preview_overlay.show(&preview_rect, &style, None);
+      } else {
+        state.drag_preview_overlay.hide();
+      }
     }
   }
 

@@ -63,12 +63,18 @@ mod tests {
 
   #[test]
   fn resize_when_sibling_at_min_size_avoids_nan() {
-    let w1 = TilingWindow::mock().tiling_size(0.99).call();
-    let w2 = TilingWindow::mock().tiling_size(MIN_TILING_SIZE).call();
+    let w1 = TilingWindow::mock().call();
+    let w2 = TilingWindow::mock().call();
     let ws = Workspace::mock()
       .tiling_containers(vec![w1.clone().into(), w2.clone().into()])
       .call();
     let _monitor = Monitor::mock().workspaces(vec![ws]).call();
+
+    // Set asymmetric sizes AFTER `Workspace::mock` (which normalizes to
+    // 0.5/0.5 on attach) so the `available_size <= f32::EPSILON` branch
+    // is actually exercised.
+    w1.set_tiling_size(1.0 - MIN_TILING_SIZE);
+    w2.set_tiling_size(MIN_TILING_SIZE);
 
     resize_tiling_container(&w1.clone().into(), 0.5);
 

@@ -47,9 +47,13 @@ pub fn cycle_focus(
         continue;
       }
 
-      // Get window that matches the next state.
+      // Get visible window that matches the next state (skipping hidden
+      // scratchpads).
       let window_of_type = workspace
         .descendant_focus_order()
+        .filter(|descendant| {
+          !state.hidden_scratchpads.contains(&descendant.id())
+        })
         .filter_map(|descendant| descendant.as_window_container().ok())
         .find(|descendant| {
           matches!(

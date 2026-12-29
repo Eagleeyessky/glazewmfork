@@ -2,6 +2,7 @@ use anyhow::Context;
 use wm_common::TilingLayout;
 
 use crate::{
+  commands::container::set_focused_descendant,
   models::{Container, TilingContainer, TilingWindow},
   traits::{CommonGetters, TilingSizeGetters},
   user_config::UserConfig,
@@ -41,6 +42,7 @@ pub fn promote_master(
   }
 
   swap_tiling_windows(&window, &master)?;
+  set_focused_descendant(&window.clone().into(), None);
   enforce_master_ratio(&workspace, config);
 
   state
@@ -114,7 +116,7 @@ pub(crate) fn swap_tiling_windows(
 
 /// Applies `master_ratio` to the top-level master/stack split when the
 /// workspace uses `TilingLayout::MasterStack`.
-fn enforce_master_ratio(
+pub(crate) fn enforce_master_ratio(
   workspace: &crate::models::Workspace,
   config: &UserConfig,
 ) {
@@ -173,5 +175,13 @@ mod tests {
     // `master` is now in stack slot 1 (size 0.7).
     assert_eq!(stack.children()[1].id(), master.id());
     assert!((master.tiling_size() - 0.7).abs() < 1e-6);
+
+    // Focus must follow the promoted window (`stack2`) when calling
+    // `set_focused_descendant`, not jump back to `master` inside `stack`.
+    set_focused_descendant(&stack2.clone().into(), None);
+    assert_eq!(
+      ws.descendant_focus_order().next().map(|c| c.id()),
+      Some(stack2.id())
+    );
   }
 }

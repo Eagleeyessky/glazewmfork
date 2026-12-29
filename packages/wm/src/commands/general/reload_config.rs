@@ -9,7 +9,10 @@ use wm_platform::{
 };
 
 use crate::{
-  commands::{window::run_window_rules, workspace::sort_workspaces},
+  commands::{
+    container::enforce_master_ratio, window::run_window_rules,
+    workspace::sort_workspaces,
+  },
   traits::{CommonGetters, TilingSizeGetters, WindowGetters},
   user_config::UserConfig,
   wm::WindowManager,
@@ -29,8 +32,16 @@ pub fn reload_config(
   // Re-evaluate user config file and set its values in state.
   config.reload()?;
 
-  // Re-run window rules on all active windows.
+  // Clear per-window overrides before re-evaluating window rules so
+  // deleted `set-transparency` / `set-title-bar-visibility` rules revert.
+  state.window_effect_overrides.clear();
+
+  // Re-run window rules on all active visible windows (skip hidden
+  // scratchpads so rules don't re-tile tucked-away scratchpads).
   for window in state.windows() {
+    if state.hidden_scratchpads.contains(&window.id()) {
+      continue;
+    }
     window.set_done_window_rules(Vec::new());
     run_window_rules(window, &WindowRuleEvent::Manage, state, config)?;
   }
@@ -42,21 +53,28 @@ pub fn reload_config(
   #[cfg(target_os = "windows")]
   update_window_effects(&old_config, state, config);
 
-  // Ensure all windows are properly unhidden/uncloaked when hide method is
-  // changed.
+  // Ensure all non-scratchpad windows are properly unhidden/uncloaked when
+  // `hide_method` is changed.
   #[cfg(target_os = "windows")]
   if old_config.general.hide_method != config.value.general.hide_method {
-    match config.value.general.hide_method {
-      HideMethod::Cloak => {
-        for window in state.windows() {
+    for window in state.windows() {
+      if state.hidden_scratchpads.contains(&window.id()) {
+        continue;
+      }
+
+      match config.value.general.hide_method {
+        HideMethod::Cloak => {
           let _ = window.native().show();
         }
-      }
-      HideMethod::Hide | HideMethod::PlaceInCorner => {
-        if old_config.general.hide_method == HideMethod::Cloak {
-          for window in state.windows() {
+        HideMethod::Hide | HideMethod::PlaceInCorner => {
+          if old_config.general.hide_method == HideMethod::Cloak {
             let _ = window.native().set_cloaked(false);
             let _ = window.native().set_taskbar_visibility(true);
+          } else if old_config.general.hide_method == HideMethod::Hide
+            && config.value.general.hide_method
+              == HideMethod::PlaceInCorner
+          {
+            let _ = window.native().show();
           }
         }
       }
@@ -160,6 +178,7 @@ fn update_workspace_configs(
             updated_workspace: workspace.to_dto()?,
           });
         }
+        enforce_master_ratio(workspace, config);
       }
     }
   }
@@ -210,6 +229,11 @@ fn update_window_effects(
     && (old_window_effects.focused_window.text_color.enabled
       || old_window_effects.other_windows.text_color.enabled);
 
+  let reset_dark_mode = !window_effects.focused_window.dark_mode.enabled
+    && !window_effects.other_windows.dark_mode.enabled
+    && (old_window_effects.focused_window.dark_mode.enabled
+      || old_window_effects.other_windows.dark_mode.enabled);
+
   let reset_backdrop = !window_effects.focused_window.backdrop.enabled
     && !window_effects.other_windows.backdrop.enabled
     && (old_window_effects.focused_window.backdrop.enabled
@@ -244,13 +268,18 @@ fn update_window_effects(
     if reset_text_color {
       let _ = native.set_text_color(None);
     }
+    if reset_dark_mode {
+      let _ = native.set_dark_mode(false);
+    }
     if reset_backdrop {
       let _ = native.set_backdrop_style(&BackdropStyle::Auto);
     }
     if reset_corner_style {
       let _ = native.set_corner_style(&CornerStyle::Default);
     }
-    if reset_title_bar {
+    if reset_title_bar
+      && state.title_bar_hidden_windows.remove(&native.id())
+    {
       let _ = native.set_title_bar_visibility(true);
     }
     if reset_transparency {

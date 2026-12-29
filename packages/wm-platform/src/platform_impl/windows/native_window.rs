@@ -1,20 +1,32 @@
-use std::{path::Path, time::Duration};
+use std::{
+  collections::{HashMap, HashSet},
+  path::Path,
+  sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex, OnceLock,
+  },
+  time::Duration,
+};
 
 use tokio::task;
 use tracing::warn;
 use windows::{
   core::PWSTR,
   Win32::{
-    Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT},
-    Graphics::Dwm::{
-      DwmGetWindowAttribute, DwmSetWindowAttribute, DWMSBT_AUTO,
-      DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW,
-      DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
-      DWMWA_CLOAKED, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE,
-      DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_SYSTEMBACKDROP_TYPE,
-      DWMWA_TEXT_COLOR, DWMWA_TRANSITIONS_FORCEDISABLED,
-      DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-      DWMWCP_DEFAULT, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWCP_ROUNDSMALL,
+    Foundation::{CloseHandle, BOOL, COLORREF, HWND, LPARAM, POINT, RECT},
+    Graphics::{
+      Dwm::{
+        DwmGetWindowAttribute, DwmSetWindowAttribute, DWMSBT_AUTO,
+        DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW,
+        DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
+        DWMWA_CLOAKED, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE,
+        DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_SYSTEMBACKDROP_TYPE,
+        DWMWA_TEXT_COLOR, DWMWA_TRANSITIONS_FORCEDISABLED,
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+        DWMWCP_DEFAULT, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+        DWMWCP_ROUNDSMALL, DWMWINDOWATTRIBUTE,
+      },
+      Gdi::{RedrawWindow, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE},
     },
     System::Threading::{
       OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -56,6 +68,42 @@ use crate::{
 /// Magic number used to identify programmatic mouse inputs from our own
 /// process.
 pub(crate) const FOREGROUND_INPUT_IDENTIFIER: u32 = 6379;
+
+/// Tracks window handles to which `GlazeWM` itself added `WS_EX_LAYERED`,
+/// ensuring we never strip `WS_EX_LAYERED` from apps that natively use
+/// `UpdateLayeredWindow` or color-keyed layered rendering.
+fn wm_layered_windows() -> &'static Mutex<HashSet<isize>> {
+  static LAYERED: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+  LAYERED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Per-HWND generation map so delayed 10 ms z-order retries cancel cleanly
+/// when superseded by a newer z-order update.
+fn z_order_generations() -> &'static Mutex<HashMap<isize, u64>> {
+  static GENERATIONS: OnceLock<Mutex<HashMap<isize, u64>>> =
+    OnceLock::new();
+  GENERATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn bump_z_order_generation(handle: isize) -> u64 {
+  static COUNTER: AtomicU64 = AtomicU64::new(1);
+  let gen = COUNTER.fetch_add(1, Ordering::Relaxed);
+  let mut guard = z_order_generations()
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  if guard.len() > 2048 {
+    guard.clear();
+  }
+  guard.insert(handle, gen);
+  gen
+}
+
+fn is_latest_z_order_generation(handle: isize, gen: u64) -> bool {
+  let guard = z_order_generations()
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  guard.get(&handle).copied() == Some(gen)
+}
 
 /// Platform-specific implementation of [`NativeWindow`].
 #[derive(Clone, Debug)]
@@ -595,15 +643,24 @@ impl NativeWindow {
     unsafe { SetWindowPos(self.hwnd(), z_order_hwnd, 0, 0, 0, 0, flags) }?;
 
     // Z-order can sometimes still be incorrect after the above call.
+    // Guard with a generation token and validate any target HWND before
+    // retrying so stale or destroyed targets cannot corrupt stacking.
     let handle = self.handle;
     let z_order_raw = z_order_hwnd.0;
+    let is_after_window = matches!(z_order, WindowZOrder::AfterWindow(_));
+    let gen = bump_z_order_generation(handle);
     task::spawn(async move {
       tokio::time::sleep(Duration::from_millis(10)).await;
+      if !is_latest_z_order_generation(handle, gen) {
+        return;
+      }
       let hwnd = HWND(handle);
-      if unsafe { IsWindow(hwnd) }.as_bool() {
-        let _ = unsafe {
-          SetWindowPos(hwnd, HWND(z_order_raw), 0, 0, 0, 0, flags)
-        };
+      let target = HWND(z_order_raw);
+      if unsafe { IsWindow(hwnd) }.as_bool()
+        && (!is_after_window || unsafe { IsWindow(target) }.as_bool())
+      {
+        let _ =
+          unsafe { SetWindowPos(hwnd, target, 0, 0, 0, 0, flags) };
       }
     });
 
@@ -746,17 +803,33 @@ impl NativeWindow {
   }
 
   /// Implements [`NativeWindowWindowsExt::set_dark_mode`].
+  ///
+  /// Uses `DWMWA_USE_IMMERSIVE_DARK_MODE` (20) on Windows 10 20H1+ /
+  /// Windows 11, falling back to undocumented attribute 19 on Windows 10
+  /// 1903–1909.
   pub(crate) fn set_dark_mode(&self, enabled: bool) -> crate::Result<()> {
     let value = BOOL::from(enabled);
 
-    unsafe {
-      #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_possible_truncation)]
+    let res = unsafe {
       DwmSetWindowAttribute(
         self.hwnd(),
         DWMWA_USE_IMMERSIVE_DARK_MODE,
         std::ptr::from_ref(&value).cast(),
         std::mem::size_of::<BOOL>() as u32,
-      )?;
+      )
+    };
+
+    if res.is_err() {
+      #[allow(clippy::cast_possible_truncation)]
+      unsafe {
+        DwmSetWindowAttribute(
+          self.hwnd(),
+          DWMWINDOWATTRIBUTE(19),
+          std::ptr::from_ref(&value).cast(),
+          std::mem::size_of::<BOOL>() as u32,
+        )?;
+      }
     }
 
     Ok(())
@@ -839,49 +912,135 @@ impl NativeWindow {
     opacity_value: &OpacityValue,
   ) -> crate::Result<()> {
     let alpha = opacity_value.to_alpha();
+    let is_layered = self.has_window_style_ex(WS_EX_LAYERED);
 
     if alpha == u8::MAX {
-      // If returning to full opacity on a layered window that does not
-      // use a color key, strip `WS_EX_LAYERED` to restore DirectComposition
-      // / MPO hardware acceleration.
-      if self.has_window_style_ex(WS_EX_LAYERED) {
-        let mut flag = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
-        let has_colorkey = unsafe {
-          GetLayeredWindowAttributes(
+      if !is_layered {
+        return Ok(());
+      }
+
+      // Only strip `WS_EX_LAYERED` if GlazeWM itself added it! Apps that
+      // natively use `UpdateLayeredWindow` (WPF/Electron/custom-chrome)
+      // break completely if `WS_EX_LAYERED` is removed.
+      let added_by_wm = {
+        let mut guard = wm_layered_windows()
+          .lock()
+          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(&self.handle)
+      };
+
+      if added_by_wm {
+        self.remove_window_style_ex(WS_EX_LAYERED);
+        unsafe {
+          let _ = RedrawWindow(
             self.hwnd(),
             None,
             None,
-            Some(&raw mut flag),
-          )
+            RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
+          );
         }
-        .is_ok()
-          && flag.contains(LWA_COLORKEY);
+        return Ok(());
+      }
 
-        if has_colorkey {
-          unsafe {
-            SetLayeredWindowAttributes(
-              self.hwnd(),
-              None,
-              alpha,
-              LWA_ALPHA,
-            )?;
-          }
+      // Natively layered window: only update alpha if it uses
+      // `SetLayeredWindowAttributes`, preserving any existing `crKey`.
+      let mut cr_key = COLORREF(0);
+      let mut flag = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+      if unsafe {
+        GetLayeredWindowAttributes(
+          self.hwnd(),
+          Some(&raw mut cr_key),
+          None,
+          Some(&raw mut flag),
+        )
+      }
+      .is_ok()
+        && flag.contains(LWA_ALPHA)
+      {
+        let preserve_flags = if flag.contains(LWA_COLORKEY) {
+          LWA_COLORKEY | LWA_ALPHA
         } else {
-          self.remove_window_style_ex(WS_EX_LAYERED);
+          LWA_ALPHA
+        };
+        unsafe {
+          SetLayeredWindowAttributes(
+            self.hwnd(),
+            cr_key,
+            alpha,
+            preserve_flags,
+          )?;
         }
       }
 
       return Ok(());
     }
 
-    // Make the window layered if it isn't already.
-    self.add_window_style_ex(WS_EX_LAYERED);
+    let mut cr_key = COLORREF(0);
+    let mut set_flags = LWA_ALPHA;
+
+    if is_layered {
+      let mut flag = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+      let attr_res = unsafe {
+        GetLayeredWindowAttributes(
+          self.hwnd(),
+          Some(&raw mut cr_key),
+          None,
+          Some(&raw mut flag),
+        )
+      };
+
+      if attr_res.is_err() {
+        // Window uses `UpdateLayeredWindow` directly; calling
+        // `SetLayeredWindowAttributes` would corrupt its rendering.
+        return Err(crate::Error::Platform(
+          "Window uses UpdateLayeredWindow and cannot adjust alpha."
+            .to_string(),
+        ));
+      }
+
+      if flag.contains(LWA_COLORKEY) {
+        set_flags |= LWA_COLORKEY;
+      }
+    } else {
+      self.add_window_style_ex(WS_EX_LAYERED);
+      let mut guard = wm_layered_windows()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      if guard.len() > 2048 {
+        guard.retain(|&h| unsafe { IsWindow(HWND(h)) }.as_bool());
+      }
+      guard.insert(self.handle);
+    }
 
     unsafe {
-      SetLayeredWindowAttributes(self.hwnd(), None, alpha, LWA_ALPHA)?;
+      SetLayeredWindowAttributes(self.hwnd(), cr_key, alpha, set_flags)?;
     }
 
     Ok(())
+  }
+
+  /// Implements [`NativeWindowWindowsExt::opacity`].
+  pub(crate) fn opacity(&self) -> crate::Result<OpacityValue> {
+    if !self.has_window_style_ex(WS_EX_LAYERED) {
+      return Ok(OpacityValue::from_alpha(u8::MAX));
+    }
+
+    let mut alpha = u8::MAX;
+    let mut flag = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+    unsafe {
+      GetLayeredWindowAttributes(
+        self.hwnd(),
+        None,
+        Some(&raw mut alpha),
+        Some(&raw mut flag),
+      )?;
+    }
+
+    if flag.contains(LWA_ALPHA) {
+      Ok(OpacityValue::from_alpha(alpha))
+    } else {
+      Ok(OpacityValue::from_alpha(u8::MAX))
+    }
   }
 
   /// Implements [`NativeWindowWindowsExt::adjust_transparency`].
@@ -902,11 +1061,8 @@ impl NativeWindow {
         )?;
       }
 
-      if flag.contains(LWA_COLORKEY) {
-        return Err(crate::Error::Platform(
-          "Window uses color key for its transparency and cannot be adjusted."
-            .to_string(),
-        ));
+      if !flag.contains(LWA_ALPHA) {
+        alpha = u8::MAX;
       }
     }
 

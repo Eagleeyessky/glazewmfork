@@ -288,6 +288,59 @@ pub enum InvokeCommand {
   WmTogglePause,
 }
 
+/// Splits a `GlazeWM` command string into shell-like tokens while preserving
+/// quoted substrings (`"..."` / `'...'`) and Windows paths (`C:\Program
+/// Files\...`).
+#[must_use]
+pub fn split_command_args(input: &str) -> Vec<String> {
+  let mut tokens = Vec::new();
+  let mut current = String::new();
+  let mut in_quote: Option<char> = None;
+  let mut has_token = false;
+  let mut chars = input.chars().peekable();
+
+  while let Some(ch) = chars.next() {
+    match in_quote {
+      Some(quote) => {
+        if ch == '\\' {
+          if let Some(&next) = chars.peek() {
+            if next == quote || next == '\\' {
+              current.push(next);
+              chars.next();
+              continue;
+            }
+          }
+          current.push(ch);
+        } else if ch == quote {
+          in_quote = None;
+        } else {
+          current.push(ch);
+        }
+      }
+      None => {
+        if ch == '"' || ch == '\'' {
+          in_quote = Some(ch);
+          has_token = true;
+        } else if ch.is_whitespace() {
+          if has_token {
+            tokens.push(std::mem::take(&mut current));
+            has_token = false;
+          }
+        } else {
+          current.push(ch);
+          has_token = true;
+        }
+      }
+    }
+  }
+
+  if has_token {
+    tokens.push(current);
+  }
+
+  tokens
+}
+
 impl<'de> Deserialize<'de> for InvokeCommand {
   fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
   where
@@ -297,7 +350,9 @@ impl<'de> Deserialize<'de> for InvokeCommand {
     // the binary name/path. When deserializing commands from the user
     // config, we therefore have to prepend an additional empty argument.
     let unparsed = String::deserialize(deserializer)?;
-    let unparsed_split = iter::once("").chain(unparsed.split_whitespace());
+    let parsed_tokens = split_command_args(&unparsed);
+    let unparsed_split = iter::once("")
+      .chain(parsed_tokens.iter().map(String::as_str));
 
     InvokeCommand::try_parse_from(unparsed_split).map_err(|err| {
       // Format the error message and remove the "error: " prefix.
@@ -457,4 +512,25 @@ pub struct InvokeUpdateWorkspaceConfig {
 
   #[clap(long)]
   pub keep_alive: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn split_command_args_preserves_quotes_and_windows_paths() {
+    assert_eq!(
+      split_command_args(r#"toggle-scratchpad --name "my term""#),
+      vec!["toggle-scratchpad", "--name", "my term"]
+    );
+    assert_eq!(
+      split_command_args(r#"shell-exec "C:\Program Files\App\app.exe" --flag"#),
+      vec!["shell-exec", r"C:\Program Files\App\app.exe", "--flag"]
+    );
+    assert_eq!(
+      split_command_args("update-workspace-config --display-name '1: Dev'"),
+      vec!["update-workspace-config", "--display-name", "1: Dev"]
+    );
+  }
 }

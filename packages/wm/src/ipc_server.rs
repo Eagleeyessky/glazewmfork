@@ -8,15 +8,22 @@ use tokio::{
   sync::{broadcast, mpsc},
   task,
 };
-use tokio_tungstenite::{accept_async, tungstenite::Message};
+use tokio_tungstenite::{
+  accept_hdr_async,
+  tungstenite::{
+    handshake::server::{ErrorResponse, Request, Response},
+    http::StatusCode,
+    Message,
+  },
+};
 use tracing::{info, warn};
 use uuid::Uuid;
 use wm_common::{
-  AppCommand, AppMetadataData, BindingModesData, ClientResponseData,
-  ClientResponseMessage, CommandData, ConfigData, EventSubscribeData,
-  EventSubscriptionMessage, FocusedData, MonitorsData, QueryCommand,
-  ServerMessage, SubscribableEvent, TilingDirectionData, WindowsData,
-  WmEvent, WorkspacesData, DEFAULT_IPC_PORT,
+  split_command_args, AppCommand, AppMetadataData, BindingModesData,
+  ClientResponseData, ClientResponseMessage, CommandData, ConfigData,
+  EventSubscribeData, EventSubscriptionMessage, FocusedData, MonitorsData,
+  QueryCommand, ServerMessage, SubscribableEvent, TilingDirectionData,
+  WindowsData, WmEvent, WorkspacesData, DEFAULT_IPC_PORT,
 };
 
 use crate::{
@@ -85,9 +92,32 @@ impl IpcServer {
   ) -> anyhow::Result<()> {
     info!("Incoming IPC connection from: {}.", addr);
 
-    let ws_stream = accept_async(stream)
-      .await
-      .context("Error during websocket handshake.")?;
+    #[allow(clippy::result_large_err)]
+    let ws_stream = accept_hdr_async(
+      stream,
+      |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+        let origin = req
+          .headers()
+          .get("origin")
+          .and_then(|v| v.to_str().ok());
+
+        if is_allowed_ipc_origin(origin) {
+          Ok(resp)
+        } else {
+          warn!(
+            "Rejected WebSocket IPC connection from untrusted Origin: {:?}",
+            origin
+          );
+          let mut err = ErrorResponse::new(Some(
+            "Forbidden: untrusted WebSocket Origin.".to_string(),
+          ));
+          *err.status_mut() = StatusCode::FORBIDDEN;
+          Err(err)
+        }
+      },
+    )
+    .await
+    .context("Error during websocket handshake.")?;
 
     let (mut outgoing, mut incoming) = ws_stream.split();
     let (response_tx, mut response_rx) = mpsc::unbounded_channel();
@@ -139,8 +169,9 @@ impl IpcServer {
     wm: &mut WindowManager,
     config: &mut UserConfig,
   ) -> anyhow::Result<()> {
+    let tokens = split_command_args(&message);
     let app_command = AppCommand::try_parse_from(
-      iter::once("").chain(message.split_whitespace()),
+      iter::once("").chain(tokens.iter().map(String::as_str)),
     );
 
     let response_data =
@@ -444,5 +475,84 @@ impl IpcServer {
 impl Drop for IpcServer {
   fn drop(&mut self) {
     self.stop();
+  }
+}
+
+/// Validates the HTTP `Origin` header on incoming localhost WebSocket IPC
+/// connections to block Cross-Site WebSocket Hijacking (CSWSH) from
+/// arbitrary browser tabs while allowing native clients (`glazewm-cli`,
+/// `glazewm-watcher`, YASB) and local desktop widgets (Zebar / Tauri).
+pub(crate) fn is_allowed_ipc_origin(origin: Option<&str>) -> bool {
+  let Some(raw) = origin else {
+    // Native CLI / watcher / IPC clients omit the browser `Origin` header.
+    return true;
+  };
+
+  let origin = raw.trim().to_ascii_lowercase();
+  if origin.is_empty() || origin == "null" {
+    return false;
+  }
+
+  // Allow desktop shell / Tauri webview schemes used by Zebar and local
+  // widgets.
+  if origin == "tauri://localhost"
+    || origin == "https://tauri.localhost"
+    || origin == "http://tauri.localhost"
+    || origin == "asset://localhost"
+  {
+    return true;
+  }
+
+  // Allow strictly loopback HTTP(S) origins (exact host match so
+  // `https://localhost.evil.com` is rejected).
+  let rest = origin
+    .strip_prefix("http://")
+    .or_else(|| origin.strip_prefix("https://"));
+
+  let Some(authority) = rest else {
+    return false;
+  };
+
+  // Strip optional path/query if present (browsers omit them, guard anyway).
+  let host_port = authority.split('/').next().unwrap_or("");
+  if host_port.starts_with("[::1]") {
+    return host_port == "[::1]"
+      || host_port
+        .strip_prefix("[::1]:")
+        .is_some_and(|p| p.parse::<u16>().is_ok());
+  }
+
+  let (host, port) = match host_port.split_once(':') {
+    Some((h, p)) => (h, Some(p)),
+    None => (host_port, None),
+  };
+
+  let port_ok = port.is_none_or(|p| p.parse::<u16>().is_ok());
+  port_ok && (host == "localhost" || host == "127.0.0.1")
+}
+
+#[cfg(test)]
+mod tests {
+  use super::is_allowed_ipc_origin;
+
+  #[test]
+  fn allows_native_clients_and_loopback_or_tauri_origins() {
+    assert!(is_allowed_ipc_origin(None));
+    assert!(is_allowed_ipc_origin(Some("tauri://localhost")));
+    assert!(is_allowed_ipc_origin(Some("https://tauri.localhost")));
+    assert!(is_allowed_ipc_origin(Some("http://localhost")));
+    assert!(is_allowed_ipc_origin(Some("http://localhost:3000")));
+    assert!(is_allowed_ipc_origin(Some("https://127.0.0.1:8080")));
+    assert!(is_allowed_ipc_origin(Some("http://[::1]:5173")));
+  }
+
+  #[test]
+  fn rejects_remote_and_spoofed_browser_origins() {
+    assert!(!is_allowed_ipc_origin(Some("https://evil.com")));
+    assert!(!is_allowed_ipc_origin(Some("https://localhost.evil.com")));
+    assert!(!is_allowed_ipc_origin(Some("http://127.0.0.1.evil.com")));
+    assert!(!is_allowed_ipc_origin(Some("null")));
+    assert!(!is_allowed_ipc_origin(Some("")));
+    assert!(!is_allowed_ipc_origin(Some("file:///C:/evil.html")));
   }
 }

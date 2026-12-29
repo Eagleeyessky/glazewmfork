@@ -5,10 +5,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![warn(clippy::all, clippy::pedantic)]
 
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Duration};
 
 use anyhow::Context;
-use wm_common::{ClientResponseData, ContainerDto, WindowDto, WmEvent};
+use wm_common::{
+  ClientResponseData, ContainerDto, EventSubscribeData, WindowDto, WmEvent,
+};
 use wm_ipc_client::IpcClient;
 use wm_platform::{
   BackdropStyle, CornerStyle, NativeWindow, NativeWindowWindowsExt,
@@ -19,9 +21,37 @@ use wm_platform::{
 async fn main() -> anyhow::Result<()> {
   tracing_subscriber::fmt().init();
 
-  let mut client = IpcClient::connect().await?;
+  // Retry briefly on startup in case watcher launches before IPC binds.
+  let mut client = {
+    let mut last_err = None;
+    let mut connected = None;
+    for _ in 0..5 {
+      match IpcClient::connect().await {
+        Ok(c) => {
+          connected = Some(c);
+          break;
+        }
+        Err(err) => {
+          last_err = Some(err);
+          tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+      }
+    }
+    match connected {
+      Some(c) => c,
+      None => {
+        return Err(
+          last_err
+            .unwrap_or_else(|| anyhow::anyhow!("Failed to connect to IPC.")),
+        );
+      }
+    }
+  };
 
-  // Get handles to windows that are already open on watcher launch.
+  // Subscribe to manage/unmanage/exit events FIRST, then query initial
+  // windows so no window created between query and subscribe is missed.
+  let sub_data = subscribe_to_window_events(&mut client).await?;
+
   let mut managed_handles = query_initial_windows(&mut client)
     .await?
     .into_iter()
@@ -29,8 +59,12 @@ async fn main() -> anyhow::Result<()> {
     .collect::<HashSet<_>>();
 
   // Update window handles on window manage/unmanage events.
-  let subscribe_res =
-    watch_managed_handles(&mut client, &mut managed_handles).await;
+  let subscribe_res = watch_managed_handles(
+    &mut client,
+    &sub_data,
+    &mut managed_handles,
+  )
+  .await;
 
   match subscribe_res {
     Ok(()) => {
@@ -98,10 +132,9 @@ async fn query_initial_windows(
     .context("Invalid data in windows query response.")
 }
 
-async fn watch_managed_handles(
+async fn subscribe_to_window_events(
   client: &mut IpcClient,
-  handles: &mut HashSet<isize>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<EventSubscribeData> {
   let subscription_message =
     "sub -e window_managed window_unmanaged application_exiting";
 
@@ -110,20 +143,24 @@ async fn watch_managed_handles(
     .await
     .context("Failed to send subscribe command to IPC server.")?;
 
-  let subscription_id = client
+  client
     .client_response(subscription_message)
     .await
     .and_then(|response| match response.data {
-      Some(ClientResponseData::EventSubscribe(data)) => {
-        Some(data.subscription_id)
-      }
+      Some(ClientResponseData::EventSubscribe(data)) => Some(data),
       _ => None,
     })
-    .context("No subscription ID in watcher event subscription.")?;
+    .context("No subscription ID in watcher event subscription.")
+}
 
+async fn watch_managed_handles(
+  client: &mut IpcClient,
+  sub_data: &EventSubscribeData,
+  handles: &mut HashSet<isize>,
+) -> anyhow::Result<()> {
   loop {
     let event_data = client
-      .event_subscription(&subscription_id)
+      .event_subscription(&sub_data.subscription_id)
       .await
       .and_then(|event| event.data);
 

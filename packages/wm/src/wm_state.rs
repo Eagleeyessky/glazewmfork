@@ -35,14 +35,17 @@ use crate::{
 
 /// Per-window visual effect overrides set via explicit commands
 /// (`set-title-bar-visibility`, `set-transparency`), persisted across
-/// focus changes until the window is unmanaged or ignored.
+/// focus changes until the window is unmanaged, ignored, or config is
+/// reloaded.
 #[derive(Clone, Debug, Default)]
 pub struct WindowEffectOverrides {
+  #[cfg(target_os = "windows")]
   pub title_bar_visible: Option<bool>,
   #[cfg(target_os = "windows")]
   pub transparency: Option<OpacityValue>,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub struct WmState {
   /// Root node of the container tree. Monitors are the children of the
   /// root node, followed by workspaces, then split containers/windows.
@@ -72,6 +75,21 @@ pub struct WmState {
 
   /// Per-window visual effect overrides preserved across focus changes.
   pub window_effect_overrides: HashMap<WindowId, WindowEffectOverrides>,
+
+  /// Native window handles that have already received their initial full
+  /// pass of uniform window effects (`corner_style`, `backdrop`,
+  /// `dark_mode`, `disable_window_transitions`, etc.).
+  pub initialized_effect_windows: HashSet<WindowId>,
+
+  /// Native window handles whose title bar was hidden by `GlazeWM`, so it
+  /// can be restored cleanly on `ignore` or WM shutdown without adding
+  /// title bars to natively borderless apps.
+  pub title_bar_hidden_windows: HashSet<WindowId>,
+
+  /// Tracks whether the previous effects pass applied a binding-mode
+  /// border color override, ensuring it is cleanly cleared when leaving
+  /// the mode even if base borders are disabled.
+  pub had_binding_mode_border: bool,
 
   /// Name of the most recently focused workspace.
   ///
@@ -133,6 +151,9 @@ impl WmState {
       scratchpads: HashMap::new(),
       hidden_scratchpads: HashSet::new(),
       window_effect_overrides: HashMap::new(),
+      initialized_effect_windows: HashSet::new(),
+      title_bar_hidden_windows: HashSet::new(),
+      had_binding_mode_border: false,
       prev_effects_window: None,
       recent_workspace_name: None,
       unmanaged_or_minimized_timestamp: None,
@@ -635,11 +656,15 @@ impl WmState {
       return None;
     }
 
-    // Get descendant focus order excluding the removed container.
+    // Get descendant focus order excluding the removed container and any
+    // hidden scratchpad windows.
     let workspace = removed_window.workspace()?;
     let descendant_focus_order = workspace
       .descendant_focus_order()
-      .filter(|descendant| descendant.id() != removed_window.id())
+      .filter(|descendant| {
+        descendant.id() != removed_window.id()
+          && !self.hidden_scratchpads.contains(&descendant.id())
+      })
       .collect::<Vec<_>>();
 
     // Get focus target that matches the removed window type. This applies
@@ -735,9 +760,20 @@ impl Drop for WmState {
     let managed_windows = self.windows();
 
     for window in &managed_windows {
-      // Redraw windows to their intended positions. On macOS, this will
-      // unhide windows that are on other workspaces.
-      if let Ok(rect) = window.to_rect() {
+      // Redraw windows to their intended positions. On Windows, include
+      // `total_border_delta` so windows do not shrink inward by their
+      // invisible DWM shadow borders on exit. On macOS, `set_frame` also
+      // unhides windows on other workspaces.
+      #[cfg(target_os = "windows")]
+      let restore_rect = window.to_rect().and_then(|r| {
+        window
+          .total_border_delta()
+          .map(|delta| r.apply_delta(&delta, None))
+      });
+      #[cfg(not(target_os = "windows"))]
+      let restore_rect = window.to_rect();
+
+      if let Ok(rect) = restore_rect {
         if let Err(err) = window.native().set_frame(&rect) {
           warn!("Failed to redraw window on cleanup: {:?}", err);
         }
@@ -746,22 +782,25 @@ impl Drop for WmState {
       // Reset any effects on Windows.
       #[cfg(target_os = "windows")]
       {
-        let _ = window.native().set_cloaked(false);
+        let native = window.native();
+        let _ = native.set_cloaked(false);
 
-        if let Err(err) = window.native().show() {
+        if let Err(err) = native.show() {
           warn!("Failed to show window: {:?}", err);
         }
 
-        let _ = window.native().set_taskbar_visibility(true);
-        let _ = window.native().set_border_color(None);
-        let _ = window.native().set_caption_color(None);
-        let _ = window.native().set_text_color(None);
-        let _ = window.native().set_corner_style(&CornerStyle::Default);
-        let _ = window.native().set_backdrop_style(&BackdropStyle::Auto);
-        let _ = window.native().set_transitions_disabled(false);
-        let _ = window
-          .native()
-          .set_transparency(&OpacityValue::from_alpha(u8::MAX));
+        if self.title_bar_hidden_windows.contains(&native.id()) {
+          let _ = native.set_title_bar_visibility(true);
+        }
+
+        let _ = native.set_taskbar_visibility(true);
+        let _ = native.set_border_color(None);
+        let _ = native.set_caption_color(None);
+        let _ = native.set_text_color(None);
+        let _ = native.set_corner_style(&CornerStyle::Default);
+        let _ = native.set_backdrop_style(&BackdropStyle::Auto);
+        let _ = native.set_transitions_disabled(false);
+        let _ = native.set_transparency(&OpacityValue::from_alpha(u8::MAX));
       }
     }
   }

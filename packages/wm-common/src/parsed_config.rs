@@ -48,9 +48,9 @@ impl Default for AnimationsConfig {
   fn default() -> Self {
     Self {
       enabled: false,
-      duration_ms: 150,
+      duration_ms: 140,
       easing: AnimationEasing::EaseOutCubic,
-      max_fps: 120,
+      max_fps: 0,
     }
   }
 }
@@ -74,7 +74,7 @@ pub struct ScratchpadConfig {
   pub name: String,
 
   /// Optional match criteria to claim an existing managed window.
-  #[serde(rename = "match", default)]
+  #[serde(rename = "match", alias = "match_window", default)]
   pub match_window: Vec<WindowMatchConfig>,
 
   /// Optional shell command to launch if no matching window is open.

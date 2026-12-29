@@ -1,4 +1,7 @@
+use std::collections::HashSet;
+
 use anyhow::Context;
+use uuid::Uuid;
 use wm_common::{TilingDirection, WindowState};
 use wm_platform::Direction;
 
@@ -25,9 +28,11 @@ pub fn focus_in_direction(
     }
     Container::NonTilingWindow(ref non_tiling_window) => {
       match non_tiling_window.state() {
-        WindowState::Floating(_) => {
-          floating_focus_target(origin_container, direction)
-        }
+        WindowState::Floating(_) => floating_focus_target(
+          origin_container,
+          direction,
+          &state.hidden_scratchpads,
+        ),
         WindowState::Fullscreen(_) => {
           workspace_focus_target(origin_container, direction, state)?
         }
@@ -52,11 +57,13 @@ pub fn focus_in_direction(
 fn floating_focus_target(
   origin_container: &Container,
   direction: &Direction,
+  hidden_scratchpads: &HashSet<Uuid>,
 ) -> Option<Container> {
   let is_floating = |sibling: &Container| {
-    sibling.as_non_tiling_window().is_some_and(|window| {
-      matches!(window.state(), WindowState::Floating(_))
-    })
+    !hidden_scratchpads.contains(&sibling.id())
+      && sibling.as_non_tiling_window().is_some_and(|window| {
+        matches!(window.state(), WindowState::Floating(_))
+      })
   };
 
   let mut floating_siblings =
@@ -182,21 +189,23 @@ mod tests {
       .call();
     let _monitor = Monitor::mock().workspaces(vec![ws]).call();
 
+    let empty = HashSet::new();
+
     // Right: f1 -> f2 -> f3 -> f1
     assert_eq!(
-      floating_focus_target(&f1.clone().into(), &Direction::Right)
+      floating_focus_target(&f1.clone().into(), &Direction::Right, &empty)
         .unwrap()
         .id(),
       f2.id()
     );
     assert_eq!(
-      floating_focus_target(&f2.clone().into(), &Direction::Right)
+      floating_focus_target(&f2.clone().into(), &Direction::Right, &empty)
         .unwrap()
         .id(),
       f3.id()
     );
     assert_eq!(
-      floating_focus_target(&f3.clone().into(), &Direction::Right)
+      floating_focus_target(&f3.clone().into(), &Direction::Right, &empty)
         .unwrap()
         .id(),
       f1.id()
@@ -204,22 +213,31 @@ mod tests {
 
     // Left: f1 -> f3 -> f2 -> f1
     assert_eq!(
-      floating_focus_target(&f1.clone().into(), &Direction::Left)
+      floating_focus_target(&f1.clone().into(), &Direction::Left, &empty)
         .unwrap()
         .id(),
       f3.id()
     );
     assert_eq!(
-      floating_focus_target(&f3.clone().into(), &Direction::Left)
+      floating_focus_target(&f3.clone().into(), &Direction::Left, &empty)
         .unwrap()
         .id(),
       f2.id()
     );
     assert_eq!(
-      floating_focus_target(&f2.clone().into(), &Direction::Left)
+      floating_focus_target(&f2.clone().into(), &Direction::Left, &empty)
         .unwrap()
         .id(),
       f1.id()
+    );
+
+    // Hidden scratchpad (`f2`) must be skipped when cycling floating focus.
+    let hidden = HashSet::from([f2.id()]);
+    assert_eq!(
+      floating_focus_target(&f1.clone().into(), &Direction::Right, &hidden)
+        .unwrap()
+        .id(),
+      f3.id()
     );
   }
 }

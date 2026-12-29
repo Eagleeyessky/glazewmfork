@@ -9,7 +9,7 @@ use wm_common::{
   WmEvent,
 };
 #[cfg(target_os = "windows")]
-use wm_platform::{NativeWindowWindowsExt, OpacityValue};
+use wm_platform::NativeWindowWindowsExt;
 use wm_platform::{
   Dispatcher, LengthValue, PlatformEvent, RectDelta, WindowEvent,
 };
@@ -611,10 +611,16 @@ impl WindowManager {
         #[cfg(target_os = "windows")]
         Ok(window) => {
           let visible = *visibility == TitleBarVisibility::Shown;
+          let native_id = window.native().id();
           _ = window.native().set_title_bar_visibility(visible);
+          if visible {
+            state.title_bar_hidden_windows.remove(&native_id);
+          } else {
+            state.title_bar_hidden_windows.insert(native_id);
+          }
           state
             .window_effect_overrides
-            .entry(window.native().id())
+            .entry(native_id)
             .or_default()
             .title_bar_visible = Some(visible);
           Ok(())
@@ -630,31 +636,29 @@ impl WindowManager {
             let native_id = window.native().id();
 
             if let Some(opacity) = &args.opacity {
-              _ = window.native().set_transparency(opacity);
-              state
-                .window_effect_overrides
-                .entry(native_id)
-                .or_default()
-                .transparency = Some(opacity.clone());
+              if window.native().set_transparency(opacity).is_ok() {
+                state
+                  .window_effect_overrides
+                  .entry(native_id)
+                  .or_default()
+                  .transparency = Some(opacity.clone());
+              }
             }
 
             if let Some(opacity_delta) = &args.opacity_delta {
-              _ = window.native().adjust_transparency(opacity_delta);
-              let base_alpha = state
-                .window_effect_overrides
-                .get(&native_id)
-                .and_then(|o| o.transparency.as_ref())
-                .map_or(u8::MAX, OpacityValue::to_alpha);
-              let target_alpha = if opacity_delta.is_negative {
-                base_alpha.saturating_sub(opacity_delta.inner.to_alpha())
-              } else {
-                base_alpha.saturating_add(opacity_delta.inner.to_alpha())
-              };
-              state
-                .window_effect_overrides
-                .entry(native_id)
-                .or_default()
-                .transparency = Some(OpacityValue::from_alpha(target_alpha));
+              if window
+                .native()
+                .adjust_transparency(opacity_delta)
+                .is_ok()
+              {
+                if let Ok(actual_opacity) = window.native().opacity() {
+                  state
+                    .window_effect_overrides
+                    .entry(native_id)
+                    .or_default()
+                    .transparency = Some(actual_opacity);
+                }
+              }
             }
 
             Ok(())
@@ -679,9 +683,12 @@ impl WindowManager {
       }
       InvokeCommand::SwapWindow { direction } => {
         match subject_container.as_tiling_window() {
-          Some(window) => {
-            swap_window_in_direction(&window.clone(), direction, state)
-          }
+          Some(window) => swap_window_in_direction(
+            &window.clone(),
+            direction,
+            state,
+            config,
+          ),
           None => Ok(()),
         }
       }
@@ -832,11 +839,12 @@ impl WindowManager {
     config: &mut UserConfig,
     ipc_server: &mut IpcServer,
   ) {
-    self.state.emit_event(WmEvent::ApplicationExiting);
-
-    // Ensure that the WM is unpaused, otherwise, shutdown commands won't
-    // get executed.
+    // Ensure that the WM is unpaused BEFORE emitting `ApplicationExiting`
+    // and running shutdown commands; otherwise `emit_event` drops
+    // `ApplicationExiting` while paused and triggers false watcher crash
+    // recovery.
     self.state.is_paused = false;
+    self.state.emit_event(WmEvent::ApplicationExiting);
 
     // Run user's shutdown commands.
     if let Err(err) = self.process_commands(

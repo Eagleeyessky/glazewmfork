@@ -4,7 +4,8 @@ use tracing::info;
 use super::activate_workspace;
 use crate::{
   commands::{
-    container::set_focused_descendant, workspace::deactivate_workspace,
+    container::{move_container_within_tree, set_focused_descendant},
+    workspace::deactivate_workspace,
   },
   models::WorkspaceTarget,
   traits::CommonGetters,
@@ -59,11 +60,12 @@ pub fn focus_workspace(
       .and_then(|monitor| monitor.displayed_workspace())
       .context("No workspace is currently displayed.")?;
 
-    // Set focus to whichever window last had focus in workspace. If the
-    // workspace has no windows, then set focus to the workspace itself.
+    // Set focus to whichever visible window last had focus in workspace
+    // (skipping hidden scratchpads). If the workspace has no visible
+    // windows, focus the workspace itself.
     let container_to_focus = target_workspace
       .descendant_focus_order()
-      .next()
+      .find(|c| !state.hidden_scratchpads.contains(&c.id()))
       .unwrap_or_else(|| target_workspace.clone().into());
 
     set_focused_descendant(&container_to_focus, None);
@@ -73,18 +75,38 @@ pub fn focus_workspace(
     state
       .pending_sync
       .queue_container_to_redraw(displayed_workspace)
-      .queue_container_to_redraw(target_workspace);
+      .queue_container_to_redraw(target_workspace.clone());
 
-    // Get empty workspace to destroy (if one is found). Cannot destroy
-    // empty workspaces if they're the only workspace on the monitor.
+    // Get empty workspace to destroy (if one is found). A workspace whose
+    // only remaining children are hidden scratchpads is considered empty;
+    // relocate those hidden scratchpads to `target_workspace` first so
+    // they remain toggleable without creating ghost workspaces.
     let workspace_to_destroy =
       state.workspaces().into_iter().find(|workspace| {
         !workspace.config().keep_alive
-          && !workspace.has_children()
           && !workspace.is_displayed()
+          && !workspace
+            .children()
+            .iter()
+            .any(|c| !state.hidden_scratchpads.contains(&c.id()))
       });
 
     if let Some(workspace) = workspace_to_destroy {
+      let hidden_children: Vec<_> = workspace
+        .children()
+        .into_iter()
+        .filter(|c| state.hidden_scratchpads.contains(&c.id()))
+        .collect();
+
+      for child in hidden_children {
+        let _ = move_container_within_tree(
+          &child,
+          &target_workspace.clone().into(),
+          target_workspace.child_count(),
+          state,
+        );
+      }
+
       deactivate_workspace(workspace, state)?;
     }
 

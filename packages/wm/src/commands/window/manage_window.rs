@@ -265,8 +265,11 @@ fn create_window(
     Some(target_index),
   )?;
 
-  // Enforce configured master ratio when a master/stack split is active.
+  // Enforce configured master ratio only when the 2nd top-level pane
+  // initially forms the master/stack split (never clobber manual master
+  // resizes when 3rd+ windows are added into the stack).
   if window_container.state() == WindowState::Tiling
+    && target_parent.id() == target_workspace.id()
     && target_workspace
       .effective_layout(config.value.window_behavior.layout)
       == TilingLayout::MasterStack
@@ -366,46 +369,11 @@ fn insertion_target(
     focused_container.workspace().context("No workspace.")?;
 
   if *window_state == WindowState::Tiling {
-    let layout =
-      focused_workspace.effective_layout(config.value.window_behavior.layout);
-    let effective_gaps =
-      focused_workspace.effective_gaps(&config.value.gaps);
-
-    match layout {
-      TilingLayout::MasterStack => {
-        return master_stack_insertion_target(
-          &focused_workspace,
-          &effective_gaps,
-        );
-      }
-      TilingLayout::Dwindle => {
-        let sibling = match focused_container {
-          Container::TilingWindow(_) => Some(focused_container),
-          _ => focused_workspace
-            .descendant_focus_order()
-            .find(Container::is_tiling_window),
-        };
-
-        if let Some(sibling) = sibling {
-          return dwindle_insertion_target(&sibling, &effective_gaps);
-        }
-      }
-      TilingLayout::Manual => {
-        let sibling = match focused_container {
-          Container::TilingWindow(_) => Some(focused_container),
-          _ => focused_workspace
-            .descendant_focus_order()
-            .find(Container::is_tiling_window),
-        };
-
-        if let Some(sibling) = sibling {
-          return Ok((
-            sibling.parent().context("No parent.")?,
-            sibling.index() + 1,
-          ));
-        }
-      }
-    }
+    return layout_insertion_target(
+      &focused_workspace,
+      Some(&focused_container),
+      config,
+    );
   }
 
   // Default to appending to workspace.
@@ -413,6 +381,57 @@ fn insertion_target(
     focused_workspace.clone().into(),
     focused_workspace.child_count(),
   ))
+}
+
+/// Computes `(parent, index)` for inserting a tiling window into
+/// `workspace` according to its active autotiling layout (`manual`,
+/// `dwindle`, or `master_stack`).
+pub(crate) fn layout_insertion_target(
+  workspace: &crate::models::Workspace,
+  focused_container: Option<&Container>,
+  config: &UserConfig,
+) -> anyhow::Result<(Container, usize)> {
+  let layout =
+    workspace.effective_layout(config.value.window_behavior.layout);
+  let effective_gaps = workspace.effective_gaps(&config.value.gaps);
+
+  match layout {
+    TilingLayout::MasterStack => {
+      master_stack_insertion_target(workspace, &effective_gaps)
+    }
+    TilingLayout::Dwindle => {
+      let sibling = focused_container
+        .filter(|c| c.is_tiling_window())
+        .cloned()
+        .or_else(|| {
+          workspace
+            .descendant_focus_order()
+            .find(Container::is_tiling_window)
+        });
+
+      if let Some(sibling) = sibling {
+        dwindle_insertion_target(&sibling, &effective_gaps)
+      } else {
+        Ok((workspace.clone().into(), workspace.child_count()))
+      }
+    }
+    TilingLayout::Manual => {
+      let sibling = focused_container
+        .filter(|c| c.is_tiling_window())
+        .cloned()
+        .or_else(|| {
+          workspace
+            .descendant_focus_order()
+            .find(Container::is_tiling_window)
+        });
+
+      if let Some(sibling) = sibling {
+        Ok((sibling.parent().context("No parent.")?, sibling.index() + 1))
+      } else {
+        Ok((workspace.clone().into(), workspace.child_count()))
+      }
+    }
+  }
 }
 
 /// Computes the insertion parent & index for `TilingLayout::Dwindle`,

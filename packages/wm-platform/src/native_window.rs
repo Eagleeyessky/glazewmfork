@@ -390,6 +390,13 @@ pub trait NativeWindowWindowsExt {
     &self,
     opacity_delta: &Delta<OpacityValue>,
   ) -> crate::Result<()>;
+
+  /// Reads the window's current opacity value (255 / 100% if non-layered).
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn opacity(&self) -> crate::Result<OpacityValue>;
 }
 
 #[cfg(target_os = "windows")]
@@ -529,6 +536,10 @@ impl NativeWindowWindowsExt for NativeWindow {
     opacity_delta: &Delta<OpacityValue>,
   ) -> crate::Result<()> {
     self.inner.adjust_transparency(opacity_delta)
+  }
+
+  fn opacity(&self) -> crate::Result<OpacityValue> {
+    self.inner.opacity()
   }
 }
 

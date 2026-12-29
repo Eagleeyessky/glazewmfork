@@ -4,7 +4,8 @@ use wm_platform::NativeWindow;
 
 use crate::{
   commands::{
-    container::set_focused_descendant, window::update_window_state,
+    container::set_focused_descendant, general::cancel_window_animation,
+    window::update_window_state,
   },
   traits::WindowGetters,
   user_config::UserConfig,
@@ -36,10 +37,12 @@ pub fn handle_window_minimized(
         config,
       )?;
 
-      // Clear the drag state, as a window can be minimized while
-      // being dragged (e.g. via `toggle-minimized`).
-      // TODO: Investigate other code paths where the drag state should be
-      // cleared (e.g. most commands that call `update_window_state`).
+      // Clear the drag state and stop any running animation or drag preview
+      // overlay, as a window can be minimized while being dragged.
+      if window.active_drag().is_some() {
+        state.drag_preview_overlay.hide();
+      }
+      cancel_window_animation(window.native().id());
       window.set_active_drag(None);
 
       // Focus should be reassigned after a window has been minimized.

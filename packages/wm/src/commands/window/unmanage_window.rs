@@ -2,9 +2,12 @@ use anyhow::Context;
 use wm_common::{WindowState, WmEvent};
 
 use crate::{
-  commands::container::{
-    detach_container, flatten_child_split_containers,
-    set_focused_descendant,
+  commands::{
+    container::{
+      detach_container, flatten_child_split_containers,
+      set_focused_descendant,
+    },
+    general::cancel_window_animation,
   },
   models::WindowContainer,
   traits::{CommonGetters, WindowGetters},
@@ -24,8 +27,14 @@ pub fn unmanage_window(
 
   let window_id = window.id();
   let native_id = window.native().id();
+  if window.active_drag().is_some() {
+    state.drag_preview_overlay.hide();
+  }
+  cancel_window_animation(native_id);
   state.last_rendered_rects.remove(&native_id);
   state.window_effect_overrides.remove(&native_id);
+  state.initialized_effect_windows.remove(&native_id);
+  state.title_bar_hidden_windows.remove(&native_id);
   state.hidden_scratchpads.remove(&window_id);
   state.scratchpads.retain(|_, id| *id != window_id);
 
