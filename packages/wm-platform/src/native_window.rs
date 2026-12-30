@@ -188,6 +188,14 @@ pub trait NativeWindowWindowsExt {
   /// This method is only available on Windows.
   fn frame_and_shadow_borders(&self) -> crate::Result<(Rect, RectDelta)>;
 
+  /// Whether the window is currently considered hung (unresponsive) by
+  /// Windows (`IsHungAppWindow`).
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn is_hung(&self) -> bool;
+
   /// Whether the window has an owner window.
   ///
   /// # Platform-specific
@@ -423,6 +431,10 @@ impl NativeWindowWindowsExt for NativeWindow {
 
   fn frame_and_shadow_borders(&self) -> crate::Result<(Rect, RectDelta)> {
     self.inner.frame_and_shadow_borders()
+  }
+
+  fn is_hung(&self) -> bool {
+    self.inner.is_hung()
   }
 
   fn has_owner_window(&self) -> bool {

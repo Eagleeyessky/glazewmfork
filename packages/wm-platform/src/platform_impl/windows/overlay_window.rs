@@ -289,6 +289,16 @@ struct MailboxState {
   pending: Option<PendingOverlayOp>,
 }
 
+/// Tracks what was last rasterized into a reused DIB so subsequent frames
+/// clear only the minimal dirty region instead of zeroing the full capacity
+/// buffer (up to 35 MB on 4K).
+#[derive(Clone, Copy, Debug)]
+enum PrevDibPaint {
+  Unknown,
+  HollowRing { w: u32, h: u32, margin: usize },
+  FilledRect { w: u32, h: u32 },
+}
+
 /// Win32 state accessed exclusively on the dedicated overlay thread (no
 /// contention with callers or `WH_KEYBOARD_LL`).
 struct WorkerLocalState {
@@ -297,10 +307,7 @@ struct WorkerLocalState {
   current_topmost: bool,
   last_size: (u32, u32),
   last_style: Option<OverlayStyle>,
-  /// Tracks whether the previous DIB paint was hollow so subsequent hollow
-  /// paints (even at different sizes during resize/glide animations!) only
-  /// clear the previous thin perimeter ring instead of the entire 33 MB rect.
-  prev_hollow_ring: Option<(u32, u32, usize)>,
+  prev_paint: PrevDibPaint,
   cached_dib: Option<CachedDib>,
   visible: bool,
 }
@@ -373,7 +380,7 @@ impl OverlayWindow {
           current_topmost: topmost,
           last_size: (0, 0),
           last_style: None,
-          prev_hollow_ring: None,
+          prev_paint: PrevDibPaint::Unknown,
           cached_dib: None,
           visible: false,
         }),
@@ -680,7 +687,7 @@ fn apply_overlay_op(inner: &Arc<OverlayInner>, op: PendingOverlayOp) -> bool {
       }
       wk.last_size = (0, 0);
       wk.last_style = None;
-      wk.prev_hollow_ring = None;
+      wk.prev_paint = PrevDibPaint::Unknown;
       true
     }
     PendingOverlayOp::VerifyZOrder(z_order) => {
@@ -711,26 +718,29 @@ fn apply_overlay_op(inner: &Arc<OverlayInner>, op: PendingOverlayOp) -> bool {
         !same_size || wk.last_style.as_ref() != Some(&style);
 
       if needs_redraw {
-        let prev_hollow_ring = if style.fill_color.is_none() {
-          wk.prev_hollow_ring
-        } else {
-          None
-        };
-
         if update_layered_surface(
           hwnd,
           &rect,
           &style,
-          prev_hollow_ring,
+          wk.prev_paint,
           &mut wk.cached_dib,
         ) {
           wk.last_size = size;
-          wk.prev_hollow_ring = style.fill_color.is_none().then(|| {
-            (size.0, size.1, overlay_corner_margin(&style))
-          });
+          wk.prev_paint = if style.fill_color.is_none() {
+            PrevDibPaint::HollowRing {
+              w: size.0,
+              h: size.1,
+              margin: overlay_corner_margin(&style),
+            }
+          } else {
+            PrevDibPaint::FilledRect {
+              w: size.0,
+              h: size.1,
+            }
+          };
           wk.last_style = Some(style);
         } else {
-          wk.prev_hollow_ring = None;
+          wk.prev_paint = PrevDibPaint::Unknown;
           return false;
         }
       } else {
@@ -759,16 +769,25 @@ fn apply_overlay_op(inner: &Arc<OverlayInner>, op: PendingOverlayOp) -> bool {
             hwnd,
             &rect,
             &style,
-            None,
+            PrevDibPaint::Unknown,
             &mut wk.cached_dib,
           ) {
             wk.last_size = size;
-            wk.prev_hollow_ring = style.fill_color.is_none().then(|| {
-              (size.0, size.1, overlay_corner_margin(&style))
-            });
+            wk.prev_paint = if style.fill_color.is_none() {
+              PrevDibPaint::HollowRing {
+                w: size.0,
+                h: size.1,
+                margin: overlay_corner_margin(&style),
+              }
+            } else {
+              PrevDibPaint::FilledRect {
+                w: size.0,
+                h: size.1,
+              }
+            };
             wk.last_style = Some(style);
           } else {
-            wk.prev_hollow_ring = None;
+            wk.prev_paint = PrevDibPaint::Unknown;
             return false;
           }
         }
@@ -863,11 +882,12 @@ fn create_overlay_hwnd(topmost: bool) -> crate::Result<isize> {
 /// Rasterizes the overlay surface into the persistent high-water-mark
 /// 32-bit top-down BGRA DIB and commits it atomically with
 /// `UpdateLayeredWindow`.
+#[allow(clippy::too_many_lines)]
 fn update_layered_surface(
   hwnd: HWND,
   rect: &Rect,
   style: &OverlayStyle,
-  prev_hollow_ring: Option<(u32, u32, usize)>,
+  prev_paint: PrevDibPaint,
   cached_dib: &mut Option<CachedDib>,
 ) -> bool {
   let width = rect.width();
@@ -914,18 +934,48 @@ fn update_layered_surface(
 
     let clear_region = if freshly_allocated {
       ClearRegion::AlreadyZeroed
-    } else if let Some((prev_w, prev_h, margin)) = prev_hollow_ring {
-      ClearRegion::HollowRing {
-        prev_w,
-        prev_h,
-        margin,
-      }
     } else {
-      // Unknown previous dirty bounds (e.g. after a failed commit or
-      // filled->hollow transition): zero full DIB capacity so a later
-      // growth never exposes stale pixels beyond `(w, h)`.
-      pixels.fill(0);
-      ClearRegion::AlreadyZeroed
+      match (prev_paint, style.fill_color.is_some()) {
+        (PrevDibPaint::HollowRing { w: pw, h: ph, margin }, false) => {
+          ClearRegion::HollowRing {
+            prev_w: pw,
+            prev_h: ph,
+            margin,
+          }
+        }
+        (PrevDibPaint::FilledRect { w: pw, h: ph }, true) => {
+          // Filled -> filled (e.g. animated drag preview morph): clear only
+          // any shrunk right/bottom strips beyond `(w, h)` and let
+          // `FullActiveRect` clear `(w, h)` instead of zeroing the entire
+          // quantized high-water-mark capacity (saves up to ~30 MB/frame).
+          let stride_cols = stride as usize;
+          let cap_rows = dib.capacity.1 as usize;
+          let prev_cols = (pw as usize).min(stride_cols);
+          let prev_rows = (ph as usize).min(cap_rows);
+          let cur_cols = w as usize;
+          let cur_rows = h as usize;
+          if prev_cols > cur_cols {
+            for y in 0..cur_rows.min(prev_rows) {
+              let row = y * stride_cols * 4;
+              pixels[row + cur_cols * 4..row + prev_cols * 4].fill(0);
+            }
+          }
+          if prev_rows > cur_rows {
+            for y in cur_rows..prev_rows {
+              let row = y * stride_cols * 4;
+              pixels[row..row + prev_cols * 4].fill(0);
+            }
+          }
+          ClearRegion::FullActiveRect
+        }
+        _ => {
+          // Unknown previous dirty bounds or filled <-> hollow transition:
+          // zero full DIB capacity so a later growth never exposes stale
+          // pixels beyond `(w, h)`.
+          pixels.fill(0);
+          ClearRegion::AlreadyZeroed
+        }
+      }
     };
 
     rasterize_overlay_bgra(w, h, stride, style, pixels, clear_region);

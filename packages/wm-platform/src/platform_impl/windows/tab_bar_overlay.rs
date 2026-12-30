@@ -583,7 +583,15 @@ fn apply_tab_bar_z_order(
 
   let insert_after = if let Some(anchor_id) = anchor {
     let prev = unsafe { GetWindow(HWND(anchor_id.0), GW_HWNDPREV) };
-    if prev == hwnd {
+    // Accept either directly above `anchor` (`prev == hwnd`) OR one slot
+    // above `border_overlay` (`prev_prev == hwnd`) so `tab_bar_overlay` and
+    // `border_overlay` settle cleanly without z-order ping-pong.
+    let prev_prev = if prev.0 != 0 && prev != hwnd {
+      unsafe { GetWindow(prev, GW_HWNDPREV) }
+    } else {
+      HWND(0)
+    };
+    if prev == hwnd || prev_prev == hwnd {
       if !show_window {
         return true;
       }

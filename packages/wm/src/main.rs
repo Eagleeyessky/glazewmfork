@@ -292,10 +292,11 @@ async fn start_wm(
                 && w.workspace().is_some_and(|ws| {
                   ws.is_displayed() && ws.is_tabbed()
                 })
-                && wm
-                  .state
-                  .focused_container()
-                  .is_none_or(|focused| focused.id() != w.id())
+                && (!wm.state.is_focus_synced
+                  || wm
+                    .state
+                    .focused_container()
+                    .is_none_or(|focused| focused.id() != w.id()))
             });
           if let Some(window) = maybe_target {
             let prev_ws_name = wm

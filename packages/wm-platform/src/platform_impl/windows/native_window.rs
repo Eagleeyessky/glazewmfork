@@ -41,8 +41,8 @@ use windows::{
         EnumWindows, GetAncestor, GetClassNameW, GetDesktopWindow,
         GetForegroundWindow, GetLayeredWindowAttributes, GetShellWindow,
         GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-        IsZoomed, SendNotifyMessageW, SetForegroundWindow,
+        GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow,
+        IsWindowVisible, IsZoomed, SendNotifyMessageW, SetForegroundWindow,
         SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPlacement,
         SetWindowPos, ShowWindowAsync, WindowFromPoint, GA_ROOT,
         GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_NOTOPMOST, HWND_TOP,
@@ -428,6 +428,11 @@ impl NativeWindow {
     );
 
     Ok((frame_pos, shadow_borders))
+  }
+
+  /// Implements [`NativeWindowWindowsExt::is_hung`].
+  pub(crate) fn is_hung(&self) -> bool {
+    unsafe { IsHungAppWindow(self.hwnd()) }.as_bool()
   }
 
   /// Implements [`NativeWindowWindowsExt::has_owner_window`].

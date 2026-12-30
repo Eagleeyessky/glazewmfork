@@ -54,15 +54,23 @@ $tempResDir = Join-Path ([System.IO.Path]::GetTempPath()) ("glazewm_setup_res_" 
 New-Item -ItemType Directory -Force -Path $tempResDir | Out-Null
 
 try {
+  $rcPath = Join-Path $tempResDir "setup.rc"
+  $escapedIcon = $iconPath.Replace('\', '\\')
+  Set-Content -Path $rcPath -Value "1 ICON `"$escapedIcon`"" -Encoding ASCII
+
   $windres = Get-Command windres -ErrorAction SilentlyContinue
+  $rcTool = Get-Command rc.exe -ErrorAction SilentlyContinue
   if ($windres) {
-    $rcPath = Join-Path $tempResDir "setup.rc"
     $resObj = Join-Path $tempResDir "setup_res.o"
-    $escapedIcon = $iconPath.Replace('\', '\\')
-    Set-Content -Path $rcPath -Value "1 ICON `"$escapedIcon`"" -Encoding ASCII
-    & $windres.Source $rcPath -O coff -o $resObj
+    & $windres.Source --target=pe-x86-64 $rcPath -O coff -o $resObj
     if ($LASTEXITCODE -eq 0 -and (Test-Path $resObj)) {
       $extraLinkArgs += @("-C", "link-arg=$resObj")
+    }
+  } elseif ($rcTool) {
+    $resFile = Join-Path $tempResDir "setup.res"
+    & $rcTool.Source /nologo /fo $resFile $rcPath
+    if ($LASTEXITCODE -eq 0 -and (Test-Path $resFile)) {
+      $extraLinkArgs += @("-C", "link-arg=$resFile")
     }
   }
 

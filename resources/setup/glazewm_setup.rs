@@ -24,7 +24,7 @@ const SMTO_ABORTIFHUNG: u32 = 0x0002;
 
 const VERSION: &str = match option_env!("GLAZEWM_SETUP_VERSION") {
   Some(v) => v,
-  None => "3.13.1",
+  None => "3.13.2",
 };
 
 const GLAZEWM_EXE: &[u8] = include_bytes!(env!("GLAZEWM_BIN_PATH"));
@@ -110,10 +110,75 @@ fn ps_escape(s: &str) -> String {
   s.replace('\'', "''")
 }
 
-fn stop_running_glazewm() {
-  let _ = run_hidden("taskkill.exe", &["/F", "/IM", "glazewm.exe"]);
-  let _ = run_hidden("taskkill.exe", &["/F", "/IM", "glazewm-watcher.exe"]);
-  thread::sleep(Duration::from_millis(400));
+fn is_process_running(image_name: &str) -> bool {
+  Command::new("tasklist.exe")
+    .args(["/NH", "/FI", &format!("IMAGENAME eq {image_name}")])
+    .creation_flags(CREATE_NO_WINDOW)
+    .stdin(Stdio::null())
+    .stderr(Stdio::null())
+    .output()
+    .ok()
+    .map(|out| {
+      let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+      text.contains(&image_name.to_ascii_lowercase())
+    })
+    .unwrap_or(false)
+}
+
+/// Gracefully exits any running `glazewm.exe` via IPC (`wm-exit`) so
+/// `WmState::drop()` uncloaks all inactive workspaces, restores hidden
+/// scratchpads, and restores taskbar tabs/title bars before upgrading or
+/// uninstalling. Falls back to `taskkill /F` only if the process is hung,
+/// leaving `glazewm-watcher.exe` alive briefly so crash recovery can still
+/// restore hidden windows if needed.
+fn stop_running_glazewm(install_dir: &Path) {
+  if !is_process_running("glazewm.exe") {
+    if is_process_running("glazewm-watcher.exe") {
+      let _ = run_hidden("taskkill.exe", &["/F", "/IM", "glazewm-watcher.exe"]);
+      thread::sleep(Duration::from_millis(200));
+    }
+    return;
+  }
+
+  let cli_candidates = [
+    install_dir.join("glazewm-cli.exe"),
+    install_dir.join("cli").join("glazewm.exe"),
+  ];
+  let mut sent_graceful = false;
+  for candidate in &cli_candidates {
+    if candidate.exists() {
+      let _ = Command::new(candidate)
+        .args(["command", "wm-exit"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+      sent_graceful = true;
+      break;
+    }
+  }
+  if !sent_graceful {
+    let _ = run_hidden("glazewm.exe", &["command", "wm-exit"]);
+  }
+
+  for _ in 0..12 {
+    if !is_process_running("glazewm.exe") {
+      break;
+    }
+    thread::sleep(Duration::from_millis(200));
+  }
+
+  if is_process_running("glazewm.exe") {
+    let _ = run_hidden("taskkill.exe", &["/F", "/IM", "glazewm.exe"]);
+    // Give `glazewm-watcher.exe` a brief window to restore cloaked windows.
+    thread::sleep(Duration::from_millis(600));
+  }
+
+  if is_process_running("glazewm-watcher.exe") {
+    let _ = run_hidden("taskkill.exe", &["/F", "/IM", "glazewm-watcher.exe"]);
+    thread::sleep(Duration::from_millis(200));
+  }
 }
 
 fn write_file_with_retry(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -181,29 +246,38 @@ fn create_shortcut(
   let _ = run_ps(&script);
 }
 
+/// Updates `HKCU\Environment\Path` while strictly preserving `REG_EXPAND_SZ`
+/// and unexpanded `%VAR%` references (never flattening them via
+/// `[Environment]::SetEnvironmentVariable`).
 fn update_user_path(cli_dir: &Path, add: bool) {
   let target = cli_dir.display().to_string();
   let script = if add {
     format!(
       "$target = '{}'; \
-       $cur = [Environment]::GetEnvironmentVariable('Path', 'User'); \
-       $parts = @(); \
-       if ($cur) {{ $parts = $cur.Split(';') | Where-Object {{ $_ -ne '' }} }}; \
-       $exists = $parts | Where-Object {{ $_.TrimEnd('\\') -ieq $target.TrimEnd('\\') }}; \
-       if (-not $exists) {{ \
-         $newPath = (@($parts) + @($target)) -join ';'; \
-         [Environment]::SetEnvironmentVariable('Path', $newPath, 'User') \
-       }}",
+       $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true); \
+       try {{ \
+         $raw = $key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); \
+         $parts = @(); \
+         if ($raw) {{ $parts = $raw.Split(';') | Where-Object {{ $_ -ne '' }} }}; \
+         $exists = $parts | Where-Object {{ $_.TrimEnd('\\') -ieq $target.TrimEnd('\\') }}; \
+         if (-not $exists) {{ \
+           $newVal = (@($parts) + @($target)) -join ';'; \
+           $key.SetValue('Path', $newVal, [Microsoft.Win32.RegistryValueKind]::ExpandString) \
+         }} \
+       }} finally {{ if ($key) {{ $key.Close() }} }}",
       ps_escape(&target)
     )
   } else {
     format!(
       "$target = '{}'; \
-       $cur = [Environment]::GetEnvironmentVariable('Path', 'User'); \
-       if ($cur) {{ \
-         $parts = $cur.Split(';') | Where-Object {{ $_ -ne '' -and $_.TrimEnd('\\') -ine $target.TrimEnd('\\') }}; \
-         [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User') \
-       }}",
+       $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true); \
+       try {{ \
+         $raw = $key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); \
+         if ($raw) {{ \
+           $parts = $raw.Split(';') | Where-Object {{ $_ -ne '' -and $_.TrimEnd('\\') -ine $target.TrimEnd('\\') }}; \
+           $key.SetValue('Path', ($parts -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString) \
+         }} \
+       }} finally {{ if ($key) {{ $key.Close() }} }}",
       ps_escape(&target)
     )
   };
@@ -213,10 +287,17 @@ fn update_user_path(cli_dir: &Path, add: bool) {
 
 fn register_uninstall(install_dir: &Path, uninstall_exe: &Path, icon_path: &Path) {
   let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\GlazeWM";
-  let uninstall_cmd = format!("\"{}\" --uninstall", uninstall_exe.display());
-  let quiet_cmd =
-    format!("\"{}\" --uninstall --silent", uninstall_exe.display());
   let install_str = install_dir.display().to_string();
+  let uninstall_cmd = format!(
+    "\"{}\" --uninstall --dir \"{}\"",
+    uninstall_exe.display(),
+    install_str
+  );
+  let quiet_cmd = format!(
+    "\"{}\" --uninstall --silent --dir \"{}\"",
+    uninstall_exe.display(),
+    install_str
+  );
   let icon_str = icon_path.display().to_string();
   let display_name = format!("GlazeWM {VERSION}");
 
@@ -259,7 +340,7 @@ fn perform_install(
   create_desktop: bool,
   launch_after: bool,
 ) -> Result<(), String> {
-  stop_running_glazewm();
+  stop_running_glazewm(install_dir);
 
   fs::create_dir_all(install_dir)
     .map_err(|e| format!("Failed to create install folder: {e}"))?;
@@ -278,10 +359,13 @@ fn perform_install(
   write_file_with_retry(&cli_alias_path, GLAZEWM_CLI_EXE)?;
   write_file_with_retry(&icon_path, ICON_ICO)?;
 
-  // Copy this installer as `uninstall.exe` for Windows Installed Apps.
+  // Copy this installer as `uninstall.exe` for Windows Installed Apps
+  // (with retry in case a previous uninstall handle is still closing).
   if let Ok(self_exe) = env::current_exe() {
     if self_exe != uninstall_exe {
-      let _ = fs::copy(&self_exe, &uninstall_exe);
+      if let Ok(bytes) = fs::read(&self_exe) {
+        write_file_with_retry(&uninstall_exe, &bytes)?;
+      }
     }
   }
 
@@ -322,8 +406,11 @@ fn perform_install(
   Ok(())
 }
 
-fn perform_uninstall(install_dir: &Path) -> Result<(), String> {
-  stop_running_glazewm();
+/// Performs all immediate uninstall cleanup (leaving only `uninstall.exe`
+/// and empty `install_dir` for delayed self-deletion *after* any final UI
+/// dialog closes).
+fn perform_uninstall(install_dir: &Path) -> Result<bool, String> {
+  stop_running_glazewm(install_dir);
 
   let cli_dir = install_dir.join("cli");
   update_user_path(&cli_dir, false);
@@ -345,8 +432,8 @@ fn perform_uninstall(install_dir: &Path) -> Result<(), String> {
     let _ = fs::remove_file(dt_lnk);
   }
 
-  // Remove files we can delete immediately; schedule delayed folder cleanup
-  // in case we are running from `uninstall.exe` inside `install_dir`.
+  // Remove ONLY GlazeWM's own files (never recursively delete a user's
+  // custom directory that might hold unrelated files).
   for name in [
     "glazewm.exe",
     "glazewm-watcher.exe",
@@ -355,21 +442,40 @@ fn perform_uninstall(install_dir: &Path) -> Result<(), String> {
   ] {
     let _ = fs::remove_file(install_dir.join(name));
   }
-  let _ = fs::remove_dir_all(&cli_dir);
+  let _ = fs::remove_file(cli_dir.join("glazewm.exe"));
+  let _ = fs::remove_dir(&cli_dir);
 
-  let cleanup_cmd = format!(
-    "ping 127.0.0.1 -n 3 > NUL & rmdir /S /Q \"{}\"",
+  let uninstall_exe = install_dir.join("uninstall.exe");
+  let self_inside_dir = env::current_exe()
+    .ok()
+    .is_some_and(|exe| exe.parent() == Some(install_dir));
+
+  if !self_inside_dir {
+    let _ = fs::remove_file(&uninstall_exe);
+    let _ = fs::remove_dir(install_dir);
+  }
+
+  Ok(self_inside_dir)
+}
+
+/// Spawns a hidden `cmd.exe` self-cleanup using `raw_arg` (avoiding MSVC
+/// `\"` quote escaping) right before process exit so `uninstall.exe` and
+/// the empty `install_dir` are deleted cleanly without ever touching
+/// unrelated user files.
+fn schedule_self_cleanup(install_dir: &Path) {
+  let uninstall_exe = install_dir.join("uninstall.exe");
+  let raw = format!(
+    "/C ping 127.0.0.1 -n 3 > NUL & del /F /Q \"{}\" & rmdir \"{}\"",
+    uninstall_exe.display(),
     install_dir.display()
   );
   let _ = Command::new("cmd.exe")
-    .args(["/C", &cleanup_cmd])
+    .raw_arg(&raw)
     .creation_flags(CREATE_NO_WINDOW)
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::null())
     .spawn();
-
-  Ok(())
 }
 
 fn main() {
@@ -400,13 +506,34 @@ fn main() {
   }
 
   let title = format!("GlazeWM v{VERSION} Setup");
-  let install_dir = match custom_dir.map(Ok).unwrap_or_else(default_install_dir) {
-    Ok(d) => d,
-    Err(err) => {
-      if !silent {
-        msg_box(&title, &err, MB_OK | MB_ICONERROR);
+  let install_dir = match custom_dir {
+    Some(dir) => dir,
+    None => {
+      // When invoked as `uninstall.exe --uninstall` without `--dir`,
+      // default to the directory containing `uninstall.exe`.
+      let inferred = if uninstall {
+        env::current_exe().ok().and_then(|exe| {
+          let is_uninstaller = exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("uninstall.exe"));
+          is_uninstaller
+            .then(|| exe.parent().map(Path::to_path_buf))
+            .flatten()
+        })
+      } else {
+        None
+      };
+
+      match inferred.map(Ok).unwrap_or_else(default_install_dir) {
+        Ok(d) => d,
+        Err(err) => {
+          if !silent {
+            msg_box(&title, &err, MB_OK | MB_ICONERROR);
+          }
+          std::process::exit(1);
+        }
       }
-      std::process::exit(1);
     }
   };
 
@@ -423,7 +550,7 @@ fn main() {
     }
 
     match perform_uninstall(&install_dir) {
-      Ok(()) => {
+      Ok(needs_self_cleanup) => {
         if !silent {
           msg_box(
             &title,
@@ -431,6 +558,11 @@ fn main() {
              Your config file (~\\.glzr\\glazewm\\config.yaml) was preserved.",
             MB_OK | MB_ICONINFORMATION,
           );
+        }
+        // Spawn self-cleanup *after* the blocking dialog closes so
+        // `uninstall.exe` exits immediately and unlocks on disk.
+        if needs_self_cleanup {
+          schedule_self_cleanup(&install_dir);
         }
       }
       Err(err) => {
@@ -454,8 +586,9 @@ fn main() {
        - glazewm-cli.exe (added to User PATH as 'glazewm')\n\
        - glazewm-watcher.exe\n\
        - Start Menu shortcut & Windows Installed Apps uninstaller\n\n\
-       Any running GlazeWM instance will be restarted cleanly, and your\n\
-       existing ~\\.glzr\\glazewm\\config.yaml will be preserved.",
+       Any running GlazeWM instance will exit cleanly (restoring all\n\
+       workspace windows) before upgrading, and your existing\n\
+       ~\\.glzr\\glazewm\\config.yaml will be preserved.",
       install_dir.display()
     );
     if msg_box(&title, &welcome, MB_YESNO | MB_ICONQUESTION) != IDYES {

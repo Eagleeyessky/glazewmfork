@@ -307,34 +307,38 @@ impl MouseControlsHook {
         WM_MOUSEMOVE => {
           // UIPI self-healing: if the button was released over an elevated
           // or UAC window, Windows omits `WM_*BUTTONUP`. Verify live
-          // physical button state (accounting for `SM_SWAPBUTTON` on
-          // left-handed mice!) so a drag can never stick or falsely abort.
-          let buttons_swapped =
-            unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
-          let still_held = match active {
-            BUTTON_LEFT => is_vk_down(VIRTUAL_KEY(physical_mouse_vk(
-              false,
-              buttons_swapped,
-            ))),
-            BUTTON_RIGHT => is_vk_down(VIRTUAL_KEY(physical_mouse_vk(
-              true,
-              buttons_swapped,
-            ))),
-            _ => false,
-          };
-          if !still_held {
-            shared.active_button.store(BUTTON_NONE, Ordering::SeqCst);
-            shared.swallow_next_up.store(0, Ordering::SeqCst);
-            let _ = shared
-              .event_tx
-              .send(MouseControlEvent::DragEnd { position: None });
-            return false;
-          }
-
-          // Throttle move emissions using the OS-provided tick timestamp.
+          // Throttle move emissions & UIPI button-up liveness checks using
+          // the OS-provided tick timestamp so 1–8 kHz gaming mice don't
+          // hammer `GetSystemMetrics` / `GetAsyncKeyState` on every move.
           let last = shared.last_move_time_ms.load(Ordering::Relaxed);
           if info.time.wrapping_sub(last) >= DRAG_MOVE_MIN_INTERVAL_MS {
             shared.last_move_time_ms.store(info.time, Ordering::Relaxed);
+
+            // UIPI / elevated-window liveness check: verify the real
+            // physical button state (accounting for `SM_SWAPBUTTON` on
+            // left-handed mice!) so a drag can never stick or falsely abort.
+            let buttons_swapped =
+              unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+            let still_held = match active {
+              BUTTON_LEFT => is_vk_down(VIRTUAL_KEY(physical_mouse_vk(
+                false,
+                buttons_swapped,
+              ))),
+              BUTTON_RIGHT => is_vk_down(VIRTUAL_KEY(physical_mouse_vk(
+                true,
+                buttons_swapped,
+              ))),
+              _ => false,
+            };
+            if !still_held {
+              shared.active_button.store(BUTTON_NONE, Ordering::SeqCst);
+              shared.swallow_next_up.store(0, Ordering::SeqCst);
+              let _ = shared
+                .event_tx
+                .send(MouseControlEvent::DragEnd { position: None });
+              return false;
+            }
+
             let _ = shared
               .event_tx
               .send(MouseControlEvent::DragMove { position: pos });

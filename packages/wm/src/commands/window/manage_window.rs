@@ -222,6 +222,9 @@ pub(crate) fn is_ignored_shell_class(class_name: &str) -> bool {
       | "MultitaskingViewFrame"
       | "TaskListThumbnailWnd"
       | "Xaml_WindowedPopupClass"
+      | "XamlExplorerHostIslandWindow"
+      | "Shell_InputSwitchTopLevelWindow"
+      | "ControlCenterWindow"
       | "PopupHost"
   )
 }
@@ -627,6 +630,9 @@ mod tests {
     assert!(is_ignored_shell_class("Shell_SecondaryTrayWnd"));
     assert!(is_ignored_shell_class("Windows.UI.Core.CoreWindow"));
     assert!(is_ignored_shell_class("Xaml_WindowedPopupClass"));
+    assert!(is_ignored_shell_class("XamlExplorerHostIslandWindow"));
+    assert!(is_ignored_shell_class("Shell_InputSwitchTopLevelWindow"));
+    assert!(is_ignored_shell_class("ControlCenterWindow"));
 
     assert!(!is_ignored_shell_class("Chrome_WidgetWin_1"));
     assert!(!is_ignored_shell_class("CabinetWClass"));

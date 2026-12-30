@@ -116,7 +116,6 @@ pub(crate) enum ClearRegion {
   /// Buffer is freshly allocated and already zeroed by the OS.
   AlreadyZeroed,
   /// Clear the entire active `(width, height)` rectangle before painting.
-  #[allow(dead_code)]
   FullActiveRect,
   /// Clear only the previous hollow frame's outer perimeter ring inside
   /// `(prev_w, prev_h)`, avoiding multi-megabyte interior `memset`s even

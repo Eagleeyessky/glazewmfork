@@ -4,13 +4,13 @@
   current Windows user without requiring Administrator privileges.
 
 .DESCRIPTION
+  - Gracefully exits any running GlazeWM via IPC (`wm-exit`) so hidden
+    workspaces and scratchpads are cleanly restored before upgrading or
+    uninstalling.
   - Installs `glazewm.exe`, `glazewm-cli.exe`, `glazewm-watcher.exe`, and
     `cli\glazewm.exe` into `%LOCALAPPDATA%\Programs\GlazeWM` (or `-InstallDir`).
-  - Uses local binaries if `-BinDir` is supplied or found in `target\release`,
-    otherwise downloads the latest release zip from GitHub automatically.
-  - Preserves any existing `%USERPROFILE%\.glzr\glazewm\config.yaml`.
-  - Adds the `cli` folder to your User `PATH`, creates a Start Menu shortcut,
-    and optionally registers GlazeWM to start automatically at sign-in.
+  - Preserves `%USERPROFILE%\.glzr\glazewm\config.yaml` and preserves
+    `REG_EXPAND_SZ` variables in User `PATH`.
 
 .EXAMPLE
   # Install latest release from GitHub
@@ -33,44 +33,109 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+function Broadcast-EnvChange {
+  try {
+    Add-Type -Namespace Win32 -Name NativeMethods -MemberDefinition @"
+      [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+      public static extern IntPtr SendMessageTimeout(
+        IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam,
+        uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+"@ -ErrorAction SilentlyContinue
+    $res = [UIntPtr]::Zero
+    [void][Win32.NativeMethods]::SendMessageTimeout(
+      [IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, "Environment", 2, 3000, [ref]$res)
+  } catch {}
+}
+
 function Stop-GlazeWM {
-  Get-Process -Name "glazewm", "glazewm-watcher" -ErrorAction SilentlyContinue |
+  param([string]$Dir)
+  $running = Get-Process -Name "glazewm" -ErrorAction SilentlyContinue
+  if ($running) {
+    $cliCandidates = @(
+      (Join-Path $Dir "glazewm-cli.exe"),
+      (Join-Path $Dir "cli\glazewm.exe")
+    )
+    $sent = $false
+    foreach ($cli in $cliCandidates) {
+      if (Test-Path $cli) {
+        try { & $cli command wm-exit *> $null } catch {}
+        $sent = $true
+        break
+      }
+    }
+    if (-not $sent) {
+      $inPath = Get-Command "glazewm" -ErrorAction SilentlyContinue
+      if ($inPath) {
+        try { & $inPath.Source command wm-exit *> $null } catch {}
+      }
+    }
+
+    for ($i = 0; $i -lt 12; $i++) {
+      if (-not (Get-Process -Name "glazewm" -ErrorAction SilentlyContinue)) { break }
+      Start-Sleep -Milliseconds 200
+    }
+
+    if (Get-Process -Name "glazewm" -ErrorAction SilentlyContinue) {
+      Get-Process -Name "glazewm" -ErrorAction SilentlyContinue |
+        Stop-Process -Force -ErrorAction SilentlyContinue
+      Start-Sleep -Milliseconds 600
+    }
+  }
+
+  Get-Process -Name "glazewm-watcher" -ErrorAction SilentlyContinue |
     Stop-Process -Force -ErrorAction SilentlyContinue
-  Start-Sleep -Milliseconds 350
+  Start-Sleep -Milliseconds 200
 }
 
 function Update-UserPath {
   param([string]$Entry, [bool]$Add)
-  $cur = [Environment]::GetEnvironmentVariable("Path", "User")
-  $parts = @()
-  if ($cur) {
-    $parts = $cur.Split(';') | Where-Object { $_ -ne '' }
-  }
-  $norm = $Entry.TrimEnd('\')
-  if ($Add) {
-    if (-not ($parts | Where-Object { $_.TrimEnd('\') -ieq $norm })) {
-      $newVal = (@($parts) + @($Entry)) -join ';'
-      [Environment]::SetEnvironmentVariable("Path", $newVal, "User")
+  $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+  try {
+    $raw = $key.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $parts = @()
+    if ($raw) {
+      $parts = $raw.Split(';') | Where-Object { $_ -ne '' }
     }
-  } else {
-    $filtered = $parts | Where-Object { $_.TrimEnd('\') -ine $norm }
-    [Environment]::SetEnvironmentVariable("Path", ($filtered -join ';'), "User")
+    $norm = $Entry.TrimEnd('\')
+    if ($Add) {
+      if (-not ($parts | Where-Object { $_.TrimEnd('\') -ieq $norm })) {
+        $newVal = (@($parts) + @($Entry)) -join ';'
+        $key.SetValue("Path", $newVal, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+      }
+    } else {
+      $filtered = $parts | Where-Object { $_.TrimEnd('\') -ine $norm }
+      $key.SetValue("Path", ($filtered -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    }
+  } finally {
+    if ($key) { $key.Close() }
   }
+  Broadcast-EnvChange
 }
 
 $startMenuLnk = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\GlazeWM.lnk"
 $desktopLnk = Join-Path $env:USERPROFILE "Desktop\GlazeWM.lnk"
 $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+$uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\GlazeWM"
 $cliDir = Join-Path $InstallDir "cli"
 
 if ($Uninstall) {
-  Write-Host "Stopping GlazeWM..."
-  Stop-GlazeWM
+  Write-Host "Stopping GlazeWM cleanly..."
+  Stop-GlazeWM -Dir $InstallDir
   Update-UserPath -Entry $cliDir -Add $false
   Remove-ItemProperty -Path $runKey -Name "GlazeWM" -ErrorAction SilentlyContinue
+  Remove-Item -Path $uninstallKey -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item -Force -ErrorAction SilentlyContinue $startMenuLnk, $desktopLnk
-  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $InstallDir
-  Write-Host "GlazeWM uninstalled. Your config (~\\.glzr\\glazewm\\config.yaml) was preserved."
+  foreach ($f in @("glazewm.exe", "glazewm-watcher.exe", "glazewm-cli.exe", "icon.ico", "uninstall.exe")) {
+    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $InstallDir $f)
+  }
+  Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $cliDir "glazewm.exe")
+  if ((Test-Path $cliDir) -and -not (Get-ChildItem -Force $cliDir -ErrorAction SilentlyContinue)) {
+    Remove-Item -Force -ErrorAction SilentlyContinue $cliDir
+  }
+  if ((Test-Path $InstallDir) -and -not (Get-ChildItem -Force $InstallDir -ErrorAction SilentlyContinue)) {
+    Remove-Item -Force -ErrorAction SilentlyContinue $InstallDir
+  }
+  Write-Host 'GlazeWM uninstalled. Your config (~\.glzr\glazewm\config.yaml) was preserved.'
   exit 0
 }
 
@@ -109,7 +174,7 @@ try {
   }
 
   Write-Host "Installing GlazeWM to $InstallDir ..."
-  Stop-GlazeWM
+  Stop-GlazeWM -Dir $InstallDir
 
   New-Item -ItemType Directory -Force -Path $InstallDir, $cliDir | Out-Null
   Copy-Item -Force (Join-Path $BinDir "glazewm.exe") (Join-Path $InstallDir "glazewm.exe")

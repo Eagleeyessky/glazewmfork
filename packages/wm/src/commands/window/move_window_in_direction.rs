@@ -442,7 +442,7 @@ fn move_to_workspace_in_direction(
       .pending_sync
       .queue_container_to_redraw(window_to_move.clone())
       .queue_containers_to_redraw(target_workspace.tiling_children())
-      .queue_containers_to_redraw(parent.tiling_children())
+      .queue_containers_to_redraw(workspace.tiling_children())
       .queue_cursor_jump()
       .queue_workspace_to_reorder(workspace)
       .queue_workspace_to_reorder(target_workspace);

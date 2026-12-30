@@ -1,18 +1,17 @@
 use anyhow::Context;
 use tracing::info;
 #[cfg(target_os = "windows")]
-use wm_common::HideMethod;
+use wm_common::{HideMethod, WindowState};
 use wm_common::{
   DisplayState, SubscribableEvent, WindowRuleEvent, WmEvent,
 };
 #[cfg(target_os = "windows")]
-use wm_platform::NativeWindowWindowsExt;
+use wm_platform::{MouseButton, NativeWindowWindowsExt};
 use wm_platform::NativeWindow;
 
 #[cfg(target_os = "windows")]
-use crate::{
-  commands::general::clear_drag_preview_animation,
-  events::handle_window_moved_or_resized_end,
+use crate::commands::{
+  general::clear_drag_preview_animation, window::update_window_state,
 };
 use crate::{
   commands::{
@@ -74,10 +73,15 @@ pub fn handle_window_focused(
 
   // Recover any stale `active_drag` left behind if Windows swallowed
   // `EVENT_SYSTEM_MOVESIZEEND` (e.g. UAC prompt, Win+D, Snap Assist, or
-  // Alt+Tab while dragging). Another window cannot hold OS foreground
-  // focus during a native drag of a different window.
+  // Alt+Tab while dragging). Guard with `!is_mouse_down(Left)` so a
+  // transient popup/toast stealing focus mid-drag never aborts an active
+  // drag, and restore the window in place rather than dropping at the new
+  // click location.
   #[cfg(target_os = "windows")]
-  if !state.is_paused && state.active_mouse_control.is_none() {
+  if !state.is_paused
+    && state.active_mouse_control.is_none()
+    && !state.dispatcher.is_mouse_down(&MouseButton::Left)
+  {
     let focused_native_id = native_window.id();
     let stale_dragged: Vec<_> = state
       .windows()
@@ -88,15 +92,24 @@ pub fn handle_window_focused(
       .collect();
     for dragged in stale_dragged {
       tracing::info!(
-        "Concluding stale active drag after focus change: {dragged}"
+        "Clearing stale active drag after focus change: {dragged}"
       );
-      if let Err(err) =
-        handle_window_moved_or_resized_end(&dragged, state, config)
+      let was_from_floating = dragged
+        .active_drag()
+        .is_some_and(|d| d.is_from_floating);
+      dragged.set_active_drag(None);
+      clear_drag_preview_animation();
+      state.drag_preview_overlay.hide();
+      if !was_from_floating
+        && matches!(dragged.state(), WindowState::Floating(_))
       {
-        tracing::warn!("Failed to conclude stale drag: {err}");
-        dragged.set_active_drag(None);
-        clear_drag_preview_animation();
-        state.drag_preview_overlay.hide();
+        if let Err(err) =
+          update_window_state(dragged.clone(), WindowState::Tiling, state, config)
+        {
+          tracing::warn!("Failed to re-tile stale dragged window: {err}");
+          state.pending_sync.queue_container_to_redraw(dragged);
+        }
+      } else {
         state.pending_sync.queue_container_to_redraw(dragged);
       }
     }
@@ -108,8 +121,10 @@ pub fn handle_window_focused(
     // If a window on a displayed workspace received focus while stuck in
     // `DisplayState::Showing` (e.g. a missed `EVENT_OBJECT_UNCLOAKED`),
     // promote it to `Shown` so animations, frame-tracked borders, and
-    // hide/close unmanagement work reliably.
-    if window.display_state() == DisplayState::Showing
+    // hide/close unmanagement work reliably (skip under `PlaceInCorner`,
+    // where off-corner `LOCATIONCHANGE` owns the transition).
+    if config.value.general.hide_method != HideMethod::PlaceInCorner
+      && window.display_state() == DisplayState::Showing
       && workspace.is_displayed()
       && window.native().is_visible().unwrap_or(false)
     {

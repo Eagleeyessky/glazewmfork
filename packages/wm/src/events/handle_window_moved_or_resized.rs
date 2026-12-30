@@ -63,18 +63,33 @@ pub fn handle_window_moved_or_resized(
       return Ok(());
     }
 
+    // Ignore events for minimized windows BEFORE mutating `properties.frame`
+    // or `shadow_borders` (Windows frequently emits `LOCATIONCHANGE` to
+    // `(-32000, -32000)` before `EVENT_SYSTEM_MINIMIZESTART`, which would
+    // otherwise clobber cached bounds/shadow borders and trigger a redraw
+    // that immediately un-minimizes the window!).
+    if window.active_drag().is_none()
+      && try_warn!(window.native().is_minimized())
+    {
+      return Ok(());
+    }
+
     let old_frame_position = window.native_properties().frame;
     let frame_position = try_warn!(window.native().frame());
 
     // Suppress delayed post-commit `EVENT_OBJECT_LOCATIONCHANGE` echoes
-    // matching the animation's final committed rect, while letting genuine
-    // min-width-clamped frames through so `track_native_frame` borders
-    // hug the clamped window immediately.
+    // matching the animation's final committed rect, while ALWAYS keeping
+    // `properties.frame` fresh (so unfocused `track_native_frame` overlays
+    // never read stale pre-animation coordinates) and letting genuine
+    // min/max-size-clamped frames through.
     #[cfg(target_os = "windows")]
     if !is_interactive_start
       && !is_interactive_end
       && is_matching_finished_anim_echo(window.native().id(), &frame_position)
     {
+      window.update_native_properties(|properties| {
+        properties.frame = frame_position;
+      });
       return Ok(());
     }
 
@@ -128,6 +143,29 @@ pub fn handle_window_moved_or_resized(
       && old_is_maximized == is_maximized
       && !is_interactive_start
     {
+      // If a min-size-clamped tiling window refused a shrink and bounced
+      // back to its identical clamped frame, ensure `track_native_frame`
+      // borders re-sync onto the real clamped DWM frame.
+      #[cfg(target_os = "windows")]
+      if window.state() == WindowState::Tiling
+        && ((config.value.window_effects.focused_window.border.use_overlay
+          && config
+            .value
+            .window_effects
+            .focused_window
+            .border
+            .track_native_frame)
+          || (config.value.window_effects.other_windows.border.use_overlay
+            && config
+              .value
+              .window_effects
+              .other_windows
+              .border
+              .track_native_frame))
+        && window.to_rect().is_ok_and(|expected| expected != frame_position)
+      {
+        state.pending_sync.queue_focused_effect_update();
+      }
       return Ok(());
     }
 
@@ -140,7 +178,8 @@ pub fn handle_window_moved_or_resized(
     // we should use its previous value for redraws. If a window launched
     // maximized (initial `shadow_borders == 0`) and just restored into a
     // tile, queue a redraw so the newly discovered shadow borders are
-    // compensated instead of leaving 7–14px misaligned gaps.
+    // compensated instead of leaving 7–14px misaligned gaps (skip on
+    // `is_interactive_start` so we never fight a user drag start).
     #[cfg(target_os = "windows")]
     if !is_maximized {
       let old_shadow_borders = window.native_properties().shadow_borders;
@@ -148,7 +187,8 @@ pub fn handle_window_moved_or_resized(
       window.update_native_properties(|properties| {
         properties.shadow_borders = shadow_borders.clone();
       });
-      if shadow_borders != old_shadow_borders
+      if !is_interactive_start
+        && shadow_borders != old_shadow_borders
         && !state.is_paused
         && window.state() == WindowState::Tiling
         && window.workspace().is_some_and(|ws| ws.is_displayed())
@@ -165,14 +205,6 @@ pub fn handle_window_moved_or_resized(
       && window.native().is_visible().unwrap_or(false)
     {
       window.set_display_state(DisplayState::Shown);
-    }
-
-    let is_minimized = try_warn!(window.native().is_minimized());
-
-    // Ignore events for minimized windows. Let them be handled by the
-    // `PlatformEvent::WindowMinimized` event handler instead.
-    if is_minimized {
-      return Ok(());
     }
 
     // Detect whether the window is starting to be interactively moved or
@@ -426,7 +458,11 @@ pub fn handle_window_moved_or_resized(
         // Steam/Explorer restoring saved session geometry after launch,
         // or Windows Snap Assist), with loop & `WM_GETMINMAXINFO`
         // min-size protection.
-        let mut queued_retile = false;
+        //
+        // Notice we intentionally do NOT overwrite `last_rendered_rects`
+        // here: keeping `last_rendered_rects` at the expected tiled rect
+        // ensures drift recovery snaps back immediately instead of
+        // launching a second slam-back animation on min-size-clamped apps.
         if !state.is_paused
           && window.display_state() == DisplayState::Shown
           && !state.hidden_scratchpads.contains(&window.id())
@@ -444,26 +480,16 @@ pub fn handle_window_moved_or_resized(
               &frame_position,
               Instant::now(),
             ) {
-              #[cfg(target_os = "windows")]
-              let rendered_rect = window.total_border_delta().map_or_else(
-                |_| frame_position.clone(),
-                |delta| frame_position.apply_delta(&delta, None),
-              );
-              #[cfg(not(target_os = "windows"))]
-              let rendered_rect = frame_position.clone();
-              state.last_rendered_rects.insert(native_id, rendered_rect);
               state.pending_sync.queue_container_to_redraw(window.clone());
-              queued_retile = true;
             }
           }
         }
 
-        // Re-sync frame-tracked custom overlay borders when an app
+        // Always re-sync frame-tracked custom overlay borders when an app
         // self-adjusts its frame (e.g. enforcing minimum size constraints).
         #[cfg(target_os = "windows")]
-        if !queued_retile
-          && (config.value.window_effects.focused_window.border.use_overlay
-            || config.value.window_effects.other_windows.border.use_overlay)
+        if config.value.window_effects.focused_window.border.use_overlay
+          || config.value.window_effects.other_windows.border.use_overlay
         {
           state.pending_sync.queue_focused_effect_update();
         }
