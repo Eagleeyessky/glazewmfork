@@ -215,6 +215,25 @@ fn drop_as_tiling_window(
     .or_else(|| moved_window.workspace())
     .context("Couldn't find workspace for window drop.")?;
 
+  // If the drag crosses onto a different monitor, flag any DPI mismatch
+  // and re-center `floating_placement` on the destination workspace so
+  // toggling back to floating later never teleports to the old monitor.
+  if let Some(origin_monitor) = moved_window.monitor() {
+    let dest_monitor_id = mouse_workspace.monitor().map(|m| m.id());
+    if dest_monitor_id != Some(origin_monitor.id()) {
+      if origin_monitor
+        .has_dpi_difference(&mouse_workspace.clone().into())?
+      {
+        moved_window.set_has_pending_dpi_adjustment(true);
+      }
+      moved_window.set_floating_placement(
+        moved_window
+          .floating_placement()
+          .translate_to_center(&mouse_workspace.to_rect()?),
+      );
+    }
+  }
+
   // Respect Monocle / Tabbed / Columns / MasterStack workspace layout
   // invariants on drop instead of creating arbitrary nested splits.
   let target_layout =

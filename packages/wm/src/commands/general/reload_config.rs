@@ -168,14 +168,17 @@ pub fn reload_config(
     }
   }
 
-  // Ensure all windows are shown in taskbar when `show_all_in_taskbar` is
-  // changed.
+  // Ensure all visible/non-scratchpad windows are shown in taskbar when
+  // `show_all_in_taskbar` is enabled (never expose tucked-away scratchpads).
   #[cfg(target_os = "windows")]
   if old_config.general.show_all_in_taskbar
     != config.value.general.show_all_in_taskbar
     && config.value.general.show_all_in_taskbar
   {
     for window in state.windows() {
+      if state.hidden_scratchpads.contains(&window.id()) {
+        continue;
+      }
       let _ = window.native().set_taskbar_visibility(true);
     }
   }

@@ -1,3 +1,8 @@
+use std::{
+  collections::HashMap,
+  time::{Duration, Instant},
+};
+
 use anyhow::Context;
 use wm_common::{
   try_warn, ActiveDrag, ActiveDragOperation, DisplayState,
@@ -7,7 +12,7 @@ use wm_common::{
 use wm_platform::{NativeWindowWindowsExt, OverlayStyle};
 #[cfg(target_os = "macos")]
 use wm_platform::{LengthValue, MouseButton, RectDelta};
-use wm_platform::{NativeWindow, Rect};
+use wm_platform::{NativeWindow, Rect, WindowId};
 
 use crate::{
   commands::{
@@ -15,13 +20,13 @@ use crate::{
     general::{
       animate_drag_preview, cancel_window_animation,
       clear_border_overlay_follower, clear_drag_preview_animation,
-      is_window_animating,
+      has_active_animation_track, is_matching_finished_anim_echo,
     },
     window::update_window_state,
   },
   events::handle_window_moved_or_resized_end,
   models::{Monitor, NonTilingWindow, WindowContainer},
-  traits::{CommonGetters, WindowGetters},
+  traits::{CommonGetters, PositionGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
 };
@@ -53,13 +58,25 @@ pub fn handle_window_moved_or_resized(
       .is_some_and(|mc| mc.window_id == window.id())
       || (!is_interactive_start
         && !is_interactive_end
-        && is_window_animating(window.native().id()))
+        && has_active_animation_track(window.native().id()))
     {
       return Ok(());
     }
 
     let old_frame_position = window.native_properties().frame;
     let frame_position = try_warn!(window.native().frame());
+
+    // Suppress delayed post-commit `EVENT_OBJECT_LOCATIONCHANGE` echoes
+    // matching the animation's final committed rect, while letting genuine
+    // min-width-clamped frames through so `track_native_frame` borders
+    // hug the clamped window immediately.
+    #[cfg(target_os = "windows")]
+    if !is_interactive_start
+      && !is_interactive_end
+      && is_matching_finished_anim_echo(window.native().id(), &frame_position)
+    {
+      return Ok(());
+    }
 
     window.update_native_properties(|properties| {
       properties.frame = frame_position.clone();
@@ -120,13 +137,34 @@ pub fn handle_window_moved_or_resized(
 
     // If the window is not maximized, update its cached shadow borders.
     // Maximized windows temporarily have 0 shadow borders, in which case
-    // we should use its previous value for redraws.
+    // we should use its previous value for redraws. If a window launched
+    // maximized (initial `shadow_borders == 0`) and just restored into a
+    // tile, queue a redraw so the newly discovered shadow borders are
+    // compensated instead of leaving 7–14px misaligned gaps.
     #[cfg(target_os = "windows")]
     if !is_maximized {
+      let old_shadow_borders = window.native_properties().shadow_borders;
       let shadow_borders = try_warn!(window.native().shadow_borders());
       window.update_native_properties(|properties| {
-        properties.shadow_borders = shadow_borders;
+        properties.shadow_borders = shadow_borders.clone();
       });
+      if shadow_borders != old_shadow_borders
+        && !state.is_paused
+        && window.state() == WindowState::Tiling
+        && window.workspace().is_some_and(|ws| ws.is_displayed())
+      {
+        state.pending_sync.queue_container_to_redraw(window.clone());
+      }
+    }
+
+    // Promote stuck `DisplayState::Showing` when a visible window on a
+    // displayed workspace reports geometry updates.
+    if config.value.general.hide_method != HideMethod::PlaceInCorner
+      && window.display_state() == DisplayState::Showing
+      && window.workspace().is_some_and(|ws| ws.is_displayed())
+      && window.native().is_visible().unwrap_or(false)
+    {
+      window.set_display_state(DisplayState::Shown);
     }
 
     let is_minimized = try_warn!(window.native().is_minimized());
@@ -383,11 +421,49 @@ pub fn handle_window_moved_or_resized(
         }
       }
       WindowState::Tiling => {
+        // Recover tiling windows that programmatically move or resize
+        // themselves out of their tile (e.g. Electron/VS Code/Discord/
+        // Steam/Explorer restoring saved session geometry after launch,
+        // or Windows Snap Assist), with loop & `WM_GETMINMAXINFO`
+        // min-size protection.
+        let mut queued_retile = false;
+        if !state.is_paused
+          && window.display_state() == DisplayState::Shown
+          && !state.hidden_scratchpads.contains(&window.id())
+          && window.workspace().is_some_and(|ws| ws.is_displayed())
+        {
+          if let Ok(expected_rect) = window
+            .to_rect()
+            .map(|r| r.apply_delta(&window.border_delta(), None))
+          {
+            let native_id = window.native().id();
+            if should_retile_drifted_window(
+              &mut state.retile_drift_guard,
+              native_id,
+              &expected_rect,
+              &frame_position,
+              Instant::now(),
+            ) {
+              #[cfg(target_os = "windows")]
+              let rendered_rect = window.total_border_delta().map_or_else(
+                |_| frame_position.clone(),
+                |delta| frame_position.apply_delta(&delta, None),
+              );
+              #[cfg(not(target_os = "windows"))]
+              let rendered_rect = frame_position.clone();
+              state.last_rendered_rects.insert(native_id, rendered_rect);
+              state.pending_sync.queue_container_to_redraw(window.clone());
+              queued_retile = true;
+            }
+          }
+        }
+
         // Re-sync frame-tracked custom overlay borders when an app
         // self-adjusts its frame (e.g. enforcing minimum size constraints).
         #[cfg(target_os = "windows")]
-        if config.value.window_effects.focused_window.border.use_overlay
-          || config.value.window_effects.other_windows.border.use_overlay
+        if !queued_retile
+          && (config.value.window_effects.focused_window.border.use_overlay
+            || config.value.window_effects.other_windows.border.use_overlay)
         {
           state.pending_sync.queue_focused_effect_update();
         }
@@ -643,6 +719,65 @@ pub(crate) fn update_drag_state(
   Ok(())
 }
 
+/// Determines whether a `WindowState::Tiling` window whose OS frame
+/// drifted away from its expected tiled rect should be snapped back into
+/// its tile.
+///
+/// Guards against infinite feedback loops and `WM_GETMINMAXINFO`
+/// minimum-size clamping:
+/// - Drift `<= 8px` on all four edges is ignored (DPI/border rounding).
+/// - If the app reports the *exact* same clamped `actual_frame` we just
+///   tried to correct for the same `expected_frame` within 3 seconds, we
+///   stop fighting the app's minimum size immediately.
+/// - At most 3 snap-back attempts per `(window_id, expected_frame)` are
+///   allowed within a 3-second window.
+pub(crate) fn should_retile_drifted_window(
+  guard: &mut HashMap<WindowId, (Rect, Rect, Instant, u8)>,
+  window_id: WindowId,
+  expected_frame: &Rect,
+  actual_frame: &Rect,
+  now: Instant,
+) -> bool {
+  const DRIFT_TOLERANCE_PX: i32 = 8;
+  const COOLDOWN_WINDOW: Duration = Duration::from_secs(3);
+  const MAX_ATTEMPTS: u8 = 3;
+
+  let drifted = (actual_frame.left - expected_frame.left).abs()
+    > DRIFT_TOLERANCE_PX
+    || (actual_frame.top - expected_frame.top).abs() > DRIFT_TOLERANCE_PX
+    || (actual_frame.right - expected_frame.right).abs()
+      > DRIFT_TOLERANCE_PX
+    || (actual_frame.bottom - expected_frame.bottom).abs()
+      > DRIFT_TOLERANCE_PX;
+
+  if !drifted {
+    guard.remove(&window_id);
+    return false;
+  }
+
+  if let Some((prev_expected, prev_actual, started_at, attempts)) =
+    guard.get_mut(&window_id)
+  {
+    let same_target = prev_expected == expected_frame
+      && now.saturating_duration_since(*started_at) < COOLDOWN_WINDOW;
+
+    if same_target {
+      if prev_actual == actual_frame || *attempts >= MAX_ATTEMPTS {
+        return false;
+      }
+      *prev_actual = actual_frame.clone();
+      *attempts += 1;
+      return true;
+    }
+  }
+
+  guard.insert(
+    window_id,
+    (expected_frame.clone(), actual_frame.clone(), now, 1),
+  );
+  true
+}
+
 /// Gets whether the window is in the corner of the monitor.
 fn is_in_corner(window_frame: &Rect, monitor_rect: &Rect) -> bool {
   // Visible portion of the window used when positioning windows in the
@@ -672,9 +807,14 @@ fn is_in_corner(window_frame: &Rect, monitor_rect: &Rect) -> bool {
 
 #[cfg(test)]
 mod tests {
-  use wm_platform::Rect;
+  use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+  };
 
-  use super::is_in_corner;
+  use wm_platform::{Rect, WindowId};
+
+  use super::{is_in_corner, should_retile_drifted_window};
 
   #[test]
   fn matches_corner_positions() {
@@ -693,5 +833,73 @@ mod tests {
     let frame = Rect::from_xy(100, 100, 800, 600);
 
     assert!(!is_in_corner(&frame, &monitor));
+  }
+
+  #[test]
+  fn drift_guard_recovers_self_moved_windows_without_fighting_min_size() {
+    let mut guard = HashMap::new();
+    let id = WindowId(42);
+    let expected = Rect::from_xy(960, 0, 960, 1080);
+    let t0 = Instant::now();
+
+    // Small DPI/rounding drift (<= 8px) must NOT trigger redraw.
+    assert!(!should_retile_drifted_window(
+      &mut guard,
+      id,
+      &expected,
+      &Rect::from_xy(964, 2, 956, 1076),
+      t0,
+    ));
+
+    // Genuine self-move (e.g. Electron restoring saved position) MUST
+    // trigger snap-back retile.
+    let rogue = Rect::from_xy(100, 100, 1000, 700);
+    assert!(should_retile_drifted_window(
+      &mut guard, id, &expected, &rogue, t0,
+    ));
+
+    // If the app strictly clamps to the EXACT same rect (WM_GETMINMAXINFO),
+    // stop immediately instead of looping.
+    assert!(!should_retile_drifted_window(
+      &mut guard,
+      id,
+      &expected,
+      &rogue,
+      t0 + Duration::from_millis(50),
+    ));
+
+    // Distinct drifts up to 3 total attempts are permitted, then capped.
+    assert!(should_retile_drifted_window(
+      &mut guard,
+      id,
+      &expected,
+      &Rect::from_xy(120, 100, 1000, 700),
+      t0 + Duration::from_millis(100),
+    ));
+    assert!(should_retile_drifted_window(
+      &mut guard,
+      id,
+      &expected,
+      &Rect::from_xy(140, 100, 1000, 700),
+      t0 + Duration::from_millis(150),
+    ));
+    assert!(!should_retile_drifted_window(
+      &mut guard,
+      id,
+      &expected,
+      &Rect::from_xy(160, 100, 1000, 700),
+      t0 + Duration::from_millis(200),
+    ));
+
+    // Changing the WM's expected target rect (e.g. layout resize) resets
+    // the guard immediately.
+    let new_expected = Rect::from_xy(0, 0, 1920, 1080);
+    assert!(should_retile_drifted_window(
+      &mut guard,
+      id,
+      &new_expected,
+      &rogue,
+      t0 + Duration::from_millis(250),
+    ));
   }
 }

@@ -526,6 +526,7 @@ fn drain_pending_overlay_ops(inner: &Arc<OverlayInner>) {
 
 /// Applies topmost band synchronization and exact z-order placement for a
 /// visible overlay window.
+#[allow(clippy::too_many_lines)]
 fn apply_overlay_z_order(
   wk: &mut WorkerLocalState,
   hwnd: HWND,
@@ -615,24 +616,42 @@ fn apply_overlay_z_order(
     return true;
   }
 
-  // UIPI fallback: if `GW_HWNDPREV` or the target HWND belongs to an
-  // elevated process, relative `SetWindowPos` fails with
-  // `ERROR_ACCESS_DENIED`. Fall back to band-top placement so the overlay
-  // still becomes visible rather than staying permanently hidden.
-  if matches!(z_order, OverlayZOrder::Above(_) | OverlayZOrder::Below(_))
-  {
-    let fallback_after = if target_topmost {
-      HWND_TOPMOST
-    } else {
-      HWND_TOP
-    };
-    return unsafe {
-      SetWindowPos(hwnd, fallback_after, 0, 0, 0, 0, swp_flags)
+  // UIPI fallback: if `GW_HWNDPREV` belongs to an elevated process,
+  // relative `SetWindowPos` fails with `ERROR_ACCESS_DENIED`.
+  // - For `Below(_)` (drag preview), NEVER promote to `HWND_TOP`/`TOPMOST`
+  //   above the dragged window; keep current z-order (`SWP_NOZORDER`) so
+  //   `SWP_SHOWWINDOW` still succeeds beneath the dragged window.
+  // - For `Above(_)`, fall back to band-top placement so the border stays
+  //   visible rather than stuck hidden.
+  match z_order {
+    OverlayZOrder::Below(_) => {
+      if !show_window {
+        return true;
+      }
+      unsafe {
+        SetWindowPos(
+          hwnd,
+          HWND_TOP,
+          0,
+          0,
+          0,
+          0,
+          swp_flags | SWP_NOZORDER,
+        )
+      }
+      .is_ok()
     }
-    .is_ok();
+    OverlayZOrder::Above(_) => {
+      let fallback_after = if target_topmost {
+        HWND_TOPMOST
+      } else {
+        HWND_TOP
+      };
+      unsafe { SetWindowPos(hwnd, fallback_after, 0, 0, 0, 0, swp_flags) }
+        .is_ok()
+    }
+    OverlayZOrder::TopMost => false,
   }
-
-  false
 }
 
 /// Executes a single show/verify/hide operation on the dedicated overlay
@@ -902,7 +921,11 @@ fn update_layered_surface(
         margin,
       }
     } else {
-      ClearRegion::FullActiveRect
+      // Unknown previous dirty bounds (e.g. after a failed commit or
+      // filled->hollow transition): zero full DIB capacity so a later
+      // growth never exposes stale pixels beyond `(w, h)`.
+      pixels.fill(0);
+      ClearRegion::AlreadyZeroed
     };
 
     rasterize_overlay_bgra(w, h, stride, style, pixels, clear_region);

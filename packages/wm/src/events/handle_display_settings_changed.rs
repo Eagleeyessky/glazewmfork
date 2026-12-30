@@ -102,6 +102,10 @@ pub fn handle_display_settings_changed(
   }
 
   for window in state.windows() {
+    // Clear any stale drag state across display reconfigurations so no
+    // window stays stuck in drag mode.
+    window.set_active_drag(None);
+
     // Display setting changes can spread windows out sporadically, so mark
     // all windows as needing a DPI adjustment (just in case).
     window.set_has_pending_dpi_adjustment(true);

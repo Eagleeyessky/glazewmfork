@@ -163,6 +163,22 @@ fn check_is_manageable(
       && native_properties.title == "Flow.Launcher";
 
     if !is_flow_launcher {
+      // Reject Windows shell/desktop/taskbar/XAML overlay classes that
+      // must never be tiled (including when discovered via focus fallback).
+      if is_ignored_shell_class(&native_properties.class_name) {
+        return Ok(None);
+      }
+
+      // Reject zero-sized invisible ghost windows during startup; if the
+      // app later becomes visible with real bounds and receives focus,
+      // `handle_window_focused` will manage and tile it cleanly.
+      if !native_properties.is_minimized
+        && (native_properties.frame.width() <= 0
+          || native_properties.frame.height() <= 0)
+      {
+        return Ok(None);
+      }
+
       // Ensure window is top-level (i.e. not a child window). Ignore
       // windows that cannot be focused or if they're unavailable in
       // task switcher (alt+tab menu).
@@ -187,6 +203,27 @@ fn check_is_manageable(
   }
 
   Ok(Some(native_properties))
+}
+
+/// Windows shell, desktop, taskbar, and XAML popup classes that should
+/// never be managed as user application windows.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_ignored_shell_class(class_name: &str) -> bool {
+  matches!(
+    class_name,
+    "Progman"
+      | "WorkerW"
+      | "Shell_TrayWnd"
+      | "Shell_SecondaryTrayWnd"
+      | "NotifyIconOverflowWindow"
+      | "TopLevelWindowForOverflowXamlIsland"
+      | "Windows.UI.Core.CoreWindow"
+      | "ForegroundStaging"
+      | "MultitaskingViewFrame"
+      | "TaskListThumbnailWnd"
+      | "Xaml_WindowedPopupClass"
+      | "PopupHost"
+  )
 }
 
 fn create_window(
@@ -580,5 +617,20 @@ mod tests {
     assert_eq!(ws.children()[0].id(), master.id());
     assert_eq!(ws.children()[1].id(), split.id());
     assert_eq!(split.children()[0].id(), stack1.id());
+  }
+
+  #[test]
+  fn ignored_shell_classes_reject_desktop_taskbar_and_allow_apps() {
+    assert!(is_ignored_shell_class("Progman"));
+    assert!(is_ignored_shell_class("WorkerW"));
+    assert!(is_ignored_shell_class("Shell_TrayWnd"));
+    assert!(is_ignored_shell_class("Shell_SecondaryTrayWnd"));
+    assert!(is_ignored_shell_class("Windows.UI.Core.CoreWindow"));
+    assert!(is_ignored_shell_class("Xaml_WindowedPopupClass"));
+
+    assert!(!is_ignored_shell_class("Chrome_WidgetWin_1"));
+    assert!(!is_ignored_shell_class("CabinetWClass"));
+    assert!(!is_ignored_shell_class("CASCADIA_HOSTING_WINDOW_CLASS"));
+    assert!(!is_ignored_shell_class("ApplicationFrameWindow"));
   }
 }

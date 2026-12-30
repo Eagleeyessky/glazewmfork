@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::{
   sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
-    Mutex, OnceLock,
+    Arc, Mutex, OnceLock,
   },
   time::{Duration, Instant},
 };
@@ -66,11 +66,14 @@ const MAX_OVERLAY_GLOW_RADIUS_PX: u32 = 64;
 #[cfg(target_os = "windows")]
 static ACTIVE_ANIM_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// Monotonic epoch bumped whenever the border overlay follower/glide is
-/// cleared, hidden, or retargeted so an in-flight animation frame can
-/// never resurrect a hidden border overlay after `defer_window_positions`.
+/// Per-focused-overlay monotonic epoch token so cancelling or hiding the
+/// focused border overlay invalidates only the focused overlay's in-flight
+/// worker frames without freezing unfocused border followers.
 #[cfg(target_os = "windows")]
-static OVERLAY_FOLLOWER_EPOCH: AtomicU64 = AtomicU64::new(1);
+fn focused_overlay_epoch() -> &'static Arc<AtomicU64> {
+  static EPOCH: OnceLock<Arc<AtomicU64>> = OnceLock::new();
+  EPOCH.get_or_init(|| Arc::new(AtomicU64::new(1)))
+}
 
 /// Monotonic epoch bumped whenever the drag preview overlay is hidden or
 /// retargeted.
@@ -78,8 +81,9 @@ static OVERLAY_FOLLOWER_EPOCH: AtomicU64 = AtomicU64::new(1);
 static DRAG_PREVIEW_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// Optional border overlay tracked in lockstep with an animating window
-/// via edge deltas relative to the window's live animated rect (supports
-/// both focused and multi-window unfocused borders with zero drift).
+/// via edge deltas relative to the window's live animated rect (each
+/// overlay carries its own isolated `epoch_counter` so cancelling or
+/// hiding one window never freezes another window's border follower).
 #[cfg(target_os = "windows")]
 struct BorderOverlayFollower {
   target_id: WindowId,
@@ -91,6 +95,7 @@ struct BorderOverlayFollower {
   dx_right: i32,
   dy_bottom: i32,
   clip_bounds: Option<Rect>,
+  epoch_counter: Arc<AtomicU64>,
   epoch: u64,
 }
 
@@ -112,6 +117,7 @@ struct BorderOverlayGlide {
   last_step: Instant,
   duration: Duration,
   spring: Option<SpringRect>,
+  epoch_counter: Arc<AtomicU64>,
   epoch: u64,
 }
 
@@ -252,10 +258,11 @@ fn apply_overlay_delta_and_clip(
 #[cfg(target_os = "windows")]
 struct AnimationEngineState {
   tracks: HashMap<WindowId, ActiveAnimTrack>,
-  /// Windows whose final animation frame just committed; kept briefly so
-  /// delayed `EVENT_OBJECT_LOCATIONCHANGE` echoes from `DeferWindowPos` are
-  /// suppressed.
-  recently_finished: HashMap<WindowId, Instant>,
+  /// Windows whose final animation frame just committed (timestamped
+  /// *after* blocking `defer_window_positions` returns) paired with their
+  /// committed target outer rect so genuine min-width-clamped resyncs are
+  /// distinguished from exact final-frame echoes.
+  recently_finished: HashMap<WindowId, (Instant, Rect)>,
   border_followers: Vec<BorderOverlayFollower>,
   border_glide: Option<BorderOverlayGlide>,
   /// Last visible unclipped border rect, style, and monitor bounds for
@@ -285,46 +292,72 @@ fn animation_engine() -> &'static Mutex<AnimationEngineState> {
   })
 }
 
-/// Returns `true` if `window_id` currently has an active WM animation
-/// track or finished animating within [`ANIM_ECHO_GRACE`] (1 ns relaxed
-/// check when completely idle).
+/// Returns `true` ONLY if `window_id` currently has an active in-flight WM
+/// animation track (1 ns relaxed check when completely idle).
 #[cfg(target_os = "windows")]
 #[must_use]
-pub(crate) fn is_window_animating(window_id: WindowId) -> bool {
+pub(crate) fn has_active_animation_track(window_id: WindowId) -> bool {
+  if ACTIVE_ANIM_COUNT.load(Ordering::Relaxed) == 0 {
+    return false;
+  }
+  animation_engine()
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .tracks
+    .contains_key(&window_id)
+}
+
+/// No-op on non-Windows platforms.
+#[cfg(not(target_os = "windows"))]
+#[must_use]
+pub(crate) fn has_active_animation_track(_window_id: WindowId) -> bool {
+  false
+}
+
+/// Returns `true` if `window_id` finished an animation within
+/// [`ANIM_ECHO_GRACE`] AND `live_frame` matches the committed final rect
+/// within typical DWM shadow bounds (suppressing stale location echoes
+/// while allowing min-size-clamped app frames through for border resync).
+#[cfg(target_os = "windows")]
+#[must_use]
+pub(crate) fn is_matching_finished_anim_echo(
+  window_id: WindowId,
+  live_frame: &Rect,
+) -> bool {
   if ACTIVE_ANIM_COUNT.load(Ordering::Relaxed) == 0 {
     return false;
   }
   let mut engine = animation_engine()
     .lock()
     .unwrap_or_else(std::sync::PoisonError::into_inner);
-  if engine.tracks.contains_key(&window_id) {
-    return true;
-  }
   let now = Instant::now();
-  engine
-    .recently_finished
-    .retain(|_, finished_at| now.saturating_duration_since(*finished_at) < ANIM_ECHO_GRACE);
-  let active = engine.recently_finished.contains_key(&window_id);
+  engine.recently_finished.retain(|_, (finished_at, _)| {
+    now.saturating_duration_since(*finished_at) < ANIM_ECHO_GRACE
+  });
+  let matched = engine.recently_finished.get(&window_id).is_some_and(
+    |(_, committed_outer)| {
+      // `committed_outer` includes invisible DWM shadow borders (~0–16px
+      // larger on each edge than `live_frame`); genuine min-width clamps
+      // push width/height noticeably beyond `committed_outer`.
+      live_frame.width() <= committed_outer.width() + 2
+        && live_frame.height() <= committed_outer.height() + 2
+        && (live_frame.left - committed_outer.left).abs() <= 24
+        && (live_frame.top - committed_outer.top).abs() <= 24
+    },
+  );
   ACTIVE_ANIM_COUNT.store(
     engine.tracks.len() + engine.recently_finished.len(),
     Ordering::Relaxed,
   );
-  active
+  matched
 }
 
-/// No-op on non-Windows platforms.
-#[cfg(not(target_os = "windows"))]
-#[must_use]
-pub(crate) fn is_window_animating(_window_id: WindowId) -> bool {
-  false
-}
-
-/// Detaches any active border overlay follower/glide and bumps its epoch
-/// so an in-flight `VSync` frame cannot resurrect the overlay after it is
-/// hidden.
+/// Detaches any active focused border overlay follower/glide and bumps
+/// ONLY the focused overlay's epoch so unfocused border followers keep
+/// animating smoothly without freezing.
 #[cfg(target_os = "windows")]
 pub(crate) fn clear_border_overlay_follower() {
-  OVERLAY_FOLLOWER_EPOCH.fetch_add(1, Ordering::AcqRel);
+  focused_overlay_epoch().fetch_add(1, Ordering::AcqRel);
   let mut guard = animation_engine()
     .lock()
     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -469,18 +502,21 @@ pub(crate) fn cancel_window_animation(window_id: WindowId) {
     guard.tracks.len() + guard.recently_finished.len(),
     Ordering::Relaxed,
   );
-  let prev_followers = guard.border_followers.len();
-  guard.border_followers.retain(|f| f.target_id != window_id);
-  if guard.border_followers.len() != prev_followers {
-    OVERLAY_FOLLOWER_EPOCH.fetch_add(1, Ordering::AcqRel);
-  }
-  if guard
-    .border_glide
-    .as_ref()
-    .is_some_and(|g| g.target_id == window_id)
-  {
-    OVERLAY_FOLLOWER_EPOCH.fetch_add(1, Ordering::AcqRel);
-    guard.border_glide = None;
+  // Bump ONLY the cancelled window's own per-overlay epoch token so
+  // unrelated windows' border followers & glides continue uninterrupted.
+  guard.border_followers.retain(|f| {
+    if f.target_id == window_id {
+      f.epoch_counter.fetch_add(1, Ordering::AcqRel);
+      false
+    } else {
+      true
+    }
+  });
+  if let Some(g) = &guard.border_glide {
+    if g.target_id == window_id {
+      g.epoch_counter.fetch_add(1, Ordering::AcqRel);
+      guard.border_glide = None;
+    }
   }
 }
 
@@ -510,7 +546,7 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
     // Reusable loop-local scratch buffers (zero heap allocations per tick).
     let mut commit_entries: Vec<(wm_platform::NativeWindow, Rect)> =
       Vec::with_capacity(16);
-    let mut finished_ids: Vec<WindowId> = Vec::with_capacity(16);
+    let mut finished_tracks: Vec<(WindowId, Rect)> = Vec::with_capacity(16);
     let mut updated_tracks: HashMap<WindowId, (Rect, bool)> =
       HashMap::with_capacity(16);
     let mut border_updates: Vec<(
@@ -518,6 +554,7 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
       Rect,
       OverlayStyle,
       WindowId,
+      Arc<AtomicU64>,
       u64,
     )> = Vec::with_capacity(8);
 
@@ -528,7 +565,7 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
 
       let now = Instant::now();
       commit_entries.clear();
-      finished_ids.clear();
+      finished_tracks.clear();
       updated_tracks.clear();
       border_updates.clear();
       let mut drag_update: Option<(
@@ -546,7 +583,7 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
 
         // Prune destroyed windows and expired post-commit echo timestamps.
         engine.tracks.retain(|_, track| track.native.is_valid());
-        engine.recently_finished.retain(|_, finished_at| {
+        engine.recently_finished.retain(|_, (finished_at, _)| {
           now.saturating_duration_since(*finished_at) < ANIM_ECHO_GRACE
         });
         ACTIVE_ANIM_COUNT.store(
@@ -572,20 +609,20 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
             now.saturating_duration_since(track.start) >= track.duration
           }
         }) || engine.border_glide.as_ref().is_some_and(|g| {
+          let elapsed = now.saturating_duration_since(g.start);
           if let Some(spring) = &g.spring {
-            spring.is_settled()
-              || now.saturating_duration_since(g.start)
-                >= g.duration.mul_f32(3.5)
+            (spring.is_settled() && elapsed >= g.duration)
+              || elapsed >= g.duration.mul_f32(3.5)
           } else {
-            now.saturating_duration_since(g.start) >= g.duration
+            elapsed >= g.duration
           }
         }) || engine.drag_preview.as_ref().is_some_and(|d| {
+          let elapsed = now.saturating_duration_since(d.start);
           if let Some(spring) = &d.spring {
-            spring.is_settled()
-              || now.saturating_duration_since(d.start)
-                >= d.duration.mul_f32(3.5)
+            (spring.is_settled() && elapsed >= d.duration)
+              || elapsed >= d.duration.mul_f32(3.5)
           } else {
-            now.saturating_duration_since(d.start) >= d.duration
+            elapsed >= d.duration
           }
         });
 
@@ -639,11 +676,11 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
           if rect_changed || is_final {
             track.current = next_rect.clone();
             commit_entries.push((track.native.clone(), next_rect.clone()));
-            updated_tracks.insert(id, (next_rect, is_final));
+            updated_tracks.insert(id, (next_rect.clone(), is_final));
           }
 
           if is_final {
-            finished_ids.push(id);
+            finished_tracks.push((id, track.to.clone()));
           }
         }
 
@@ -691,6 +728,7 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
               rect,
               style,
               follower.target_id,
+              Arc::clone(&follower.epoch_counter),
               follower.epoch,
             ));
           }
@@ -698,9 +736,9 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
         if let Some(snap) = new_focused_snapshot {
           engine.last_border_snapshot = Some(snap);
         }
-        engine
-          .border_followers
-          .retain(|f| !finished_ids.contains(&f.target_id));
+        engine.border_followers.retain(|f| {
+          !finished_tracks.iter().any(|(fid, _)| *fid == f.target_id)
+        });
 
         if !focused_follower_active {
           let mut glide_finished = false;
@@ -723,7 +761,11 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
             let (unclipped, is_final) =
               if let Some(spring) = &mut glide.spring {
                 spring.step(dt);
-                let done = spring.is_settled()
+                // Require BOTH geometry spring AND color cross-fade to
+                // finish so color-only transitions (e.g. binding mode /
+                // sticky toggle) cross-fade smoothly instead of snapping
+                // on frame 1.
+                let done = (spring.is_settled() && color_t >= 1.0)
                   || elapsed >= glide.duration.mul_f32(3.5);
                 if done {
                   spring.snap_to_target();
@@ -791,6 +833,7 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
               rect,
               style,
               glide.target_id,
+              Arc::clone(&glide.epoch_counter),
               glide.epoch,
             ));
             glide_finished = is_final;
@@ -817,8 +860,8 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
 
           let (next_rect, is_final) = if let Some(spring) = &mut dp.spring {
             spring.step(dt);
-            let done =
-              spring.is_settled() || elapsed >= dp.duration.mul_f32(3.5);
+            let done = (spring.is_settled() && t >= 1.0)
+              || elapsed >= dp.duration.mul_f32(3.5);
             if done {
               spring.snap_to_target();
               (dp.to_rect.clone(), true)
@@ -856,9 +899,8 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
           }
         }
 
-        for id in &finished_ids {
+        for (id, _) in &finished_tracks {
           engine.tracks.remove(id);
-          engine.recently_finished.insert(*id, now);
         }
         ACTIVE_ANIM_COUNT.store(
           engine.tracks.len() + engine.recently_finished.len(),
@@ -884,13 +926,33 @@ fn ensure_animation_worker_running(guard: &mut AnimationEngineState) {
         last_commit = now;
       }
 
+      // Stamp `recently_finished` *after* blocking `defer_window_positions`
+      // returns so slow Electron/Chromium final frames still receive the
+      // full 50 ms echo-suppression grace window.
+      if !finished_tracks.is_empty() {
+        let post_commit = Instant::now();
+        let mut engine = animation_engine()
+          .lock()
+          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (id, final_rect) in &finished_tracks {
+          engine
+            .recently_finished
+            .insert(*id, (post_commit, final_rect.clone()));
+        }
+        ACTIVE_ANIM_COUNT.store(
+          engine.tracks.len() + engine.recently_finished.len(),
+          Ordering::Relaxed,
+        );
+      }
+
       if !border_updates.is_empty() {
-        let cur_epoch = OVERLAY_FOLLOWER_EPOCH.load(Ordering::Acquire);
-        for (overlay, rect, style, target_id, epoch) in &border_updates {
-          // Re-check epoch *after* `defer_window_positions` so an overlay
-          // hidden during this VSync tick (e.g. drag start, pause, or focus
-          // loss) can never be resurrected by a stale worker frame.
-          if cur_epoch == *epoch {
+        for (overlay, rect, style, target_id, epoch_counter, epoch) in
+          &border_updates
+        {
+          // Check each overlay's OWN isolated epoch token *after*
+          // `defer_window_positions` so hiding/cancelling one window can
+          // never resurrect it AND never freeze unrelated overlays.
+          if epoch_counter.load(Ordering::Acquire) == *epoch {
             overlay.show(rect, style, OverlayZOrder::Above(*target_id));
           }
         }
@@ -1077,47 +1139,58 @@ pub fn platform_sync(
   }
 
   // Keep custom layered focus borders, multi-window unfocused borders, and
-  // native clickable tab bars synchronized whenever focus, effects, or
-  // geometry changed.
+  // native clickable tab bars synchronized cleanly. Pure title-only
+  // updates (`needs_tab_bar_update`) refresh ONLY tab bars with zero
+  // border/DWM/mouse-hook overhead.
   #[cfg(target_os = "windows")]
-  if did_redraw
-    || state.pending_sync.needs_focused_effect_update()
-    || state.pending_sync.needs_all_effects_update()
-    || state.pending_sync.needs_focus_update()
   {
-    sync_border_overlay(active_focused_window.as_ref(), state, config);
-    sync_unfocused_border_overlays(
-      active_focused_window.as_ref(),
-      state,
-      config,
-    );
-    sync_tab_bar_overlays(state, config);
-  }
+    let needs_borders = did_redraw
+      || state.pending_sync.needs_focused_effect_update()
+      || state.pending_sync.needs_all_effects_update()
+      || state.pending_sync.needs_focus_update();
 
-  // Keep eligible `WH_MOUSE_LL` move & resize target HWNDs fresh on every
-  // platform sync (including floating close/ignore/maximize/scratchpad
-  // transitions that do not trigger a full layout redraw).
-  #[cfg(target_os = "windows")]
-  if config.value.general.mouse_controls.enabled {
-    let mut move_targets = Vec::new();
-    let mut resize_targets = Vec::new();
-    for w in state.windows() {
-      if matches!(
-        w.state(),
-        WindowState::Minimized | WindowState::Fullscreen(_)
-      ) || state.hidden_scratchpads.contains(&w.id())
-      {
-        continue;
-      }
-      let native_id = w.native().id();
-      move_targets.push(native_id);
-      let is_stacked_tiling = w.is_tiling_window()
-        && w.workspace().is_some_and(|ws| ws.is_monocle_or_tabbed());
-      if !is_stacked_tiling && w.native().is_resizable().unwrap_or(true) {
-        resize_targets.push(native_id);
-      }
+    if needs_borders {
+      sync_border_overlay(
+        active_focused_window.as_ref(),
+        did_redraw,
+        state,
+        config,
+      );
+      sync_unfocused_border_overlays(
+        active_focused_window.as_ref(),
+        did_redraw,
+        state,
+        config,
+      );
     }
-    update_mouse_control_targets(move_targets, resize_targets);
+
+    if needs_borders || state.pending_sync.needs_tab_bar_update() {
+      sync_tab_bar_overlays(state, config);
+    }
+
+    // Keep eligible `WH_MOUSE_LL` move & resize target HWNDs fresh when
+    // geometry/focus/effects changed (skips write lock when sets match).
+    if needs_borders && config.value.general.mouse_controls.enabled {
+      let mut move_targets = Vec::new();
+      let mut resize_targets = Vec::new();
+      for w in state.windows() {
+        if matches!(
+          w.state(),
+          WindowState::Minimized | WindowState::Fullscreen(_)
+        ) || state.hidden_scratchpads.contains(&w.id())
+        {
+          continue;
+        }
+        let native_id = w.native().id();
+        move_targets.push(native_id);
+        let is_stacked_tiling = w.is_tiling_window()
+          && w.workspace().is_some_and(|ws| ws.is_monocle_or_tabbed());
+        if !is_stacked_tiling && w.native().is_resizable().unwrap_or(true) {
+          resize_targets.push(native_id);
+        }
+      }
+      update_mouse_control_targets(move_targets, resize_targets);
+    }
   }
 
   state.pending_sync.clear();
@@ -1645,11 +1718,14 @@ fn commit_deferred_window_positions(
 
     for id in cancel_ids {
       engine.tracks.remove(&id);
-      let before = engine.border_followers.len();
-      engine.border_followers.retain(|f| f.target_id != id);
-      if engine.border_followers.len() != before {
-        OVERLAY_FOLLOWER_EPOCH.fetch_add(1, Ordering::AcqRel);
-      }
+      engine.border_followers.retain(|f| {
+        if f.target_id == id {
+          f.epoch_counter.fetch_add(1, Ordering::AcqRel);
+          false
+        } else {
+          true
+        }
+      });
     }
 
     engine.min_frame_time = if anim_cfg.max_fps > 0 {
@@ -1659,13 +1735,17 @@ fn commit_deferred_window_positions(
     };
 
     for (id, track) in pending_anim_tracks {
-      // Invalidate any stale border follower for this window before
-      // `sync_border_overlay` / `sync_unfocused_border_overlays` re-attach.
-      let before = engine.border_followers.len();
-      engine.border_followers.retain(|f| f.target_id != id);
-      if engine.border_followers.len() != before {
-        OVERLAY_FOLLOWER_EPOCH.fetch_add(1, Ordering::AcqRel);
-      }
+      // Invalidate ONLY this window's stale border follower before
+      // `sync_border_overlay` / `sync_unfocused_border_overlays` re-attach
+      // (never bumps unrelated overlays' epochs).
+      engine.border_followers.retain(|f| {
+        if f.target_id == id {
+          f.epoch_counter.fetch_add(1, Ordering::AcqRel);
+          false
+        } else {
+          true
+        }
+      });
       engine.tracks.insert(id, track);
     }
 
@@ -1830,10 +1910,18 @@ fn prepare_or_reposition_window_windows(
     window.native().restore(Some(&rect))?;
   }
 
-  let mut swp_flags = SWP_NOACTIVATE
-    | SWP_NOCOPYBITS
-    | SWP_NOSENDCHANGING
-    | SWP_ASYNCWINDOWPOS;
+  // Omit `SWP_NOSENDCHANGING` when restoring from maximized/minimized so
+  // Chrome/Electron/WinUI/UWP apps receive `WM_WINDOWPOSCHANGING` and
+  // recalculate their restored frame/client bounds cleanly instead of
+  // ignoring the tiled size.
+  let mut swp_flags = if should_restore {
+    SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_ASYNCWINDOWPOS
+  } else {
+    SWP_NOACTIVATE
+      | SWP_NOCOPYBITS
+      | SWP_NOSENDCHANGING
+      | SWP_ASYNCWINDOWPOS
+  };
 
   // Keep sibling reflows from disturbing z-order during an active window
   // drag so they never bury `drag_preview_overlay` or jump above the
@@ -2208,25 +2296,55 @@ pub(crate) fn validate_native_frame(desired: &Rect, native: &Rect) -> Rect {
   desired.clone()
 }
 
-/// Resolves the visible base rectangle for an overlay border, tracking the
-/// real OS DWM frame when `track_native_frame` is enabled and the window is
-/// settled (not mid-animation).
+/// Applies `window.border_delta()` ONLY when `base_rect` came from WM's
+/// `to_rect()`, because `DWMWA_EXTENDED_FRAME_BOUNDS` (`native().frame()`)
+/// already includes `border_delta` (avoids double-applying `border_delta`
+/// on settled windows with `track_native_frame: true`).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn apply_border_delta_if_needed(
+  base_rect: &Rect,
+  border_delta: &wm_platform::RectDelta,
+  used_native_frame: bool,
+) -> Rect {
+  if used_native_frame {
+    base_rect.clone()
+  } else {
+    base_rect.apply_delta(border_delta, None)
+  }
+}
+
+/// Resolves `(base_rect, used_native_frame)` for an overlay border,
+/// tracking the real OS DWM frame when `track_native_frame` is enabled,
+/// the window is settled (not mid-animation and not just queued for an
+/// async `SWP_ASYNCWINDOWPOS` redraw), and the live/cached frame is valid.
 #[cfg(target_os = "windows")]
+#[allow(clippy::fn_params_excessive_bools)]
 fn resolve_border_base_rect(
   window: &WindowContainer,
-  is_animating: bool,
+  has_active_track: bool,
+  was_just_redrawn: bool,
+  allow_dwm_query: bool,
   track_native_frame: bool,
-) -> anyhow::Result<Rect> {
+) -> anyhow::Result<(Rect, bool)> {
   let desired = window.to_rect()?;
-  if !is_animating
+  if !has_active_track
+    && !was_just_redrawn
     && track_native_frame
     && window.display_state() == DisplayState::Shown
   {
-    if let Ok(native_frame) = window.native().frame() {
-      return Ok(validate_native_frame(&desired, &native_frame));
+    let candidate = if allow_dwm_query {
+      window.native().frame().ok()
+    } else {
+      Some(window.native_properties().frame)
+    };
+    if let Some(native_frame) = candidate {
+      let validated = validate_native_frame(&desired, &native_frame);
+      if validated == native_frame {
+        return Ok((validated, true));
+      }
     }
   }
-  Ok(desired)
+  Ok((desired, false))
 }
 
 /// Scales a signed pixel offset by the monitor DPI scale factor.
@@ -2246,6 +2364,7 @@ fn scale_i32_px(px: i32, scale_factor: f32) -> i32 {
 #[allow(clippy::too_many_lines)]
 fn sync_border_overlay(
   focused_window: Option<&WindowContainer>,
+  did_redraw: bool,
   state: &WmState,
   config: &UserConfig,
 ) {
@@ -2321,10 +2440,12 @@ fn sync_border_overlay(
   };
 
   let target_id = window.native().id();
-  let is_animating = is_window_animating(target_id);
-  let Ok(base_rect) = resolve_border_base_rect(
+  let has_track = has_active_animation_track(target_id);
+  let Ok((base_rect, used_native_frame)) = resolve_border_base_rect(
     window,
-    is_animating,
+    has_track,
+    did_redraw,
+    true,
     border_cfg.track_native_frame,
   ) else {
     clear_border_overlay_follower();
@@ -2338,12 +2459,13 @@ fn sync_border_overlay(
     .map_or(1.0, |props| props.scale_factor);
   let clip_bounds = monitor_props.map(|props| props.bounds);
 
-  // Respect explicit `adjust-borders` (`border_delta`), DPI-scaled
-  // `offset_px`, and outward `glow_radius` padding so the crisp border
-  // ring stays flush with the window while the soft halo radiates outside,
-  // clipped to monitor bounds with per-edge `edge_insets` so screen-edge
-  // borders stay razor-flush instead of shifting inward over content.
-  let rect = base_rect.apply_delta(&window.border_delta(), None);
+  // Respect explicit `adjust-borders` (`border_delta`) without double-
+  // applying it when `base_rect` already came from `DWMWA_EXTENDED_FRAME_BOUNDS`.
+  let rect = apply_border_delta_if_needed(
+    &base_rect,
+    &window.border_delta(),
+    used_native_frame,
+  );
   let glow_radius =
     effective_glow_radius(border_cfg.glow_radius_px, scale_factor);
   #[allow(clippy::cast_possible_wrap)]
@@ -2425,15 +2547,12 @@ fn sync_border_overlay(
       let mut frame0_style = style.clone();
       frame0_style.edge_insets = current_insets;
 
-      let epoch =
-        OVERLAY_FOLLOWER_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+      let epoch_counter = Arc::clone(focused_overlay_epoch());
+      let epoch = epoch_counter.fetch_add(1, Ordering::AcqRel) + 1;
       engine.border_glide = None;
       engine
         .border_followers
         .retain(|f| !f.is_focused && f.target_id != target_id);
-      for f in &mut engine.border_followers {
-        f.epoch = epoch;
-      }
       engine.border_followers.push(BorderOverlayFollower {
         target_id,
         is_focused: true,
@@ -2444,6 +2563,7 @@ fn sync_border_overlay(
         dx_right,
         dy_bottom,
         clip_bounds: clip_bounds.clone(),
+        epoch_counter,
         epoch,
       });
       engine.last_border_snapshot = Some((
@@ -2459,14 +2579,21 @@ fn sync_border_overlay(
       (current_rect, frame0_style)
     } else {
       // Deduplicate in-flight `BorderOverlayGlide` targeting the exact same
-      // window, rect, style, and monitor bounds so OS `WindowFocused` echoes
-      // arriving 5–15 ms after a focus command never restart the glide from
-      // `t = 0`.
+      // window, rect, style, monitor bounds, AND still matching the live
+      // focused overlay epoch so OS `WindowFocused` echoes never restart
+      // the glide from `t = 0` and stale epochs never freeze it.
+      let live_focused_epoch =
+        focused_overlay_epoch().load(Ordering::Acquire);
       if engine.border_glide.as_ref().is_some_and(|g| {
-        g.target_id == target_id
+        g.epoch == live_focused_epoch
+          && g.target_id == target_id
           && g.to_rect == unclipped_overlay_rect
           && g.to_style.border_color == style.border_color
           && g.to_style.gradient_color == style.gradient_color
+          && (g.to_style.gradient_angle_deg - style.gradient_angle_deg).abs()
+            < f32::EPSILON
+          && (g.to_style.glow_intensity - style.glow_intensity).abs()
+            < f32::EPSILON
           && g.to_style.border_width == style.border_width
           && g.to_style.glow_radius == style.glow_radius
           && g.to_style.corner_radius == style.corner_radius
@@ -2538,12 +2665,9 @@ fn sync_border_overlay(
               (prev_rect, prev_style, sp)
             };
 
-          let epoch =
-            OVERLAY_FOLLOWER_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+          let epoch_counter = Arc::clone(focused_overlay_epoch());
+          let epoch = epoch_counter.fetch_add(1, Ordering::AcqRel) + 1;
           engine.border_followers.retain(|f| !f.is_focused);
-          for f in &mut engine.border_followers {
-            f.epoch = epoch;
-          }
           engine.border_glide = Some(BorderOverlayGlide {
             target_id,
             overlay: state.border_overlay.clone(),
@@ -2558,6 +2682,7 @@ fn sync_border_overlay(
             last_step: now,
             duration: glide_dur,
             spring,
+            epoch_counter,
             epoch,
           });
           engine.min_frame_time = if anim_cfg.max_fps > 0 {
@@ -2576,24 +2701,16 @@ fn sync_border_overlay(
           start_style.edge_insets = start_insets;
           (start_rect, start_style)
         } else {
-          let epoch =
-            OVERLAY_FOLLOWER_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+          focused_overlay_epoch().fetch_add(1, Ordering::AcqRel);
           engine.border_followers.retain(|f| !f.is_focused);
-          for f in &mut engine.border_followers {
-            f.epoch = epoch;
-          }
           engine.border_glide = None;
           engine.last_border_snapshot =
             Some((unclipped_overlay_rect, style.clone(), clip_bounds));
           (overlay_rect, style)
         }
       } else {
-        let epoch =
-          OVERLAY_FOLLOWER_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+        focused_overlay_epoch().fetch_add(1, Ordering::AcqRel);
         engine.border_followers.retain(|f| !f.is_focused);
-        for f in &mut engine.border_followers {
-          f.epoch = epoch;
-        }
         engine.border_glide = None;
         engine.last_border_snapshot =
           Some((unclipped_overlay_rect, style.clone(), clip_bounds));
@@ -2612,19 +2729,21 @@ fn sync_border_overlay(
 
 /// Synchronizes pooled multi-window custom overlay borders for all visible
 /// non-focused managed windows when `other_windows.border.use_overlay` is
-/// enabled, including real OS DWM frame tracking and lockstep animation
-/// followers.
+/// enabled, using a single animation-engine lock, cached frames (zero
+/// $O(N)$ DWM IPC on focus changes), and isolated per-overlay epoch tokens.
 #[cfg(target_os = "windows")]
 #[allow(clippy::too_many_lines)]
 fn sync_unfocused_border_overlays(
   focused_window: Option<&WindowContainer>,
+  did_redraw: bool,
   state: &mut WmState,
   config: &UserConfig,
 ) {
   let border_cfg = &config.value.window_effects.other_windows.border;
   if !border_cfg.use_overlay || !border_cfg.enabled || state.is_paused {
     if !state.unfocused_border_overlays.is_empty() {
-      for overlay in state.unfocused_border_overlays.values() {
+      for (overlay, epoch) in state.unfocused_border_overlays.values() {
+        epoch.fetch_add(1, Ordering::AcqRel);
         overlay.hide();
       }
       state.unfocused_border_overlays.clear();
@@ -2649,6 +2768,22 @@ fn sync_unfocused_border_overlays(
   } else {
     border_cfg.corner_radius_px
   };
+
+  // Snapshot all active animation tracks in ONE single lock instead of
+  // locking twice per window.
+  let active_tracks: HashMap<WindowId, (Rect, Rect)> =
+    if ACTIVE_ANIM_COUNT.load(Ordering::Relaxed) > 0 {
+      let engine = animation_engine()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      engine
+        .tracks
+        .iter()
+        .map(|(&id, t)| (id, (t.current.clone(), t.to.clone())))
+        .collect()
+    } else {
+      HashMap::new()
+    };
 
   let mut active_ids: HashSet<WindowId> = HashSet::new();
   let mut new_followers: Vec<BorderOverlayFollower> = Vec::new();
@@ -2708,10 +2843,15 @@ fn sync_unfocused_border_overlays(
       border_cfg.color.clone()
     };
 
-    let is_animating = is_window_animating(native_id);
-    let Ok(base_rect) = resolve_border_base_rect(
+    let anim_track = active_tracks.get(&native_id);
+    // Use cached `native_properties().frame` (`allow_dwm_query = false`) to
+    // avoid issuing O(N) synchronous `DwmGetWindowAttribute` calls on every
+    // focus switch while still tracking clamped apps cleanly.
+    let Ok((base_rect, used_native_frame)) = resolve_border_base_rect(
       &window,
-      is_animating,
+      anim_track.is_some(),
+      did_redraw,
+      false,
       border_cfg.track_native_frame,
     ) else {
       continue;
@@ -2723,7 +2863,11 @@ fn sync_unfocused_border_overlays(
       .map_or(1.0, |props| props.scale_factor);
     let clip_bounds = monitor_props.map(|props| props.bounds);
 
-    let rect = base_rect.apply_delta(&window.border_delta(), None);
+    let rect = apply_border_delta_if_needed(
+      &base_rect,
+      &window.border_delta(),
+      used_native_frame,
+    );
     let glow_radius =
       effective_glow_radius(border_cfg.glow_radius_px, scale_factor);
     #[allow(clippy::cast_possible_wrap)]
@@ -2754,25 +2898,18 @@ fn sync_unfocused_border_overlays(
       inner_highlight: true,
     };
 
-    let overlay = state
+    let (overlay, epoch_counter) = state
       .unfocused_border_overlays
       .entry(native_id)
-      .or_insert_with(|| OverlayWindow::new(false, state.dispatcher.clone()))
+      .or_insert_with(|| {
+        (
+          OverlayWindow::new(false, state.dispatcher.clone()),
+          Arc::new(AtomicU64::new(1)),
+        )
+      })
       .clone();
 
     active_ids.insert(native_id);
-
-    // Attach as a lockstep follower if this unfocused window is currently
-    // animating.
-    let anim_track = {
-      let engine = animation_engine()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-      engine
-        .tracks
-        .get(&native_id)
-        .map(|t| (t.current.clone(), t.to.clone()))
-    };
 
     if let Some((track_current, track_to)) = anim_track {
       let dx_left = unclipped_overlay_rect.left - track_to.left;
@@ -2780,7 +2917,7 @@ fn sync_unfocused_border_overlays(
       let dx_right = unclipped_overlay_rect.right - track_to.right;
       let dy_bottom = unclipped_overlay_rect.bottom - track_to.bottom;
       let (cur_rect, cur_insets) = apply_overlay_delta_and_clip(
-        &track_current,
+        track_current,
         dx_left,
         dy_top,
         dx_right,
@@ -2790,6 +2927,7 @@ fn sync_unfocused_border_overlays(
       );
       let mut f0_style = style.clone();
       f0_style.edge_insets = cur_insets;
+      let epoch = epoch_counter.fetch_add(1, Ordering::AcqRel) + 1;
       new_followers.push(BorderOverlayFollower {
         target_id: native_id,
         is_focused: false,
@@ -2800,7 +2938,8 @@ fn sync_unfocused_border_overlays(
         dx_right,
         dy_bottom,
         clip_bounds,
-        epoch: 0,
+        epoch_counter,
+        epoch,
       });
       show_calls.push((overlay, cur_rect, f0_style, native_id));
     } else {
@@ -2808,27 +2947,24 @@ fn sync_unfocused_border_overlays(
     }
   }
 
-  // Hide and evict overlays for windows that became focused, hidden,
-  // minimized, fullscreen, or moved to non-displayed workspaces.
-  state.unfocused_border_overlays.retain(|id, overlay| {
+  // Bump each evicted overlay's OWN epoch *before* hiding so no in-flight
+  // worker frame can ever resurrect a hidden unfocused border.
+  state.unfocused_border_overlays.retain(|id, (overlay, epoch)| {
     if active_ids.contains(id) {
       true
     } else {
+      epoch.fetch_add(1, Ordering::AcqRel);
       overlay.hide();
       false
     }
   });
 
-  {
+  if !new_followers.is_empty() || !active_tracks.is_empty() {
     let mut engine = animation_engine()
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let epoch = OVERLAY_FOLLOWER_EPOCH.load(Ordering::Acquire);
     engine.border_followers.retain(|f| f.is_focused);
-    for mut f in new_followers {
-      f.epoch = epoch;
-      engine.border_followers.push(f);
-    }
+    engine.border_followers.extend(new_followers);
   }
 
   for (overlay, rect, style, target_id) in show_calls {
@@ -2864,10 +3000,7 @@ fn sync_tab_bar_overlays(state: &mut WmState, config: &UserConfig) {
       continue;
     }
 
-    let tiling_windows: Vec<_> = workspace
-      .descendants()
-      .filter_map(|c| c.as_tiling_window().cloned())
-      .collect();
+    let tiling_windows = workspace.tiling_windows_in_order();
     if tiling_windows.is_empty() {
       continue;
     }
@@ -3252,5 +3385,27 @@ mod tests {
     // Wildly oversized frame (> 2x desired) -> must fall back to `desired`.
     let huge = Rect::from_xy(0, 0, 4000, 2000);
     assert_eq!(validate_native_frame(&desired, &huge), desired);
+  }
+
+  #[test]
+  fn apply_border_delta_if_needed_avoids_double_applying_on_native_frame() {
+    use wm_platform::{LengthValue, RectDelta};
+
+    let base = Rect::from_xy(100, 100, 500, 400);
+    let delta = RectDelta::new(
+      LengthValue::from_px(4),
+      LengthValue::from_px(4),
+      LengthValue::from_px(4),
+      LengthValue::from_px(4),
+    );
+
+    // Real DWM frame already includes `border_delta` -> leave untouched.
+    assert_eq!(apply_border_delta_if_needed(&base, &delta, true), base);
+
+    // WM `to_rect()` does not yet include `border_delta` -> apply it once.
+    assert_eq!(
+      apply_border_delta_if_needed(&base, &delta, false),
+      base.apply_delta(&delta, None)
+    );
   }
 }

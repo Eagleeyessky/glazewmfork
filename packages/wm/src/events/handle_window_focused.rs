@@ -9,9 +9,15 @@ use wm_common::{
 use wm_platform::NativeWindowWindowsExt;
 use wm_platform::NativeWindow;
 
+#[cfg(target_os = "windows")]
+use crate::{
+  commands::general::clear_drag_preview_animation,
+  events::handle_window_moved_or_resized_end,
+};
 use crate::{
   commands::{
-    container::set_focused_descendant, window::run_window_rules,
+    container::set_focused_descendant,
+    window::{manage_window, run_window_rules},
     workspace::focus_workspace,
   },
   models::WorkspaceTarget,
@@ -20,6 +26,7 @@ use crate::{
   wm_state::WmState,
 };
 
+#[allow(clippy::too_many_lines)]
 pub fn handle_window_focused(
   native_window: &NativeWindow,
   state: &mut WmState,
@@ -60,10 +67,54 @@ pub fn handle_window_focused(
   //     window in the case of a workspace.
   //  2. An ignored window.
   //  3. A window that received manual focus.
+  //  4. A valid newly-shown window whose initial `EVENT_OBJECT_SHOW` fired
+  //     while briefly cloaked/uninitialized (common for UWP/Electron/Win11
+  //     apps).
   state.pending_sync.queue_focused_effect_update();
+
+  // Recover any stale `active_drag` left behind if Windows swallowed
+  // `EVENT_SYSTEM_MOVESIZEEND` (e.g. UAC prompt, Win+D, Snap Assist, or
+  // Alt+Tab while dragging). Another window cannot hold OS foreground
+  // focus during a native drag of a different window.
+  #[cfg(target_os = "windows")]
+  if !state.is_paused && state.active_mouse_control.is_none() {
+    let focused_native_id = native_window.id();
+    let stale_dragged: Vec<_> = state
+      .windows()
+      .into_iter()
+      .filter(|w| {
+        w.active_drag().is_some() && w.native().id() != focused_native_id
+      })
+      .collect();
+    for dragged in stale_dragged {
+      tracing::info!(
+        "Concluding stale active drag after focus change: {dragged}"
+      );
+      if let Err(err) =
+        handle_window_moved_or_resized_end(&dragged, state, config)
+      {
+        tracing::warn!("Failed to conclude stale drag: {err}");
+        dragged.set_active_drag(None);
+        clear_drag_preview_animation();
+        state.drag_preview_overlay.hide();
+        state.pending_sync.queue_container_to_redraw(dragged);
+      }
+    }
+  }
 
   if let Some(window) = found_window {
     let workspace = window.workspace().context("No workspace")?;
+
+    // If a window on a displayed workspace received focus while stuck in
+    // `DisplayState::Showing` (e.g. a missed `EVENT_OBJECT_UNCLOAKED`),
+    // promote it to `Shown` so animations, frame-tracked borders, and
+    // hide/close unmanagement work reliably.
+    if window.display_state() == DisplayState::Showing
+      && workspace.is_displayed()
+      && window.native().is_visible().unwrap_or(false)
+    {
+      window.set_display_state(DisplayState::Shown);
+    }
 
     // If an application externally self-activates a hidden scratchpad
     // (e.g. notification click or single-instance relaunch), cleanly
@@ -134,6 +185,17 @@ pub fn handle_window_focused(
         focused_container: window.to_dto()?,
       })
     })?;
+  } else if !state.is_paused
+    && !state.ignored_windows.contains(native_window)
+    && !native_window.is_desktop_window().unwrap_or(false)
+  {
+    // Late-discovery fallback: modern Windows apps (Electron, WinUI 3,
+    // UWP / ApplicationFrameHost, Chrome, Explorer) frequently fire
+    // `EVENT_OBJECT_SHOW` while transiently cloaked, zero-sized, or
+    // `WS_EX_TOOLWINDOW`, causing `handle_window_shown` to skip them.
+    // Managing them cleanly once they become foreground prevents windows
+    // from staying permanently untiled.
+    manage_window(native_window.clone(), None, state, config)?;
   }
 
   Ok(())

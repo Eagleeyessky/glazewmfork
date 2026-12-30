@@ -174,7 +174,88 @@ enum PendingTabOp {
     style: TabBarStyle,
     anchor: Option<WindowId>,
   },
+  /// Lightweight z-order verification without re-rasterizing (recovers
+  /// cleanly if clicking the active window or a floating window buried the
+  /// tab bar).
+  VerifyZOrder(Option<WindowId>),
   Hide,
+}
+
+/// Cached GDI `HFONT` pair (`normal`, `semibold`) owned by the dedicated
+/// overlay thread so hover/title renders never invoke `CreateFontW` per frame.
+struct CachedTabFonts {
+  family: String,
+  size_px: u32,
+  normal: isize,
+  bold: isize,
+}
+
+impl CachedTabFonts {
+  #[allow(clippy::cast_possible_wrap)]
+  fn create(family: &str, size_px: u32) -> Self {
+    let mut font_wide: Vec<u16> =
+      family.encode_utf16().chain(std::iter::once(0)).collect();
+    if font_wide.len() <= 1 {
+      font_wide =
+        "Segoe UI".encode_utf16().chain(std::iter::once(0)).collect();
+    }
+    let font_h = -(size_px.clamp(9, 40) as i32);
+
+    let normal = unsafe {
+      CreateFontW(
+        font_h,
+        0,
+        0,
+        0,
+        FW_NORMAL.0 as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.0.into(),
+        OUT_TT_PRECIS.0.into(),
+        CLIP_DEFAULT_PRECIS.0.into(),
+        ANTIALIASED_QUALITY.0.into(),
+        u32::from(DEFAULT_PITCH.0 | FF_DONTCARE.0),
+        PCWSTR::from_raw(font_wide.as_ptr()),
+      )
+    };
+    let bold = unsafe {
+      CreateFontW(
+        font_h,
+        0,
+        0,
+        0,
+        FW_SEMIBOLD.0 as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.0.into(),
+        OUT_TT_PRECIS.0.into(),
+        CLIP_DEFAULT_PRECIS.0.into(),
+        ANTIALIASED_QUALITY.0.into(),
+        u32::from(DEFAULT_PITCH.0 | FF_DONTCARE.0),
+        PCWSTR::from_raw(font_wide.as_ptr()),
+      )
+    };
+
+    Self {
+      family: family.to_string(),
+      size_px,
+      normal: normal.0,
+      bold: bold.0,
+    }
+  }
+
+  fn release(self) {
+    unsafe {
+      if self.normal != 0 {
+        let _ = DeleteObject(HGDIOBJ(self.normal));
+      }
+      if self.bold != 0 {
+        let _ = DeleteObject(HGDIOBJ(self.bold));
+      }
+    }
+  }
 }
 
 struct TabMailbox {
@@ -195,6 +276,7 @@ struct TabWorkerState {
   tracking_mouse_leave: bool,
   dib: Option<TabDib>,
   text_dib: Option<TabDib>,
+  fonts: Option<CachedTabFonts>,
 }
 
 struct TabBarInner {
@@ -219,7 +301,7 @@ impl Drop for TabBarInner {
       mb.pending = None;
     }
 
-    let (raw_hwnd, dib, text_dib) = {
+    let (raw_hwnd, dib, text_dib, fonts) = {
       let mut wk = self
         .worker
         .lock()
@@ -227,15 +309,19 @@ impl Drop for TabBarInner {
       wk.visible = false;
       let h = wk.hwnd;
       wk.hwnd = 0;
-      (h, wk.dib.take(), wk.text_dib.take())
+      (h, wk.dib.take(), wk.text_dib.take(), wk.fonts.take())
     };
 
-    if raw_hwnd != 0 || dib.is_some() || text_dib.is_some() {
+    if raw_hwnd != 0 || dib.is_some() || text_dib.is_some() || fonts.is_some()
+    {
       let _ = post_on_overlay_thread(move || {
         if raw_hwnd != 0 {
           TAB_BAR_INSTANCES.with(|map| {
             map.borrow_mut().remove(&raw_hwnd);
           });
+        }
+        if let Some(f) = fonts {
+          f.release();
         }
         if let Some(d) = text_dib {
           d.release();
@@ -279,6 +365,7 @@ impl TabBarOverlay {
           tracking_mouse_leave: false,
           dib: None,
           text_dib: None,
+          fonts: None,
         }),
         dispatch_scheduled: AtomicBool::new(false),
       }),
@@ -320,10 +407,22 @@ impl TabBarOverlay {
         return;
       }
       if mb.last_requested.as_ref() == Some(&op) {
-        return;
+        // Even when geometry/items/style match, verify z-order so clicking
+        // inside the active window or closing an overlapping floating
+        // window cannot leave the tab bar buried permanently.
+        if let PendingTabOp::Show { anchor, .. } = op {
+          if mb.pending.is_none() {
+            mb.pending = Some(PendingTabOp::VerifyZOrder(anchor));
+          } else {
+            return;
+          }
+        } else {
+          return;
+        }
+      } else {
+        mb.last_requested = Some(op.clone());
+        mb.pending = Some(op);
       }
-      mb.last_requested = Some(op.clone());
-      mb.pending = Some(op);
     }
 
     if !self.inner.dispatch_scheduled.swap(true, Ordering::AcqRel) {
@@ -395,7 +494,16 @@ fn apply_tab_op(inner: &Arc<TabBarInner>, op: PendingTabOp) -> bool {
       if let Some(d) = wk.dib.take() {
         d.release();
       }
+      if let Some(f) = wk.fonts.take() {
+        f.release();
+      }
       true
+    }
+    PendingTabOp::VerifyZOrder(anchor) => {
+      if wk.hwnd == 0 || !wk.visible {
+        return true;
+      }
+      apply_tab_bar_z_order(&mut wk, anchor, false)
     }
     PendingTabOp::Show {
       rect,
@@ -512,7 +620,11 @@ fn apply_tab_bar_z_order(
 /// Rasterizes the tab bar backdrop, pills, active accent, and GDI-rendered
 /// anti-aliased titles into the backing DIB and commits via
 /// `UpdateLayeredWindow`.
-#[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+#[allow(
+  clippy::cast_sign_loss,
+  clippy::cast_possible_truncation,
+  clippy::too_many_lines
+)]
 fn render_and_commit_tab_bar(wk: &mut TabWorkerState) -> bool {
   let Some(style) = wk.style.clone() else {
     return false;
@@ -577,9 +689,25 @@ fn render_and_commit_tab_bar(wk: &mut TabWorkerState) -> bool {
     wk.text_dib = TabDib::create(w, h);
   }
 
-  if let Some(text_dib) = wk.text_dib.as_ref() {
+  let fonts_stale = wk.fonts.as_ref().is_none_or(|f| {
+    f.family != style.font_family || f.size_px != style.font_size_px
+  });
+  if fonts_stale {
+    if let Some(old) = wk.fonts.take() {
+      old.release();
+    }
+    wk.fonts = Some(CachedTabFonts::create(
+      &style.font_family,
+      style.font_size_px,
+    ));
+  }
+
+  if let (Some(text_dib), Some(fonts)) =
+    (wk.text_dib.as_ref(), wk.fonts.as_ref())
+  {
     composite_tab_titles(
       text_dib,
+      fonts,
       &slots,
       &wk.items,
       &style,
@@ -630,6 +758,7 @@ fn render_and_commit_tab_bar(wk: &mut TabWorkerState) -> bool {
 )]
 fn composite_tab_titles(
   text_dib: &TabDib,
+  fonts: &CachedTabFonts,
   slots: &[TabSlot],
   items: &[TabBarItem],
   style: &TabBarStyle,
@@ -647,61 +776,26 @@ fn composite_tab_titles(
   };
   let dc = HDC(text_dib.mem_dc);
 
-  let mut font_wide: Vec<u16> =
-    style.font_family.encode_utf16().chain(std::iter::once(0)).collect();
-  if font_wide.len() <= 1 {
-    font_wide = "Segoe UI".encode_utf16().chain(std::iter::once(0)).collect();
-  }
-  let font_h = -(style.font_size_px.clamp(9, 40) as i32);
-
-  let normal_font = unsafe {
-    CreateFontW(
-      font_h,
-      0,
-      0,
-      0,
-      FW_NORMAL.0 as i32,
-      0,
-      0,
-      0,
-      DEFAULT_CHARSET.0.into(),
-      OUT_TT_PRECIS.0.into(),
-      CLIP_DEFAULT_PRECIS.0.into(),
-      ANTIALIASED_QUALITY.0.into(),
-      u32::from(DEFAULT_PITCH.0 | FF_DONTCARE.0),
-      PCWSTR::from_raw(font_wide.as_ptr()),
-    )
-  };
-  let bold_font = unsafe {
-    CreateFontW(
-      font_h,
-      0,
-      0,
-      0,
-      FW_SEMIBOLD.0 as i32,
-      0,
-      0,
-      0,
-      DEFAULT_CHARSET.0.into(),
-      OUT_TT_PRECIS.0.into(),
-      CLIP_DEFAULT_PRECIS.0.into(),
-      ANTIALIASED_QUALITY.0.into(),
-      u32::from(DEFAULT_PITCH.0 | FF_DONTCARE.0),
-      PCWSTR::from_raw(font_wide.as_ptr()),
-    )
-  };
+  let normal_font = HGDIOBJ(fonts.normal);
+  let bold_font = HGDIOBJ(fonts.bold);
 
   unsafe {
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, COLORREF(0x00FF_FFFF));
   }
 
+  // Reserve bottom accent clearance so glyph descenders (`g, j, p, q, y`)
+  // never collide with the active accent indicator bar, and scale padding
+  // proportionally to tab bar height / slot width.
+  let accent_clearance = (height / 8).clamp(4, 8);
+
   for (slot, item) in slots.iter().zip(items.iter()) {
-    let text_pad_x = 10u32;
+    let slot_w = slot.x1.saturating_sub(slot.x0);
+    let text_pad_x = ((height / 3).clamp(6, 16)).min(slot_w / 6);
     let rx0 = slot.x0.saturating_add(text_pad_x).min(width);
     let rx1 = slot.x1.saturating_sub(text_pad_x).min(width);
     let ry0 = slot.y0.min(height);
-    let ry1 = slot.y1.saturating_sub(2).min(height);
+    let ry1 = slot.y1.saturating_sub(accent_clearance).min(height);
     if rx1 <= rx0 + 4 || ry1 <= ry0 + 2 {
       continue;
     }
@@ -761,15 +855,6 @@ fn composite_tab_titles(
         let di = dst_row + x * 4;
         blend_premul_bgra(&mut dst_pixels[di..di + 4], color, cov);
       }
-    }
-  }
-
-  unsafe {
-    if !normal_font.is_invalid() {
-      let _ = DeleteObject(normal_font);
-    }
-    if !bold_font.is_invalid() {
-      let _ = DeleteObject(bold_font);
     }
   }
 }

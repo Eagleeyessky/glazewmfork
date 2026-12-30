@@ -109,8 +109,9 @@ pub(crate) fn monocle_focus_target(
   wrap: bool,
 ) -> Option<Container> {
   let tiling_windows: Vec<Container> = workspace
-    .descendants()
-    .filter(Container::is_tiling_window)
+    .tiling_windows_in_order()
+    .into_iter()
+    .map(Into::into)
     .collect();
 
   if tiling_windows.len() <= 1 {
@@ -251,7 +252,7 @@ pub(crate) fn workspace_focus_target(
   let focus_target = focused_fullscreen
     .or_else(|| {
       target_workspace.as_ref().and_then(|workspace| {
-        if workspace.is_monocle() {
+        if workspace.is_monocle_or_tabbed() {
           workspace
             .descendant_focus_order()
             .find(Container::is_tiling_window)

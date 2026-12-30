@@ -1,0 +1,499 @@
+#![windows_subsystem = "windows"]
+
+use std::{
+  env, fs,
+  os::windows::process::CommandExt,
+  path::{Path, PathBuf},
+  process::{Command, Stdio},
+  thread,
+  time::Duration,
+};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const MB_OK: u32 = 0x0000_0000;
+const MB_YESNO: u32 = 0x0000_0004;
+const MB_ICONINFORMATION: u32 = 0x0000_0040;
+const MB_ICONQUESTION: u32 = 0x0000_0020;
+const MB_ICONERROR: u32 = 0x0000_0010;
+const IDYES: i32 = 6;
+
+const WM_SETTINGCHANGE: u32 = 0x001A;
+const HWND_BROADCAST: isize = 0xFFFF;
+const SMTO_ABORTIFHUNG: u32 = 0x0002;
+
+const VERSION: &str = match option_env!("GLAZEWM_SETUP_VERSION") {
+  Some(v) => v,
+  None => "3.13.1",
+};
+
+const GLAZEWM_EXE: &[u8] = include_bytes!(env!("GLAZEWM_BIN_PATH"));
+const GLAZEWM_CLI_EXE: &[u8] = include_bytes!(env!("GLAZEWM_CLI_BIN_PATH"));
+const GLAZEWM_WATCHER_EXE: &[u8] =
+  include_bytes!(env!("GLAZEWM_WATCHER_BIN_PATH"));
+const SAMPLE_CONFIG: &[u8] = include_bytes!(env!("GLAZEWM_CONFIG_PATH"));
+const ICON_ICO: &[u8] = include_bytes!(env!("GLAZEWM_ICON_PATH"));
+
+#[link(name = "user32")]
+extern "system" {
+  fn MessageBoxW(
+    hwnd: isize,
+    text: *const u16,
+    caption: *const u16,
+    utype: u32,
+  ) -> i32;
+
+  fn SendMessageTimeoutW(
+    hwnd: isize,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+    fu_flags: u32,
+    u_timeout: u32,
+    lpdw_result: *mut usize,
+  ) -> isize;
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+  s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn msg_box(title: &str, text: &str, flags: u32) -> i32 {
+  let w_title = to_wide(title);
+  let w_text = to_wide(text);
+  unsafe { MessageBoxW(0, w_text.as_ptr(), w_title.as_ptr(), flags) }
+}
+
+fn broadcast_env_change() {
+  let env_str = to_wide("Environment");
+  let mut result: usize = 0;
+  unsafe {
+    let _ = SendMessageTimeoutW(
+      HWND_BROADCAST,
+      WM_SETTINGCHANGE,
+      0,
+      env_str.as_ptr() as isize,
+      SMTO_ABORTIFHUNG,
+      3000,
+      &mut result,
+    );
+  }
+}
+
+fn run_hidden(program: &str, args: &[&str]) -> bool {
+  Command::new(program)
+    .args(args)
+    .creation_flags(CREATE_NO_WINDOW)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .status()
+    .map(|s| s.success())
+    .unwrap_or(false)
+}
+
+fn run_ps(script: &str) -> bool {
+  run_hidden(
+    "powershell.exe",
+    &[
+      "-NoProfile",
+      "-NonInteractive",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-Command",
+      script,
+    ],
+  )
+}
+
+fn ps_escape(s: &str) -> String {
+  s.replace('\'', "''")
+}
+
+fn stop_running_glazewm() {
+  let _ = run_hidden("taskkill.exe", &["/F", "/IM", "glazewm.exe"]);
+  let _ = run_hidden("taskkill.exe", &["/F", "/IM", "glazewm-watcher.exe"]);
+  thread::sleep(Duration::from_millis(400));
+}
+
+fn write_file_with_retry(path: &Path, bytes: &[u8]) -> Result<(), String> {
+  if let Some(parent) = path.parent() {
+    fs::create_dir_all(parent)
+      .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+  }
+  let mut last_err = String::new();
+  for _ in 0..8 {
+    match fs::write(path, bytes) {
+      Ok(()) => return Ok(()),
+      Err(e) => {
+        last_err = format!("Failed to write {}: {e}", path.display());
+        thread::sleep(Duration::from_millis(250));
+      }
+    }
+  }
+  Err(last_err)
+}
+
+fn default_install_dir() -> Result<PathBuf, String> {
+  let local_app_data = env::var("LOCALAPPDATA")
+    .map_err(|_| "LOCALAPPDATA environment variable is not set.".to_string())?;
+  Ok(PathBuf::from(local_app_data)
+    .join("Programs")
+    .join("GlazeWM"))
+}
+
+fn start_menu_shortcut_path() -> Option<PathBuf> {
+  env::var("APPDATA").ok().map(|appdata| {
+    PathBuf::from(appdata)
+      .join("Microsoft")
+      .join("Windows")
+      .join("Start Menu")
+      .join("Programs")
+      .join("GlazeWM.lnk")
+  })
+}
+
+fn desktop_shortcut_path() -> Option<PathBuf> {
+  env::var("USERPROFILE")
+    .ok()
+    .map(|home| PathBuf::from(home).join("Desktop").join("GlazeWM.lnk"))
+}
+
+fn create_shortcut(
+  lnk_path: &Path,
+  target_exe: &Path,
+  working_dir: &Path,
+  icon_path: &Path,
+) {
+  let script = format!(
+    "$ws = New-Object -ComObject WScript.Shell; \
+     $sc = $ws.CreateShortcut('{}'); \
+     $sc.TargetPath = '{}'; \
+     $sc.WorkingDirectory = '{}'; \
+     $sc.IconLocation = '{}'; \
+     $sc.Description = 'GlazeWM Tiling Window Manager'; \
+     $sc.Save()",
+    ps_escape(&lnk_path.display().to_string()),
+    ps_escape(&target_exe.display().to_string()),
+    ps_escape(&working_dir.display().to_string()),
+    ps_escape(&icon_path.display().to_string()),
+  );
+  let _ = run_ps(&script);
+}
+
+fn update_user_path(cli_dir: &Path, add: bool) {
+  let target = cli_dir.display().to_string();
+  let script = if add {
+    format!(
+      "$target = '{}'; \
+       $cur = [Environment]::GetEnvironmentVariable('Path', 'User'); \
+       $parts = @(); \
+       if ($cur) {{ $parts = $cur.Split(';') | Where-Object {{ $_ -ne '' }} }}; \
+       $exists = $parts | Where-Object {{ $_.TrimEnd('\\') -ieq $target.TrimEnd('\\') }}; \
+       if (-not $exists) {{ \
+         $newPath = (@($parts) + @($target)) -join ';'; \
+         [Environment]::SetEnvironmentVariable('Path', $newPath, 'User') \
+       }}",
+      ps_escape(&target)
+    )
+  } else {
+    format!(
+      "$target = '{}'; \
+       $cur = [Environment]::GetEnvironmentVariable('Path', 'User'); \
+       if ($cur) {{ \
+         $parts = $cur.Split(';') | Where-Object {{ $_ -ne '' -and $_.TrimEnd('\\') -ine $target.TrimEnd('\\') }}; \
+         [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User') \
+       }}",
+      ps_escape(&target)
+    )
+  };
+  let _ = run_ps(&script);
+  broadcast_env_change();
+}
+
+fn register_uninstall(install_dir: &Path, uninstall_exe: &Path, icon_path: &Path) {
+  let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\GlazeWM";
+  let uninstall_cmd = format!("\"{}\" --uninstall", uninstall_exe.display());
+  let quiet_cmd =
+    format!("\"{}\" --uninstall --silent", uninstall_exe.display());
+  let install_str = install_dir.display().to_string();
+  let icon_str = icon_path.display().to_string();
+  let display_name = format!("GlazeWM {VERSION}");
+
+  let entries: [(&str, &str, &str); 9] = [
+    ("DisplayName", "REG_SZ", &display_name),
+    ("DisplayVersion", "REG_SZ", VERSION),
+    ("Publisher", "REG_SZ", "Eagleeyessky (glazewmfork)"),
+    ("InstallLocation", "REG_SZ", &install_str),
+    ("DisplayIcon", "REG_SZ", &icon_str),
+    ("UninstallString", "REG_SZ", &uninstall_cmd),
+    ("QuietUninstallString", "REG_SZ", &quiet_cmd),
+    ("NoModify", "REG_DWORD", "1"),
+    ("NoRepair", "REG_DWORD", "1"),
+  ];
+
+  for (name, reg_type, val) in entries {
+    let _ = run_hidden(
+      "reg.exe",
+      &["add", key, "/v", name, "/t", reg_type, "/d", val, "/f"],
+    );
+  }
+}
+
+fn set_startup_entry(exe_path: &Path, enabled: bool) {
+  let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+  if enabled {
+    let val = format!("\"{}\"", exe_path.display());
+    let _ = run_hidden(
+      "reg.exe",
+      &["add", key, "/v", "GlazeWM", "/t", "REG_SZ", "/d", &val, "/f"],
+    );
+  } else {
+    let _ = run_hidden("reg.exe", &["delete", key, "/v", "GlazeWM", "/f"]);
+  }
+}
+
+fn perform_install(
+  install_dir: &Path,
+  enable_startup: bool,
+  create_desktop: bool,
+  launch_after: bool,
+) -> Result<(), String> {
+  stop_running_glazewm();
+
+  fs::create_dir_all(install_dir)
+    .map_err(|e| format!("Failed to create install folder: {e}"))?;
+
+  let exe_path = install_dir.join("glazewm.exe");
+  let watcher_path = install_dir.join("glazewm-watcher.exe");
+  let cli_direct_path = install_dir.join("glazewm-cli.exe");
+  let cli_dir = install_dir.join("cli");
+  let cli_alias_path = cli_dir.join("glazewm.exe");
+  let icon_path = install_dir.join("icon.ico");
+  let uninstall_exe = install_dir.join("uninstall.exe");
+
+  write_file_with_retry(&exe_path, GLAZEWM_EXE)?;
+  write_file_with_retry(&watcher_path, GLAZEWM_WATCHER_EXE)?;
+  write_file_with_retry(&cli_direct_path, GLAZEWM_CLI_EXE)?;
+  write_file_with_retry(&cli_alias_path, GLAZEWM_CLI_EXE)?;
+  write_file_with_retry(&icon_path, ICON_ICO)?;
+
+  // Copy this installer as `uninstall.exe` for Windows Installed Apps.
+  if let Ok(self_exe) = env::current_exe() {
+    if self_exe != uninstall_exe {
+      let _ = fs::copy(&self_exe, &uninstall_exe);
+    }
+  }
+
+  // Create default config only if none exists (never overwrite user config).
+  if let Ok(home) = env::var("USERPROFILE") {
+    let config_path = PathBuf::from(home)
+      .join(".glzr")
+      .join("glazewm")
+      .join("config.yaml");
+    if !config_path.exists() {
+      let _ = write_file_with_retry(&config_path, SAMPLE_CONFIG);
+    }
+  }
+
+  // Add CLI folder to User PATH & register uninstaller.
+  update_user_path(&cli_dir, true);
+  register_uninstall(install_dir, &uninstall_exe, &icon_path);
+  set_startup_entry(&exe_path, enable_startup);
+
+  if let Some(sm_lnk) = start_menu_shortcut_path() {
+    create_shortcut(&sm_lnk, &exe_path, install_dir, &icon_path);
+  }
+  if create_desktop {
+    if let Some(dt_lnk) = desktop_shortcut_path() {
+      create_shortcut(&dt_lnk, &exe_path, install_dir, &icon_path);
+    }
+  }
+
+  if launch_after {
+    let _ = Command::new(&exe_path)
+      .current_dir(install_dir)
+      .stdin(Stdio::null())
+      .stdout(Stdio::null())
+      .stderr(Stdio::null())
+      .spawn();
+  }
+
+  Ok(())
+}
+
+fn perform_uninstall(install_dir: &Path) -> Result<(), String> {
+  stop_running_glazewm();
+
+  let cli_dir = install_dir.join("cli");
+  update_user_path(&cli_dir, false);
+  set_startup_entry(&install_dir.join("glazewm.exe"), false);
+
+  let _ = run_hidden(
+    "reg.exe",
+    &[
+      "delete",
+      r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\GlazeWM",
+      "/f",
+    ],
+  );
+
+  if let Some(sm_lnk) = start_menu_shortcut_path() {
+    let _ = fs::remove_file(sm_lnk);
+  }
+  if let Some(dt_lnk) = desktop_shortcut_path() {
+    let _ = fs::remove_file(dt_lnk);
+  }
+
+  // Remove files we can delete immediately; schedule delayed folder cleanup
+  // in case we are running from `uninstall.exe` inside `install_dir`.
+  for name in [
+    "glazewm.exe",
+    "glazewm-watcher.exe",
+    "glazewm-cli.exe",
+    "icon.ico",
+  ] {
+    let _ = fs::remove_file(install_dir.join(name));
+  }
+  let _ = fs::remove_dir_all(&cli_dir);
+
+  let cleanup_cmd = format!(
+    "ping 127.0.0.1 -n 3 > NUL & rmdir /S /Q \"{}\"",
+    install_dir.display()
+  );
+  let _ = Command::new("cmd.exe")
+    .args(["/C", &cleanup_cmd])
+    .creation_flags(CREATE_NO_WINDOW)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .spawn();
+
+  Ok(())
+}
+
+fn main() {
+  let args: Vec<String> = env::args().skip(1).collect();
+
+  let mut silent = false;
+  let mut uninstall = false;
+  let mut no_startup = false;
+  let mut desktop_shortcut = false;
+  let mut no_launch = false;
+  let mut custom_dir: Option<PathBuf> = None;
+
+  let mut i = 0;
+  while i < args.len() {
+    match args[i].as_str() {
+      "--silent" | "/S" | "/s" => silent = true,
+      "--uninstall" | "/U" | "/u" => uninstall = true,
+      "--no-startup" => no_startup = true,
+      "--desktop-shortcut" => desktop_shortcut = true,
+      "--no-launch" => no_launch = true,
+      "--dir" if i + 1 < args.len() => {
+        i += 1;
+        custom_dir = Some(PathBuf::from(&args[i]));
+      }
+      _ => {}
+    }
+    i += 1;
+  }
+
+  let title = format!("GlazeWM v{VERSION} Setup");
+  let install_dir = match custom_dir.map(Ok).unwrap_or_else(default_install_dir) {
+    Ok(d) => d,
+    Err(err) => {
+      if !silent {
+        msg_box(&title, &err, MB_OK | MB_ICONERROR);
+      }
+      std::process::exit(1);
+    }
+  };
+
+  if uninstall {
+    if !silent {
+      let prompt = format!(
+        "Uninstall GlazeWM v{VERSION} from:\n{}\n\n\
+         Your config file (~\\.glzr\\glazewm\\config.yaml) will be kept.",
+        install_dir.display()
+      );
+      if msg_box(&title, &prompt, MB_YESNO | MB_ICONQUESTION) != IDYES {
+        return;
+      }
+    }
+
+    match perform_uninstall(&install_dir) {
+      Ok(()) => {
+        if !silent {
+          msg_box(
+            &title,
+            "GlazeWM has been uninstalled.\n\n\
+             Your config file (~\\.glzr\\glazewm\\config.yaml) was preserved.",
+            MB_OK | MB_ICONINFORMATION,
+          );
+        }
+      }
+      Err(err) => {
+        if !silent {
+          msg_box(&title, &err, MB_OK | MB_ICONERROR);
+        }
+        std::process::exit(1);
+      }
+    }
+    return;
+  }
+
+  let (enable_startup, create_desktop, launch_after) = if silent {
+    (!no_startup, desktop_shortcut, !no_launch)
+  } else {
+    let welcome = format!(
+      "Install GlazeWM v{VERSION}?\n\n\
+       Install folder:\n{}\n\n\
+       Includes:\n\
+       - glazewm.exe (Window Manager)\n\
+       - glazewm-cli.exe (added to User PATH as 'glazewm')\n\
+       - glazewm-watcher.exe\n\
+       - Start Menu shortcut & Windows Installed Apps uninstaller\n\n\
+       Any running GlazeWM instance will be restarted cleanly, and your\n\
+       existing ~\\.glzr\\glazewm\\config.yaml will be preserved.",
+      install_dir.display()
+    );
+    if msg_box(&title, &welcome, MB_YESNO | MB_ICONQUESTION) != IDYES {
+      return;
+    }
+
+    let startup = !no_startup
+      && msg_box(
+        &title,
+        "Start GlazeWM automatically when you sign in to Windows?",
+        MB_YESNO | MB_ICONQUESTION,
+      ) == IDYES;
+
+    (startup, desktop_shortcut, !no_launch)
+  };
+
+  match perform_install(&install_dir, enable_startup, create_desktop, launch_after) {
+    Ok(()) => {
+      if !silent {
+        let done = format!(
+          "GlazeWM v{VERSION} installed successfully!\n\n\
+           Location: {}\n\
+           Config:   %USERPROFILE%\\.glzr\\glazewm\\config.yaml\n\n\
+           Tip: Open a new terminal to use the 'glazewm' CLI command.",
+          install_dir.display()
+        );
+        msg_box(&title, &done, MB_OK | MB_ICONINFORMATION);
+      }
+    }
+    Err(err) => {
+      if !silent {
+        msg_box(
+          &title,
+          &format!("Installation failed:\n\n{err}"),
+          MB_OK | MB_ICONERROR,
+        );
+      }
+      std::process::exit(1);
+    }
+  }
+}

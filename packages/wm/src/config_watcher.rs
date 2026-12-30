@@ -54,11 +54,19 @@ impl ConfigWatcher {
       .map(|m| (m.modified().ok(), m.len()));
   }
 
-  /// Records that the file content with `hash` failed to parse so we do
-  /// not repeatedly retry the exact same broken bytes until edited again.
-  pub fn mark_failed(&mut self, hash: u64) {
-    self.last_failed_hash = Some(hash);
+  /// Records that the file content failed to parse by re-hashing the
+  /// current bytes on disk (avoiding a TOCTOU race where a newer edit
+  /// arrived between `poll()` and `UserConfig::reload()`).
+  pub fn mark_failed_from_disk(&mut self, fallback_hash: u64) {
+    let disk_hash = std::fs::read(&self.path)
+      .ok()
+      .filter(|b| !b.is_empty())
+      .map_or(fallback_hash, |b| fnv1a_64(&b));
+    self.last_failed_hash = Some(disk_hash);
     self.pending_since = None;
+    self.last_seen_meta = std::fs::metadata(&self.path)
+      .ok()
+      .map(|m| (m.modified().ok(), m.len()));
   }
 
   /// Polls the config file on disk and returns `Some(content_hash)` once a
@@ -155,8 +163,16 @@ mod tests {
     let hash = hash.unwrap();
 
     // Marking failed suppresses repeated retries of identical broken YAML.
-    watcher.mark_failed(hash);
+    watcher.mark_failed_from_disk(hash);
     assert_eq!(watcher.poll(t1 + Duration::from_secs(1)), None);
+
+    // TOCTOU protection: if a newer broken edit lands on disk before
+    // `mark_failed_from_disk` runs, it hashes the latest disk bytes rather
+    // than poisoning an older hash.
+    let newer_broken = "general:\n  invalid_yaml: [\n";
+    std::fs::write(&path, newer_broken).unwrap();
+    watcher.mark_failed_from_disk(hash);
+    assert_eq!(watcher.poll(t1 + Duration::from_millis(1500)), None);
 
     // Subsequent valid edit triggers reload cleanly and `mark_loaded` clears
     // pending state.

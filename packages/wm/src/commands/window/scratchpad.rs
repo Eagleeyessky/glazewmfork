@@ -202,15 +202,18 @@ fn hide_scratchpad_window(
   state: &mut WmState,
   config: &UserConfig,
 ) {
+  // Check focus *before* inserting into `hidden_scratchpads`, because
+  // `WmState::focused_container()` intentionally skips hidden scratchpads!
+  let was_focused = state
+    .focused_container()
+    .is_some_and(|focused| focused.id() == window.id());
+
   state.hidden_scratchpads.insert(window.id());
   cancel_window_animation(window.native().id());
 
   // Shift focus away from the scratchpad if it is currently focused,
   // skipping minimized windows and arming the OS focus-override guard.
-  if state
-    .focused_container()
-    .is_some_and(|focused| focused.id() == window.id())
-  {
+  if was_focused {
     if let Some(workspace) = window.workspace() {
       let fallback = workspace
         .descendant_focus_order()

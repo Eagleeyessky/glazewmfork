@@ -1,5 +1,7 @@
 use anyhow::Context;
-use wm_common::{TilingDirection, TilingLayout, WindowState};
+use wm_common::{
+  SubscribableEvent, TilingDirection, TilingLayout, WindowState, WmEvent,
+};
 use wm_platform::{Direction, Rect};
 
 use crate::{
@@ -82,10 +84,7 @@ fn move_tiling_window(
   // Up/Down crosses monitors cleanly.
   if active_layout == TilingLayout::Tabbed {
     if matches!(direction, Direction::Left | Direction::Right) {
-      let tabs: Vec<TilingWindow> = workspace
-        .descendants()
-        .filter_map(|c| c.as_tiling_window().cloned())
-        .collect();
+      let tabs = workspace.tiling_windows_in_order();
       if let Some(idx) = tabs.iter().position(|w| w.id() == window_to_move.id())
       {
         let swap_idx = match direction {
@@ -96,6 +95,14 @@ fn move_tiling_window(
         if let Some(other_idx) = swap_idx {
           swap_tiling_windows(&window_to_move, &tabs[other_idx])?;
           set_focused_descendant(&window_to_move.clone().into(), None);
+          let _ = state.emit_event_lazy(
+            &SubscribableEvent::FocusedContainerMoved,
+            || {
+              Ok(WmEvent::FocusedContainerMoved {
+                focused_container: window_to_move.to_dto()?,
+              })
+            },
+          );
           state
             .pending_sync
             .queue_focused_effect_update()
@@ -220,6 +227,27 @@ fn move_tiling_window(
         );
       if is_promoting_to_master {
         return promote_master(&window_to_move.into(), state, config);
+      }
+
+      // In 3+ window `MasterStack`, moving a stack window outward along
+      // the master/stack axis (`Right` in landscape / `Down` in portrait)
+      // should cross to the neighboring monitor instead of inserting at
+      // the workspace tail and being re-wrapped back into the same stack.
+      let is_exiting_stack_outward = active_layout
+        == TilingLayout::MasterStack
+        && target_ancestor.id() == workspace.id()
+        && matches!(
+          (workspace.tiling_direction(), direction),
+          (TilingDirection::Horizontal, Direction::Right)
+            | (TilingDirection::Vertical, Direction::Down)
+        );
+      if is_exiting_stack_outward {
+        return move_to_workspace_in_direction(
+          &window_to_move.into(),
+          direction,
+          state,
+          config,
+        );
       }
 
       let res = insert_into_ancestor(
@@ -416,6 +444,7 @@ fn move_to_workspace_in_direction(
       .queue_containers_to_redraw(target_workspace.tiling_children())
       .queue_containers_to_redraw(parent.tiling_children())
       .queue_cursor_jump()
+      .queue_workspace_to_reorder(workspace)
       .queue_workspace_to_reorder(target_workspace);
   }
 

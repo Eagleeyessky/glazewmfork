@@ -30,6 +30,10 @@ pub struct PendingSync {
   /// Whether to jump the cursor to the focused container (if enabled in
   /// user config).
   needs_cursor_jump: bool,
+
+  /// Lightweight flag to refresh only native `Tabbed` tab bars (e.g. on
+  /// `WindowTitleChanged`) without re-syncing borders or mouse hooks.
+  needs_tab_bar_update: bool,
 }
 
 impl PendingSync {
@@ -40,6 +44,7 @@ impl PendingSync {
       || self.needs_focused_effect_update
       || self.needs_all_effects_update
       || self.needs_cursor_jump
+      || self.needs_tab_bar_update
   }
 
   pub fn clear(&mut self) -> &mut Self {
@@ -49,6 +54,7 @@ impl PendingSync {
     self.needs_focused_effect_update = false;
     self.needs_all_effects_update = false;
     self.needs_cursor_jump = false;
+    self.needs_tab_bar_update = false;
     self
   }
 
@@ -116,6 +122,11 @@ impl PendingSync {
     self
   }
 
+  pub fn queue_tab_bar_update(&mut self) -> &mut Self {
+    self.needs_tab_bar_update = true;
+    self
+  }
+
   pub fn needs_focus_update(&self) -> bool {
     self.needs_focus_update
   }
@@ -130,6 +141,10 @@ impl PendingSync {
 
   pub fn needs_cursor_jump(&self) -> bool {
     self.needs_cursor_jump
+  }
+
+  pub fn needs_tab_bar_update(&self) -> bool {
+    self.needs_tab_bar_update
   }
 
   pub fn containers_to_redraw(&self) -> &HashMap<Uuid, Container> {

@@ -282,12 +282,33 @@ async fn start_wm(
           Ok(())
         } else {
           use crate::traits::CommonGetters;
-          if let Some(window) = wm
+          let maybe_target = wm
             .state
             .root_container
             .find_window_by_native_id(clicked_native_id)
-          {
+            .filter(|w| {
+              w.is_tiling_window()
+                && !wm.state.hidden_scratchpads.contains(&w.id())
+                && w.workspace().is_some_and(|ws| {
+                  ws.is_displayed() && ws.is_tabbed()
+                })
+                && wm
+                  .state
+                  .focused_container()
+                  .is_none_or(|focused| focused.id() != w.id())
+            });
+          if let Some(window) = maybe_target {
+            let prev_ws_name = wm
+              .state
+              .focused_container()
+              .and_then(|c| c.workspace())
+              .map(|ws| ws.config().name);
             let ws = window.workspace();
+            if let (Some(prev), Some(next_ws)) = (&prev_ws_name, &ws) {
+              if *prev != next_ws.config().name {
+                wm.state.recent_workspace_name = Some(prev.clone());
+              }
+            }
             crate::commands::container::set_focused_descendant(
               &window.as_container(),
               None,
@@ -299,9 +320,10 @@ async fn start_wm(
             if let Some(workspace) = ws {
               wm.state.pending_sync.queue_workspace_to_reorder(workspace);
             }
-            crate::commands::general::platform_sync(&mut wm.state, &config)?;
+            crate::commands::general::platform_sync(&mut wm.state, &config)
+          } else {
+            Ok(())
           }
-          Ok(())
         }
       },
       Some(event) = window_listener.next_event() => {
@@ -320,11 +342,13 @@ async fn start_wm(
         if wm.state.is_paused {
           Ok(())
         } else {
-          wm.state.cleanup_invalid_windows()?;
-          if wm.state.pending_sync.has_changes() {
-            crate::commands::general::platform_sync(&mut wm.state, &config)?;
-          }
-          Ok(())
+          wm.state.cleanup_invalid_windows().and_then(|()| {
+            if wm.state.pending_sync.has_changes() {
+              crate::commands::general::platform_sync(&mut wm.state, &config)
+            } else {
+              Ok(())
+            }
+          })
         }
       },
       _ = config_poll_interval.tick() => {
@@ -338,19 +362,18 @@ async fn start_wm(
             ) {
               Ok(_) => {
                 config_watcher.mark_loaded(&config.value_str);
-                Ok(())
               }
               Err(err) => {
-                config_watcher.mark_failed(changed_hash);
-                Err(err)
+                // Never pop a blocking `MB_SYSTEMMODAL` dialog during
+                // automatic hot-reload (which would freeze the desktop
+                // while editing in VS Code / auto-save editors).
+                tracing::warn!("Automatic config hot-reload failed: {err}");
+                config_watcher.mark_failed_from_disk(changed_hash);
               }
             }
-          } else {
-            Ok(())
           }
-        } else {
-          Ok(())
         }
+        Ok(())
       },
       Some((
         message,
@@ -393,36 +416,44 @@ async fn start_wm(
           );
         }
 
+        let mut hook_res: anyhow::Result<()> = Ok(());
         if matches!(wm_event, WmEvent::UserConfigChanged { .. }) {
           config_watcher.mark_loaded(&config.value_str);
           let mouse_events = enabled_mouse_events(
             config.value.general.focus_follows_cursor,
           );
-          mouse_listener.set_enabled_events(mouse_events)?;
+          if let Err(err) = mouse_listener.set_enabled_events(mouse_events)
+          {
+            hook_res = Err(err.into());
+          }
           if wm.state.is_paused || mouse_events.is_empty() {
             let _ = mouse_listener.enable(false);
           }
-          mouse_controls_hook.update(
+          if let Err(err) = mouse_controls_hook.update(
             !wm.state.is_paused
               && config.value.general.mouse_controls.enabled,
             to_hook_modifiers(config.value.general.mouse_controls.modifier),
-          )?;
+          ) {
+            hook_res = Err(err.into());
+          }
         } else if let WmEvent::PauseChanged { is_paused } = wm_event {
           let mouse_events = enabled_mouse_events(
             config.value.general.focus_follows_cursor,
           );
           let _ = mouse_listener.enable(!is_paused && !mouse_events.is_empty());
-          mouse_controls_hook.update(
+          if let Err(err) = mouse_controls_hook.update(
             !is_paused && config.value.general.mouse_controls.enabled,
             to_hook_modifiers(config.value.general.mouse_controls.modifier),
-          )?;
+          ) {
+            hook_res = Err(err.into());
+          }
         }
 
         if let Err(err) = ipc_server.process_event(wm_event) {
           tracing::error!("{:?}", err);
         }
 
-        Ok(())
+        hook_res
       },
       Some(()) = tray.config_reload_rx.recv() => {
         wm.process_commands(

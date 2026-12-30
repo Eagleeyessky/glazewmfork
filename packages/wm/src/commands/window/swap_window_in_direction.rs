@@ -26,7 +26,7 @@ pub fn swap_window_in_direction(
   let origin_workspace =
     origin_window.workspace().context("Origin window has no workspace.")?;
 
-  let target_container = if origin_workspace.is_monocle() {
+  let target_container = if origin_workspace.is_monocle_or_tabbed() {
     monocle_focus_target(
       &origin_container,
       &origin_workspace,

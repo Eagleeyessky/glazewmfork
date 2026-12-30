@@ -102,9 +102,11 @@ pub struct WmState {
   /// Win11, configurable width/radius/offset/gradient).
   pub border_overlay: OverlayWindow,
 
-  /// Pooled click-through layered overlays for non-focused window borders
-  /// when `window_effects.other_windows.border.use_overlay` is enabled.
-  pub unfocused_border_overlays: HashMap<WindowId, OverlayWindow>,
+  /// Pooled click-through layered overlays (with per-overlay epoch tokens)
+  /// for non-focused window borders when `other_windows.border.use_overlay`
+  /// is enabled.
+  pub unfocused_border_overlays:
+    HashMap<WindowId, (OverlayWindow, Arc<std::sync::atomic::AtomicU64>)>,
 
   /// Native clickable glass tab bar overlays indexed by workspace ID for
   /// workspaces in `Tabbed` layout.
@@ -117,6 +119,12 @@ pub struct WmState {
   /// Last committed screen rect per native window handle, used as the
   /// starting frame for smooth tiling animations.
   pub last_rendered_rects: HashMap<WindowId, Rect>,
+
+  /// Per-window drift guard `(expected_frame, last_observed_frame,
+  /// window_start, attempts)` used to snap self-moving tiling windows
+  /// (e.g. Electron/Explorer restoring saved geometry after launch) back
+  /// into their tile without fighting `WM_GETMINMAXINFO` minimum sizes.
+  pub retile_drift_guard: HashMap<WindowId, (Rect, Rect, Instant, u8)>,
 
   /// Named dropdown scratchpad bindings (`scratchpad_name -> container_id`).
   pub scratchpads: HashMap<String, Uuid>,
@@ -224,6 +232,7 @@ impl WmState {
       tab_bar_overlays: HashMap::new(),
       drag_preview_overlay,
       last_rendered_rects: HashMap::new(),
+      retile_drift_guard: HashMap::new(),
       scratchpads: HashMap::new(),
       hidden_scratchpads: HashSet::new(),
       sticky_windows: HashSet::new(),
@@ -746,15 +755,15 @@ impl WmState {
   }
 
   /// Gets the currently focused container in O(depth) with zero heap
-  /// allocations, skipping hidden scratchpads and minimized windows so
-  /// hiding a sole scratchpad or minimizing a sole window cleanly resolves
-  /// to the workspace instead of resurrecting/refocusing it.
+  /// allocations, skipping hidden scratchpads so hiding a sole scratchpad
+  /// cleanly resolves to the workspace instead of resurrecting it.
+  ///
+  /// Minimized windows are intentionally NOT skipped here so explicit
+  /// restore commands (`wm-cycle-focus --omit-minimized=false` and
+  /// `focus --container-id <minimized_id>`) continue to work cleanly.
   pub fn focused_container(&self) -> Option<Container> {
     self.root_container.first_focused_descendant_skipping(&|c| {
       self.hidden_scratchpads.contains(&c.id())
-        || c
-          .as_window_container()
-          .is_ok_and(|w| w.state() == WindowState::Minimized)
     })
   }
 
@@ -967,6 +976,13 @@ impl Drop for WmState {
   fn drop(&mut self) {
     self.border_overlay.hide();
     self.drag_preview_overlay.hide();
+    for (overlay, epoch) in self.unfocused_border_overlays.values() {
+      epoch.fetch_add(1, Ordering::AcqRel);
+      overlay.hide();
+    }
+    for tab_bar in self.tab_bar_overlays.values() {
+      tab_bar.hide();
+    }
 
     let managed_windows = self.windows();
 

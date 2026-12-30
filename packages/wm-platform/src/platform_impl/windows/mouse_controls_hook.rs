@@ -69,17 +69,25 @@ pub(crate) fn update_mouse_control_targets(
   move_targets: impl IntoIterator<Item = WindowId>,
   resize_targets: impl IntoIterator<Item = WindowId>,
 ) {
+  let next_move: HashSet<isize> = move_targets.into_iter().map(|id| id.0).collect();
+  let next_resize: HashSet<isize> =
+    resize_targets.into_iter().map(|id| id.0).collect();
+
+  // Skip acquiring the exclusive write lock when target sets are unchanged
+  // so `WH_MOUSE_LL`'s non-blocking `try_read()` never drops a click.
+  if let Ok(read_guard) = eligible_target_hwnds().read() {
+    if read_guard.move_hwnds == next_move
+      && read_guard.resize_hwnds == next_resize
+    {
+      return;
+    }
+  }
+
   let mut guard = eligible_target_hwnds()
     .write()
     .unwrap_or_else(std::sync::PoisonError::into_inner);
-  guard.move_hwnds.clear();
-  for id in move_targets {
-    guard.move_hwnds.insert(id.0);
-  }
-  guard.resize_hwnds.clear();
-  for id in resize_targets {
-    guard.resize_hwnds.insert(id.0);
-  }
+  guard.move_hwnds = next_move;
+  guard.resize_hwnds = next_resize;
 }
 
 pub(crate) fn remove_mouse_control_target(window_id: WindowId) {
@@ -361,6 +369,12 @@ impl MouseControlsHook {
             return true;
           }
 
+          // Clear any stale orphaned-up swallow bit (e.g. if an earlier
+          // cancelled drag ended over an elevated UIPI window) so normal
+          // clicks never lose their `WM_LBUTTONUP`.
+          shared
+            .swallow_next_up
+            .fetch_and(!BUTTON_LEFT, Ordering::SeqCst);
           false
         }
         WM_RBUTTONDOWN => {
@@ -390,6 +404,9 @@ impl MouseControlsHook {
             return true;
           }
 
+          shared
+            .swallow_next_up
+            .fetch_and(!BUTTON_RIGHT, Ordering::SeqCst);
           false
         }
         WM_LBUTTONUP => {

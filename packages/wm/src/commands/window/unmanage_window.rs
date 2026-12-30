@@ -49,7 +49,10 @@ pub fn unmanage_window(
   }
   cancel_window_animation(native_id);
   forget_window_border_generation(native_id);
-  if let Some(overlay) = state.unfocused_border_overlays.remove(&native_id) {
+  if let Some((overlay, epoch)) =
+    state.unfocused_border_overlays.remove(&native_id)
+  {
+    epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     overlay.hide();
   }
   wm_platform::forget_window_handle(native_id);
@@ -61,6 +64,7 @@ pub fn unmanage_window(
     state.prev_effects_window = None;
   }
   state.last_rendered_rects.remove(&native_id);
+  state.retile_drift_guard.remove(&native_id);
   state.window_effect_overrides.remove(&native_id);
   state.initialized_effect_windows.remove(&native_id);
   state.title_bar_hidden_windows.remove(&native_id);
@@ -104,6 +108,14 @@ pub fn unmanage_window(
     state.pending_sync.queue_focus_change();
     state.unmanaged_or_minimized_timestamp =
       Some(std::time::Instant::now());
+  }
+
+  // Refresh native tab bar if a fullscreen window closed on a `Tabbed`
+  // workspace (even if it wasn't focused) so the tab bar reappears cleanly.
+  if matches!(window.state(), WindowState::Fullscreen(_))
+    && workspace.as_ref().is_some_and(crate::models::Workspace::is_tabbed)
+  {
+    state.pending_sync.queue_tab_bar_update();
   }
 
   // Sibling containers need to be redrawn if the window was tiling, and

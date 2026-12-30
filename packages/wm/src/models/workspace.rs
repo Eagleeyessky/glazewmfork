@@ -204,6 +204,31 @@ impl Workspace {
     )
   }
 
+  /// Returns all tiling windows in deterministic left-to-right DFS
+  /// pre-order traversal (unlike BFS `descendants()`), ensuring `Tabbed`
+  /// and `Monocle` tab ordering matches visual tree order and never
+  /// spontaneously scrambles when a nested split flattens.
+  #[must_use]
+  pub fn tiling_windows_in_order(&self) -> Vec<crate::models::TilingWindow> {
+    fn collect_dfs(
+      container: &Container,
+      out: &mut Vec<crate::models::TilingWindow>,
+    ) {
+      let children = container.borrow_children();
+      for child in children.iter() {
+        match child {
+          Container::TilingWindow(w) => out.push(w.clone()),
+          Container::Split(_) => collect_dfs(child, out),
+          _ => {}
+        }
+      }
+    }
+
+    let mut out = Vec::new();
+    collect_dfs(&self.as_container(), &mut out);
+    out
+  }
+
   /// Mirrors the configured tab bar geometry metrics so `to_rect()` can
   /// reserve the top tab bar strip cleanly without requiring `&UserConfig`.
   pub fn set_tab_bar_metrics(
@@ -562,5 +587,29 @@ mod tests {
       ws.tabbed_content_rect().unwrap(),
       Rect::from_xy(0, 0, 2560, 1440)
     );
+  }
+
+  #[test]
+  fn tiling_windows_in_order_preserves_dfs_visual_order_across_splits() {
+    // Tree: WS[ Split[w1, w2], w3 ]
+    // BFS `descendants()` yields `[w3, w1, w2]`, scrambling tab order.
+    // DFS `tiling_windows_in_order()` MUST yield `[w1, w2, w3]`.
+    let w1 = TilingWindow::mock().call();
+    let w2 = TilingWindow::mock().call();
+    let w3 = TilingWindow::mock().call();
+    let split = SplitContainer::mock()
+      .tiling_direction(TilingDirection::Vertical)
+      .tiling_containers(vec![w1.clone().into(), w2.clone().into()])
+      .call();
+    let ws = Workspace::mock()
+      .tiling_containers(vec![split.into(), w3.clone().into()])
+      .call();
+
+    let ordered_ids: Vec<Uuid> = ws
+      .tiling_windows_in_order()
+      .into_iter()
+      .map(|w| w.id())
+      .collect();
+    assert_eq!(ordered_ids, vec![w1.id(), w2.id(), w3.id()]);
   }
 }

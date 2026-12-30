@@ -70,7 +70,10 @@ pub fn ignore_window(
   }
   cancel_window_animation(native_id);
   forget_window_border_generation(native_id);
-  if let Some(overlay) = state.unfocused_border_overlays.remove(&native_id) {
+  if let Some((overlay, epoch)) =
+    state.unfocused_border_overlays.remove(&native_id)
+  {
+    epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     overlay.hide();
   }
   wm_platform::forget_window_handle(native_id);
@@ -82,6 +85,7 @@ pub fn ignore_window(
     state.prev_effects_window = None;
   }
   state.last_rendered_rects.remove(&native_id);
+  state.retile_drift_guard.remove(&native_id);
   state.window_effect_overrides.remove(&native_id);
   state.initialized_effect_windows.remove(&native_id);
   state.title_bar_hidden_windows.remove(&native_id);

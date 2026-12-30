@@ -46,6 +46,11 @@ fn set_tiling_window_size(
   target_height: Option<LengthValue>,
   state: &mut WmState,
 ) -> anyhow::Result<()> {
+  // Preserve underlying split proportions when in Monocle or Tabbed mode.
+  if window.workspace().is_some_and(|ws| ws.is_monocle_or_tabbed()) {
+    return Ok(());
+  }
+
   if let Some(target_width) = target_width {
     set_tiling_window_length(window, &target_width, true, state)?;
   }
