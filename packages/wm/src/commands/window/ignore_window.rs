@@ -118,6 +118,12 @@ pub fn ignore_window(
   // Sibling containers need to be redrawn if the window was tiling.
   if window.state() == WindowState::Tiling {
     state.pending_sync.queue_focused_effect_update();
+    if workspace
+      .as_ref()
+      .is_some_and(crate::models::Workspace::is_tabbed)
+    {
+      state.pending_sync.queue_tab_bar_update();
+    }
     if repaired_master_stack {
       if let Some(ws) = workspace {
         state
@@ -134,6 +140,11 @@ pub fn ignore_window(
         .pending_sync
         .queue_containers_to_redraw(ancestor_to_redraw.tiling_children());
     }
+  } else if workspace
+    .as_ref()
+    .is_some_and(crate::models::Workspace::is_tabbed)
+  {
+    state.pending_sync.queue_tab_bar_update();
   }
 
   // When a user manually runs `ignore` on a focused window, move focus to

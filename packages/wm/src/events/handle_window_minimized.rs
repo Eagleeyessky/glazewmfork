@@ -2,13 +2,15 @@ use tracing::info;
 use wm_common::{try_warn, WindowState};
 use wm_platform::NativeWindow;
 
+#[cfg(target_os = "windows")]
+use crate::traits::CommonGetters;
 use crate::{
   commands::{
     container::set_focused_descendant,
     general::{cancel_window_animation, clear_drag_preview_animation},
     window::update_window_state,
   },
-  traits::{CommonGetters, WindowGetters},
+  traits::WindowGetters,
   user_config::UserConfig,
   wm_state::WmState,
 };
@@ -33,7 +35,8 @@ pub fn handle_window_minimized(
 
       // Compute same-type focus target *before* transitioning the window
       // to `WindowState::Minimized` so minimizing a tiling window focuses
-      // a tiling sibling rather than jumping to an unrelated floating pane.
+      // a tiling sibling rather than jumping to an unrelated floating
+      // pane.
       let focus_target = state.focus_target_after_removal(&window);
 
       let window = update_window_state(
@@ -43,8 +46,8 @@ pub fn handle_window_minimized(
         config,
       )?;
 
-      // Clear the drag state and stop any running animation or drag preview
-      // overlay, as a window can be minimized while being dragged.
+      // Clear the drag state and stop any running animation or drag
+      // preview overlay, as a window can be minimized while being dragged.
       #[cfg(target_os = "windows")]
       if state
         .active_mouse_control

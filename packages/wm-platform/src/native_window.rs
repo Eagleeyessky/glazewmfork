@@ -105,36 +105,44 @@ pub trait NativeWindowExtMacOs {
 #[cfg(target_os = "macos")]
 impl NativeWindowExtMacOs for NativeWindow {
   fn ax_ui_element(&self) -> &ThreadBound<CFRetained<AXUIElement>> {
-    &self.inner.element
+    self
+      .inner
+      .element
+      .as_deref()
+      .expect("NativeWindow::ax_ui_element called on mock NativeWindow")
   }
 
   fn bundle_id(&self) -> Option<String> {
-    self.inner.application.bundle_id()
+    self
+      .inner
+      .application
+      .as_ref()
+      .and_then(platform_impl::Application::bundle_id)
   }
 
   fn role(&self) -> crate::Result<String> {
-    self.inner.element.with(|el| {
+    self.inner.element_ref()?.with(|el| {
       el.get_attribute::<CFString>("AXRole")
         .map(|cf_string| cf_string.to_string())
     })?
   }
 
   fn subrole(&self) -> crate::Result<String> {
-    self.inner.element.with(|el| {
+    self.inner.element_ref()?.with(|el| {
       el.get_attribute::<CFString>("AXSubrole")
         .map(|cf_string| cf_string.to_string())
     })?
   }
 
   fn is_modal(&self) -> crate::Result<bool> {
-    self.inner.element.with(|el| {
+    self.inner.element_ref()?.with(|el| {
       el.get_attribute::<CFBoolean>("AXModal")
         .map(|cf_bool| cf_bool.value())
     })?
   }
 
   fn is_main(&self) -> crate::Result<bool> {
-    self.inner.element.with(|el| {
+    self.inner.element_ref()?.with(|el| {
       el.get_attribute::<CFBoolean>("AXMain")
         .map(|cf_bool| cf_bool.value())
     })?
@@ -405,6 +413,26 @@ pub trait NativeWindowWindowsExt {
   ///
   /// This method is only available on Windows.
   fn opacity(&self) -> crate::Result<OpacityValue>;
+
+  /// Whether `GlazeWM` added `WS_EX_LAYERED` to this window in the current
+  /// process (as opposed to the app using `WS_EX_LAYERED` natively).
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn is_wm_layered(&self) -> bool;
+
+  /// Restores the window's opacity to fully opaque (`255`) and optionally
+  /// strips `WS_EX_LAYERED` when `strip_layered` is `true` (used by
+  /// cross-process crash recovery in `wm-watcher`).
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn restore_transparency_and_layered(
+    &self,
+    strip_layered: bool,
+  ) -> crate::Result<()>;
 }
 
 #[cfg(target_os = "windows")]
@@ -552,6 +580,17 @@ impl NativeWindowWindowsExt for NativeWindow {
 
   fn opacity(&self) -> crate::Result<OpacityValue> {
     self.inner.opacity()
+  }
+
+  fn is_wm_layered(&self) -> bool {
+    self.inner.is_wm_layered()
+  }
+
+  fn restore_transparency_and_layered(
+    &self,
+    strip_layered: bool,
+  ) -> crate::Result<()> {
+    self.inner.restore_transparency_and_layered(strip_layered)
   }
 }
 
@@ -723,3 +762,16 @@ impl PartialEq for NativeWindow {
 }
 
 impl Eq for NativeWindow {}
+
+/// Returns `true` when the OS reports an active exclusive fullscreen
+/// Direct3D/Vulkan game or presentation mode.
+///
+/// # Platform-specific
+///
+/// - **Windows**: Queries `SHQueryUserNotificationState` for
+///   `QUNS_RUNNING_D3D_FULL_SCREEN` or `QUNS_BUSY`.
+/// - **macOS**: Always returns `false`.
+#[must_use]
+pub fn is_user_notification_fullscreen() -> bool {
+  platform_impl::is_user_notification_fullscreen()
+}

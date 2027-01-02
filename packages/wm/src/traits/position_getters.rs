@@ -16,15 +16,15 @@ macro_rules! impl_position_getters_as_resizable {
   ($struct_name:ident) => {
     impl PositionGetters for $struct_name {
       fn to_rect(&self) -> anyhow::Result<Rect> {
-        // In Monocle or Tabbed layout, every tiling pane fills the
-        // workspace (or tabbed content) canvas while the underlying split
-        // tree and tiling sizes remain completely intact for restoration.
+        // Non-destructive workspace-computed layouts (`Monocle`, `Tabbed`,
+        // `CenteredMaster`, `Grid`, `Scrolling`) compute exact geometry
+        // directly from `Workspace` while leaving the underlying split
+        // tree and `tiling_size` proportions completely intact.
         if let Some(workspace) = self.workspace() {
-          if workspace.is_monocle() {
-            return workspace.to_rect();
-          }
-          if workspace.is_tabbed() {
-            return workspace.tabbed_content_rect();
+          if let Some(rect) =
+            workspace.computed_tiling_rect_for(self.id())?
+          {
+            return Ok(rect);
           }
         }
 
@@ -152,7 +152,8 @@ mod tests {
     let r2 = w2.to_rect().unwrap();
     let r3 = w3.to_rect().unwrap();
 
-    // Available height: 1000 - 2 * 10 = 980; 980 / 3 = 326.67 -> rounds to 327.
+    // Available height: 1000 - 2 * 10 = 980; 980 / 3 = 326.67 -> rounds to
+    // 327.
     assert_eq!(r1.y(), 0);
     assert_eq!(r1.height(), 327);
     assert_eq!(r2.y(), 337);

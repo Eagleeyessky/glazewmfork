@@ -130,7 +130,8 @@ fn rounded_box_sdf(
 }
 
 /// Composites a straight-alpha RGBA color scaled by `coverage` (`0..=1`)
-/// over a premultiplied BGRA destination pixel using Porter-Duff `src-over`.
+/// over a premultiplied BGRA destination pixel using Porter-Duff
+/// `src-over`.
 #[cfg(any(target_os = "windows", test))]
 #[inline]
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -273,9 +274,10 @@ pub(crate) fn rasterize_tab_bar_bgra(
     }
   }
 
-  // 2. Individual rounded tab pills + DPI-proportional active bottom accent.
-  let pill_r = (style.corner_radius.saturating_sub(2).min(24) as f32)
-    .min(hf * 0.45);
+  // 2. Individual rounded tab pills + DPI-proportional active bottom
+  //    accent.
+  let pill_r =
+    (style.corner_radius.saturating_sub(2).min(24) as f32).min(hf * 0.45);
   let pill_r_ceil = pill_r.ceil() as usize + 1;
   let accent_h = (hf * 0.095).clamp(2.5, 5.0);
 
@@ -308,7 +310,8 @@ pub(crate) fn rasterize_tab_bar_bgra(
     for y in sy0..sy1 {
       let py = y as f32 + 0.5;
       let row = y * stride * 4;
-      let in_pill_corner_y = py < y0 + pill_r + 1.5 || py > y1 - (pill_r + 1.5);
+      let in_pill_corner_y =
+        py < y0 + pill_r + 1.5 || py > y1 - (pill_r + 1.5);
       let fast_x0 = if in_pill_corner_y { inner_x0 } else { sx0 + 1 };
       let fast_x1 = if in_pill_corner_y {
         inner_x1
@@ -448,7 +451,8 @@ mod tests {
   }
 
   #[test]
-  fn compute_tab_slots_distributes_width_evenly_and_hit_tests_accurately() {
+  fn compute_tab_slots_distributes_width_evenly_and_hit_tests_accurately()
+  {
     let items = sample_items();
     let slots = compute_tab_slots(900, 30, 3, 4, &items);
     assert_eq!(slots.len(), 3);

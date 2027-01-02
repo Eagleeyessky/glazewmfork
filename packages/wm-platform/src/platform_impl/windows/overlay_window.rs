@@ -46,7 +46,8 @@ use crate::{
 const WM_OVERLAY_WAKE: u32 = WM_APP + 42;
 
 /// Dedicated background Win32 UI thread exclusively for overlay HWND
-/// creation, DIB rasterization, `UpdateLayeredWindow`, and z-order updates.
+/// creation, DIB rasterization, `UpdateLayeredWindow`, and z-order
+/// updates.
 ///
 /// Completely isolates heavy GDI/SDF work from the `WH_KEYBOARD_LL` event
 /// loop thread so animations and drag previews can never induce keyboard
@@ -169,7 +170,8 @@ enum PendingOverlayOp {
     z_order: OverlayZOrder,
   },
   /// Lightweight z-order check without re-rasterizing or moving the
-  /// surface (recovers cleanly if another window briefly raised above it).
+  /// surface (recovers cleanly if another window briefly raised above
+  /// it).
   VerifyZOrder(OverlayZOrder),
   Hide,
 }
@@ -213,8 +215,8 @@ impl CachedDib {
       return None;
     }
 
-    // Passing `None` creates a memory DC compatible with the current screen
-    // without acquiring/releasing `GetDC(None)` on every frame.
+    // Passing `None` creates a memory DC compatible with the current
+    // screen without acquiring/releasing `GetDC(None)` on every frame.
     let mem_dc = unsafe { CreateCompatibleDC(None) };
     if mem_dc.is_invalid() {
       return None;
@@ -273,11 +275,23 @@ impl CachedDib {
   }
 
   fn release(self) {
-    unsafe {
-      let mem_dc = HDC(self.mem_dc);
-      SelectObject(mem_dc, HGDIOBJ(self.prev_obj));
-      let _ = DeleteObject(HBITMAP(self.hbitmap));
-      let _ = DeleteDC(mem_dc);
+    drop(self);
+  }
+}
+
+impl Drop for CachedDib {
+  fn drop(&mut self) {
+    if self.mem_dc != 0 {
+      unsafe {
+        let mem_dc = HDC(self.mem_dc);
+        SelectObject(mem_dc, HGDIOBJ(self.prev_obj));
+        let _ = DeleteObject(HBITMAP(self.hbitmap));
+        let _ = DeleteDC(mem_dc);
+      }
+      self.mem_dc = 0;
+      self.hbitmap = 0;
+      self.prev_obj = 0;
+      self.bits = 0;
     }
   }
 }
@@ -290,8 +304,8 @@ struct MailboxState {
 }
 
 /// Tracks what was last rasterized into a reused DIB so subsequent frames
-/// clear only the minimal dirty region instead of zeroing the full capacity
-/// buffer (up to 35 MB on 4K).
+/// clear only the minimal dirty region instead of zeroing the full
+/// capacity buffer (up to 35 MB on 4K).
 #[derive(Clone, Copy, Debug)]
 enum PrevDibPaint {
   Unknown,
@@ -409,7 +423,8 @@ impl OverlayWindow {
     });
   }
 
-  /// Verifies and repairs only the overlay's z-order without re-rasterizing.
+  /// Verifies and repairs only the overlay's z-order without
+  /// re-rasterizing.
   pub(crate) fn ensure_z_order(&self, z_order: OverlayZOrder) {
     self.enqueue_z_verify(z_order);
   }
@@ -484,7 +499,10 @@ impl OverlayWindow {
       if !OverlayThread::global().post(move || {
         drain_pending_overlay_ops(&inner);
       }) {
-        self.inner.dispatch_scheduled.store(false, Ordering::Release);
+        self
+          .inner
+          .dispatch_scheduled
+          .store(false, Ordering::Release);
       }
     }
   }
@@ -614,10 +632,9 @@ fn apply_overlay_z_order(
     }
   };
 
-  let positioned = unsafe {
-    SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, swp_flags)
-  }
-  .is_ok();
+  let positioned =
+    unsafe { SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, swp_flags) }
+      .is_ok();
 
   if positioned {
     return true;
@@ -636,15 +653,7 @@ fn apply_overlay_z_order(
         return true;
       }
       unsafe {
-        SetWindowPos(
-          hwnd,
-          HWND_TOP,
-          0,
-          0,
-          0,
-          0,
-          swp_flags | SWP_NOZORDER,
-        )
+        SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, swp_flags | SWP_NOZORDER)
       }
       .is_ok()
     }
@@ -666,7 +675,10 @@ fn apply_overlay_z_order(
 ///
 /// Returns `true` if the Win32 commit succeeded.
 #[allow(clippy::too_many_lines)]
-fn apply_overlay_op(inner: &Arc<OverlayInner>, op: PendingOverlayOp) -> bool {
+fn apply_overlay_op(
+  inner: &Arc<OverlayInner>,
+  op: PendingOverlayOp,
+) -> bool {
   let mut wk = inner
     .worker
     .lock()
@@ -805,7 +817,8 @@ fn apply_overlay_op(inner: &Arc<OverlayInner>, op: PendingOverlayOp) -> bool {
   }
 }
 
-/// Returns whether `hwnd` currently has the `WS_EX_TOPMOST` extended style.
+/// Returns whether `hwnd` currently has the `WS_EX_TOPMOST` extended
+/// style.
 pub(super) fn is_hwnd_topmost(hwnd: HWND) -> bool {
   let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
   #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
@@ -814,8 +827,15 @@ pub(super) fn is_hwnd_topmost(hwnd: HWND) -> bool {
 }
 
 /// Blocks until the next DWM composition frame (`VSync`).
+///
+/// Falls back to an 8 ms sleep if `DwmFlush` fails or returns immediately
+/// (<500 µs), preventing 100% CPU spin loops under RDP, headless sessions,
+/// or DWM composition resets.
 pub(crate) fn dwm_flush() {
-  if unsafe { DwmFlush() }.is_err() {
+  let started = std::time::Instant::now();
+  if unsafe { DwmFlush() }.is_err()
+    || started.elapsed() < std::time::Duration::from_micros(500)
+  {
     std::thread::sleep(std::time::Duration::from_millis(8));
   }
 }
@@ -936,16 +956,21 @@ fn update_layered_surface(
       ClearRegion::AlreadyZeroed
     } else {
       match (prev_paint, style.fill_color.is_some()) {
-        (PrevDibPaint::HollowRing { w: pw, h: ph, margin }, false) => {
-          ClearRegion::HollowRing {
-            prev_w: pw,
-            prev_h: ph,
+        (
+          PrevDibPaint::HollowRing {
+            w: pw,
+            h: ph,
             margin,
-          }
-        }
+          },
+          false,
+        ) => ClearRegion::HollowRing {
+          prev_w: pw,
+          prev_h: ph,
+          margin,
+        },
         (PrevDibPaint::FilledRect { w: pw, h: ph }, true) => {
-          // Filled -> filled (e.g. animated drag preview morph): clear only
-          // any shrunk right/bottom strips beyond `(w, h)` and let
+          // Filled -> filled (e.g. animated drag preview morph): clear
+          // only any shrunk right/bottom strips beyond `(w, h)` and let
           // `FullActiveRect` clear `(w, h)` instead of zeroing the entire
           // quantized high-water-mark capacity (saves up to ~30 MB/frame).
           let stride_cols = stride as usize;

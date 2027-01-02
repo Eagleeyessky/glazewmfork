@@ -3317,8 +3317,11 @@ name = "wm-cli"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "clap",
  "futures-util",
+ "home",
  "serde_json",
+ "serde_yaml",
  "tauri-winres",
  "tokio",
  "tokio-tungstenite",
@@ -3333,8 +3336,10 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "home",
  "regex",
  "serde",
+ "serde_yaml",
  "tracing",
  "uuid",
  "wm-platform",

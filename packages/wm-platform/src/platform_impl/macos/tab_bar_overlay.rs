@@ -11,6 +11,7 @@ impl TabBarOverlay {
     Self
   }
 
+  #[allow(clippy::unused_self)]
   pub(crate) fn show(
     &self,
     _rect: &Rect,
@@ -20,10 +21,12 @@ impl TabBarOverlay {
   ) {
   }
 
+  #[allow(clippy::unused_self)]
   pub(crate) fn hide(&self) {}
 }
 
-pub(crate) fn subscribe_tab_bar_clicks() -> mpsc::UnboundedReceiver<WindowId> {
+pub(crate) fn subscribe_tab_bar_clicks(
+) -> mpsc::UnboundedReceiver<WindowId> {
   let (_tx, rx) = mpsc::unbounded_channel();
   rx
 }

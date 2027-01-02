@@ -10,6 +10,8 @@ use wm_common::{
   ActiveDrag, ContainerDto, DisplayState, GapsConfig, WindowDto,
   WindowRuleConfig, WindowState,
 };
+#[cfg(target_os = "windows")]
+use wm_platform::NativeWindowWindowsExt;
 use wm_platform::{NativeWindow, Rect, RectDelta};
 
 use crate::{
@@ -150,6 +152,10 @@ impl NonTilingWindow {
       active_drag: self.active_drag(),
       is_sticky: self.is_sticky(),
       is_title_bar_hidden: self.is_title_bar_hidden(),
+      #[cfg(target_os = "windows")]
+      is_wm_layered: self.native().is_wm_layered(),
+      #[cfg(not(target_os = "windows"))]
+      is_wm_layered: false,
     }))
   }
 }

@@ -59,6 +59,7 @@ pub fn update_workspace_config(
     keep_alive: new_config.keep_alive.unwrap_or(current_config.keep_alive),
     layout: new_config.layout.or(current_config.layout),
     master_ratio: sanitized_master_ratio.or(current_config.master_ratio),
+    scrolling_column_width: current_config.scrolling_column_width,
     default_tiling_direction: current_config.default_tiling_direction,
     gaps: current_config.gaps,
   };
@@ -99,6 +100,9 @@ pub fn update_workspace_config(
         }
         TilingLayout::Manual
         | TilingLayout::Dwindle
+        | TilingLayout::CenteredMaster
+        | TilingLayout::Grid
+        | TilingLayout::Scrolling
         | TilingLayout::Tabbed
         | TilingLayout::Monocle => {}
       }

@@ -12,8 +12,9 @@ pub enum OverlayZOrder {
   Below(WindowId),
 }
 
-/// Visual styling specification for a click-through layered overlay window.
-#[derive(Clone, Debug, PartialEq)]
+/// Visual styling specification for a click-through layered overlay
+/// window.
+#[derive(Clone, Debug)]
 pub struct OverlayStyle {
   /// Optional translucent interior fill color. `None` renders a hollow
   /// border ring.
@@ -43,15 +44,31 @@ pub struct OverlayStyle {
   /// Optional per-edge outer glow padding `[left, top, right, bottom]`
   /// remaining after clipping the overlay rect to monitor bounds.
   ///
-  /// When `None`, `glow_radius` is applied symmetrically on all four edges.
-  /// When `Some`, clipped screen edges keep the crisp border flush with the
-  /// window instead of shifting inward over window content.
+  /// When `None`, `glow_radius` is applied symmetrically on all four
+  /// edges. When `Some`, clipped screen edges keep the crisp border flush
+  /// with the window instead of shifting inward over window content.
   pub edge_insets: Option<[u32; 4]>,
 
   /// Adds a subtle 1 px luminous inner rim highlight along the inner edge
   /// of the border ring (and top glass edge on filled previews) for crisp
   /// contrast on both dark and light apps.
   pub inner_highlight: bool,
+}
+
+impl PartialEq for OverlayStyle {
+  fn eq(&self, other: &Self) -> bool {
+    self.fill_color == other.fill_color
+      && self.border_color == other.border_color
+      && self.gradient_color == other.gradient_color
+      && self.gradient_angle_deg.to_bits()
+        == other.gradient_angle_deg.to_bits()
+      && self.border_width == other.border_width
+      && self.corner_radius == other.corner_radius
+      && self.glow_radius == other.glow_radius
+      && self.glow_intensity.to_bits() == other.glow_intensity.to_bits()
+      && self.edge_insets == other.edge_insets
+      && self.inner_highlight == other.inner_highlight
+  }
 }
 
 /// Click-through, non-activating layered overlay window used for custom
@@ -91,8 +108,9 @@ impl OverlayWindow {
     self.inner.show(rect, style, z_order);
   }
 
-  /// Verifies and repairs only the overlay's z-order without re-rasterizing
-  /// its surface (no-op if currently hidden or already stacked properly).
+  /// Verifies and repairs only the overlay's z-order without
+  /// re-rasterizing its surface (no-op if currently hidden or already
+  /// stacked properly).
   pub fn ensure_z_order(&self, z_order: OverlayZOrder) {
     self.inner.ensure_z_order(z_order);
   }
@@ -151,14 +169,17 @@ fn eval_sd_coverages(
 ) -> (f32, f32, f32) {
   let outer_cov = (0.5 - sd).clamp(0.0, 1.0);
 
-  // Dual-layer bloom: tight luminous inner corona + soft wide ambient halo.
-  let glow_cov = if glow_pad_max > 0.0 && glow_intensity > 0.0 && sd > -0.5 {
+  // Dual-layer bloom: tight luminous inner corona + soft wide ambient
+  // halo.
+  let glow_cov = if glow_pad_max > 0.0 && glow_intensity > 0.0 && sd > -0.5
+  {
     let norm = ((sd + 0.5) / (glow_pad_max + 0.5)).clamp(0.0, 1.0);
     let inv = 1.0 - norm;
     let inv2 = inv * inv;
     let corona = inv2 * inv2 * 0.72;
     let ambient = inv2 * (-1.6 * norm).exp() * 0.45;
-    ((corona + ambient) * glow_intensity * (1.0 - outer_cov)).clamp(0.0, 1.0)
+    ((corona + ambient) * glow_intensity * (1.0 - outer_cov))
+      .clamp(0.0, 1.0)
   } else {
     0.0
   };
@@ -323,9 +344,8 @@ pub(crate) fn rasterize_overlay_bgra(
   let clamped_bw = style.border_width.min(32);
   let clamped_radius = style.corner_radius.min(64);
 
-  let [inset_l, inset_t, inset_r, inset_b] = style
-    .edge_insets
-    .map_or([clamped_glow; 4], |e| {
+  let [inset_l, inset_t, inset_r, inset_b] =
+    style.edge_insets.map_or([clamped_glow; 4], |e| {
       [
         e[0].min(clamped_glow),
         e[1].min(clamped_glow),
@@ -394,7 +414,8 @@ pub(crate) fn rasterize_overlay_bgra(
 
   let sample_border_color = |dx: f32, dy: f32| -> (f32, f32, f32, f32) {
     if let Some(g) = grad {
-      let t = ((dx * dir_x + dy * dir_y) * inv_2proj + 0.5).clamp(0.0, 1.0);
+      let t =
+        ((dx * dir_x + dy * dir_y) * inv_2proj + 0.5).clamp(0.0, 1.0);
       (
         lerp_u8(bc.r, g.r, t),
         lerp_u8(bc.g, g.g, t),
@@ -805,8 +826,9 @@ mod tests {
     assert!(buf10[halo + 3] > 0 && buf10[halo + 3] < 200);
     assert_eq!(buf10[ring + 3], 255);
 
-    // Verify asymmetric clipped `edge_insets`: left edge clipped to 0 keeps
-    // the crisp border flush at x=0..3 while right edge keeps its 10px halo.
+    // Verify asymmetric clipped `edge_insets`: left edge clipped to 0
+    // keeps the crisp border flush at x=0..3 while right edge keeps its
+    // 10px halo.
     let mut buf_clipped = vec![0u8; 96 * 96 * 4];
     rasterize_overlay_bgra(
       96,
@@ -819,7 +841,9 @@ mod tests {
     let left_flush = (48 * 96 + 1) * 4;
     assert_eq!(buf_clipped[left_flush + 3], 255);
     let right_halo = (48 * 96 + 92) * 4;
-    assert!(buf_clipped[right_halo + 3] > 0 && buf_clipped[right_halo + 3] < 200);
+    assert!(
+      buf_clipped[right_halo + 3] > 0 && buf_clipped[right_halo + 3] < 200
+    );
 
     for px in buf10.chunks_exact(4).chain(buf_clipped.chunks_exact(4)) {
       assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
@@ -874,5 +898,27 @@ mod tests {
         assert_eq!(buf[idx + 3], 0, "stale pixel at ({x}, {y})");
       }
     }
+  }
+
+  #[test]
+  fn overlay_style_equality_is_nan_safe() {
+    let style = OverlayStyle {
+      fill_color: None,
+      border_color: Color {
+        r: 255,
+        g: 255,
+        b: 255,
+        a: 255,
+      },
+      gradient_color: None,
+      gradient_angle_deg: f32::NAN,
+      border_width: 2,
+      corner_radius: 4,
+      glow_radius: 0,
+      glow_intensity: f32::NAN,
+      edge_insets: None,
+      inner_highlight: false,
+    };
+    assert_eq!(style, style.clone());
   }
 }

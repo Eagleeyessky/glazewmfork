@@ -16,6 +16,7 @@ use crate::{
   wm_state::WmState,
 };
 
+#[allow(clippy::too_many_lines)]
 pub fn move_workspace_in_direction(
   workspace: &Workspace,
   direction: &Direction,
@@ -103,17 +104,47 @@ pub fn move_workspace_in_direction(
       }
     }
 
-    // Get empty workspace to destroy (if one is found). Cannot destroy
-    // empty workspaces if they're the only workspace on the monitor.
+    // Get empty workspace to destroy (if one is found). Exclude hidden
+    // scratchpads from the emptiness check and relocate them before
+    // deactivating so no ghost workspace or orphaned scratchpad remains.
     let workspace_to_destroy =
-      target_monitor.workspaces().into_iter().find(|workspace| {
-        !workspace.config().keep_alive
-          && !workspace.has_children()
-          && !workspace.is_displayed()
+      target_monitor.workspaces().into_iter().find(|ws| {
+        !ws.config().keep_alive
+          && !ws.is_displayed()
+          && !ws
+            .children()
+            .iter()
+            .any(|c| !state.hidden_scratchpads.contains(&c.id()))
       });
 
-    if let Some(workspace) = workspace_to_destroy {
-      deactivate_workspace(workspace, state)?;
+    if let Some(empty_ws) = workspace_to_destroy {
+      let fallback_ws = target_monitor
+        .displayed_workspace()
+        .filter(|w| w.id() != empty_ws.id())
+        .or_else(|| {
+          state
+            .workspaces()
+            .into_iter()
+            .find(|w| w.id() != empty_ws.id())
+        });
+
+      if let Some(dest) = fallback_ws {
+        let hidden_children: Vec<_> = empty_ws
+          .children()
+          .into_iter()
+          .filter(|c| state.hidden_scratchpads.contains(&c.id()))
+          .collect();
+        for child in hidden_children {
+          let _ = move_container_within_tree(
+            &child,
+            &dest.clone().into(),
+            dest.child_count(),
+            state,
+          );
+        }
+      }
+
+      deactivate_workspace(empty_ws, state)?;
     }
 
     sort_workspaces(&target_monitor, config)?;

@@ -222,7 +222,7 @@ async fn start_wm(
   )?;
   let mut keybinding_listener = KeybindingListener::new(
     &config
-      .active_keybinding_configs(&[], false)
+      .active_keybinding_configs(&[], false, false)
       .flat_map(|kb| kb.bindings)
       .collect::<Vec<_>>(),
     dispatcher,
@@ -254,6 +254,7 @@ async fn start_wm(
 
   // Native clickable `Tabbed` workspace tab bar event stream.
   let mut tab_bar_clicks = subscribe_tab_bar_clicks();
+  let mut last_passthrough_active = wm.state.is_passthrough_active;
 
   loop {
     let res = tokio::select! {
@@ -343,6 +344,13 @@ async fn start_wm(
         if wm.state.is_paused {
           Ok(())
         } else {
+          if config.value.general.game_mode.enabled
+            && !wm.state.is_game_mode_manual
+          {
+            let focused_native = wm.state.dispatcher.focused_window().ok();
+            wm.state
+              .evaluate_passthrough(focused_native.as_ref(), &config);
+          }
           wm.state.cleanup_invalid_windows().and_then(|()| {
             if wm.state.pending_sync.has_changes() {
               crate::commands::general::platform_sync(&mut wm.state, &config)
@@ -398,6 +406,14 @@ async fn start_wm(
       Some(wm_event) = wm.event_rx.recv() => {
         tracing::debug!("Received WM event: {:?}", wm_event);
 
+        // Re-evaluate Game Mode passthrough on config reload so toggling
+        // `general.game_mode` takes effect immediately.
+        if matches!(wm_event, WmEvent::UserConfigChanged { .. }) {
+          let focused_native = wm.state.dispatcher.focused_window().ok();
+          wm.state
+            .evaluate_passthrough(focused_native.as_ref(), &config);
+        }
+
         // Update keybinding and mouse listeners on config, binding mode, or
         // pause changes.
         if matches!(
@@ -411,11 +427,19 @@ async fn start_wm(
               .active_keybinding_configs(
                 &wm.state.binding_modes,
                 wm.state.is_paused,
+                wm.state.is_passthrough_active,
               )
               .flat_map(|kb| kb.bindings)
               .collect::<Vec<_>>(),
           );
+          last_passthrough_active = wm.state.is_passthrough_active;
         }
+
+        let gm = &config.value.general.game_mode;
+        let suppress_ffc =
+          wm.state.is_passthrough_active && gm.suppress_focus_follows_cursor;
+        let suppress_mouse_ctrl =
+          wm.state.is_passthrough_active && gm.suppress_mouse_controls;
 
         let mut hook_res: anyhow::Result<()> = Ok(());
         if matches!(wm_event, WmEvent::UserConfigChanged { .. }) {
@@ -427,11 +451,12 @@ async fn start_wm(
           {
             hook_res = Err(err.into());
           }
-          if wm.state.is_paused || mouse_events.is_empty() {
+          if wm.state.is_paused || suppress_ffc || mouse_events.is_empty() {
             let _ = mouse_listener.enable(false);
           }
           if let Err(err) = mouse_controls_hook.update(
             !wm.state.is_paused
+              && !suppress_mouse_ctrl
               && config.value.general.mouse_controls.enabled,
             to_hook_modifiers(config.value.general.mouse_controls.modifier),
           ) {
@@ -441,9 +466,12 @@ async fn start_wm(
           let mouse_events = enabled_mouse_events(
             config.value.general.focus_follows_cursor,
           );
-          let _ = mouse_listener.enable(!is_paused && !mouse_events.is_empty());
+          let _ = mouse_listener
+            .enable(!is_paused && !suppress_ffc && !mouse_events.is_empty());
           if let Err(err) = mouse_controls_hook.update(
-            !is_paused && config.value.general.mouse_controls.enabled,
+            !is_paused
+              && !suppress_mouse_ctrl
+              && config.value.general.mouse_controls.enabled,
             to_hook_modifiers(config.value.general.mouse_controls.modifier),
           ) {
             hook_res = Err(err.into());
@@ -464,6 +492,39 @@ async fn start_wm(
         ).map(|_| ())
       },
     };
+
+    // Synchronize keyboard and mouse hooks whenever Game Mode / per-app
+    // passthrough transitions on focus change, fullscreen detection, or
+    // `wm-toggle-game-mode`.
+    if wm.state.is_passthrough_active != last_passthrough_active {
+      last_passthrough_active = wm.state.is_passthrough_active;
+      keybinding_listener.update(
+        &config
+          .active_keybinding_configs(
+            &wm.state.binding_modes,
+            wm.state.is_paused,
+            wm.state.is_passthrough_active,
+          )
+          .flat_map(|kb| kb.bindings)
+          .collect::<Vec<_>>(),
+      );
+      let gm = &config.value.general.game_mode;
+      let suppress_ffc =
+        wm.state.is_passthrough_active && gm.suppress_focus_follows_cursor;
+      let suppress_mouse_ctrl =
+        wm.state.is_passthrough_active && gm.suppress_mouse_controls;
+      let mouse_events =
+        enabled_mouse_events(config.value.general.focus_follows_cursor);
+      let _ = mouse_listener.enable(
+        !wm.state.is_paused && !suppress_ffc && !mouse_events.is_empty(),
+      );
+      let _ = mouse_controls_hook.update(
+        !wm.state.is_paused
+          && !suppress_mouse_ctrl
+          && config.value.general.mouse_controls.enabled,
+        to_hook_modifiers(config.value.general.mouse_controls.modifier),
+      );
+    }
 
     if let Err(err) = res {
       tracing::error!("{:?}", err);

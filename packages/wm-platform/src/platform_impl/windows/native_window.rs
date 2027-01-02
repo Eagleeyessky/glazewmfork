@@ -36,24 +36,28 @@ use windows::{
       Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT,
       },
+      Shell::{
+        SHQueryUserNotificationState, QUNS_BUSY,
+        QUNS_RUNNING_D3D_FULL_SCREEN,
+      },
       WindowsAndMessaging::{
         BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos,
         EnumWindows, GetAncestor, GetClassNameW, GetDesktopWindow,
         GetForegroundWindow, GetLayeredWindowAttributes, GetShellWindow,
         GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
         GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow,
-        IsWindowVisible, IsZoomed, SendNotifyMessageW, SetForegroundWindow,
-        SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPlacement,
-        SetWindowPos, ShowWindowAsync, WindowFromPoint, GA_ROOT,
-        GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_NOTOPMOST, HWND_TOP,
-        HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
-        LWA_COLORKEY, SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
-        SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
-        SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA,
-        WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-        WPF_ASYNCWINDOWPLACEMENT, WS_DLGFRAME, WS_EX_LAYERED,
-        WS_THICKFRAME,
+        IsWindowVisible, IsZoomed, SendNotifyMessageW,
+        SetForegroundWindow, SetLayeredWindowAttributes,
+        SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
+        ShowWindowAsync, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GWL_STYLE,
+        GW_OWNER, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
+        LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY,
+        SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER,
+        SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+        SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA, WINDOWPLACEMENT,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WPF_ASYNCWINDOWPLACEMENT,
+        WS_DLGFRAME, WS_EX_LAYERED, WS_THICKFRAME,
       },
     },
   },
@@ -64,6 +68,20 @@ use crate::{
   BackdropStyle, Color, CornerStyle, Delta, Dispatcher, LengthValue,
   OpacityValue, Point, Rect, RectDelta, WindowId, WindowZOrder,
 };
+
+/// Implements [`crate::is_user_notification_fullscreen`].
+///
+/// Queries Windows `SHQueryUserNotificationState` to detect exclusive
+/// Direct3D/Vulkan fullscreen games and presentation mode.
+pub(crate) fn is_user_notification_fullscreen() -> bool {
+  // SAFETY: `SHQueryUserNotificationState` writes into a stack-allocated
+  // `QUERY_USER_NOTIFICATION_STATE` enum inside the `windows` wrapper.
+  unsafe {
+    SHQueryUserNotificationState().is_ok_and(|state| {
+      state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY
+    })
+  }
+}
 
 /// Magic number used to identify programmatic mouse inputs from our own
 /// process.
@@ -657,7 +675,8 @@ impl NativeWindow {
 
     // Only retry relative stacking (`AfterWindow`). Retrying `Normal`
     // (`HWND_NOTOPMOST`) or `TopMost` (`HWND_TOPMOST`) after 10 ms would
-    // raise the focused window right back *above* its focus border overlay.
+    // raise the focused window right back *above* its focus border
+    // overlay.
     if matches!(z_order, WindowZOrder::AfterWindow(_)) {
       let z_order_raw = z_order_hwnd.0;
       task::spawn(async move {
@@ -670,8 +689,7 @@ impl NativeWindow {
         if unsafe { IsWindow(hwnd) }.as_bool()
           && unsafe { IsWindow(target) }.as_bool()
         {
-          let _ =
-            unsafe { SetWindowPos(hwnd, target, 0, 0, 0, 0, flags) };
+          let _ = unsafe { SetWindowPos(hwnd, target, 0, 0, 0, 0, flags) };
         }
       });
     }
@@ -1029,6 +1047,44 @@ impl NativeWindow {
     }
 
     Ok(())
+  }
+
+  /// Implements [`NativeWindowWindowsExt::is_wm_layered`].
+  pub(crate) fn is_wm_layered(&self) -> bool {
+    wm_layered_windows()
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .contains(&self.handle)
+  }
+
+  /// Implements
+  /// [`NativeWindowWindowsExt::restore_transparency_and_layered`].
+  pub(crate) fn restore_transparency_and_layered(
+    &self,
+    strip_layered: bool,
+  ) -> crate::Result<()> {
+    if strip_layered && self.has_window_style_ex(WS_EX_LAYERED) {
+      let mut guard = wm_layered_windows()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      guard.remove(&self.handle);
+      drop(guard);
+
+      self.remove_window_style_ex(WS_EX_LAYERED);
+      // SAFETY: `RedrawWindow` safely ignores invalid handles and
+      // refreshes the window frame after removing `WS_EX_LAYERED`.
+      unsafe {
+        let _ = RedrawWindow(
+          self.hwnd(),
+          None,
+          None,
+          RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
+        );
+      }
+      return Ok(());
+    }
+
+    self.set_transparency(&OpacityValue::from_alpha(u8::MAX))
   }
 
   /// Implements [`NativeWindowWindowsExt::opacity`].

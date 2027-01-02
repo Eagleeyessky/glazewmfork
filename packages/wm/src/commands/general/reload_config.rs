@@ -1,11 +1,10 @@
 use anyhow::Context;
 use tracing::{info, warn};
 #[cfg(target_os = "windows")]
-use wm_common::{DisplayState, HideMethod, ParsedConfig};
 use wm_common::{
-  SubscribableEvent, TilingDirection, TilingLayout, WindowRuleEvent,
-  WmEvent,
+  DisplayState, HideMethod, ParsedConfig, SubscribableEvent,
 };
+use wm_common::{TilingDirection, TilingLayout, WindowRuleEvent, WmEvent};
 #[cfg(target_os = "windows")]
 use wm_platform::{
   BackdropStyle, CornerStyle, NativeWindowWindowsExt, OpacityValue,
@@ -81,26 +80,56 @@ pub fn reload_config(
     let new_ov = state.window_effect_overrides.get(&native_id);
     if old_ov.title_bar_visible == Some(false)
       && new_ov.and_then(|o| o.title_bar_visible) != Some(false)
-      && !config.value.window_effects.focused_window.hide_title_bar.enabled
-      && !config.value.window_effects.other_windows.hide_title_bar.enabled
+      && !config
+        .value
+        .window_effects
+        .focused_window
+        .hide_title_bar
+        .enabled
+      && !config
+        .value
+        .window_effects
+        .other_windows
+        .hide_title_bar
+        .enabled
       && state.title_bar_hidden_windows.remove(&native_id)
     {
       let _ = window.native().set_title_bar_visibility(true);
       window.set_is_title_bar_hidden(false);
-      let _ = state.emit_event_lazy(&SubscribableEvent::WindowUpdated, || {
-        Ok(WmEvent::WindowUpdated {
-          updated_window: window.to_dto()?,
-        })
-      });
+      let _ =
+        state.emit_event_lazy(&SubscribableEvent::WindowUpdated, || {
+          Ok(WmEvent::WindowUpdated {
+            updated_window: window.to_dto()?,
+          })
+        });
     }
     if old_ov.transparency.is_some()
       && new_ov.and_then(|o| o.transparency.as_ref()).is_none()
-      && !config.value.window_effects.focused_window.transparency.enabled
-      && !config.value.window_effects.other_windows.transparency.enabled
+      && !config
+        .value
+        .window_effects
+        .focused_window
+        .transparency
+        .enabled
+      && !config
+        .value
+        .window_effects
+        .other_windows
+        .transparency
+        .enabled
     {
+      let prev_layered = window.native().is_wm_layered();
       let _ = window
         .native()
         .set_transparency(&OpacityValue::from_alpha(u8::MAX));
+      if window.native().is_wm_layered() != prev_layered {
+        let _ =
+          state.emit_event_lazy(&SubscribableEvent::WindowUpdated, || {
+            Ok(WmEvent::WindowUpdated {
+              updated_window: window.to_dto()?,
+            })
+          });
+      }
     }
   }
 
@@ -169,7 +198,8 @@ pub fn reload_config(
   }
 
   // Ensure all visible/non-scratchpad windows are shown in taskbar when
-  // `show_all_in_taskbar` is enabled (never expose tucked-away scratchpads).
+  // `show_all_in_taskbar` is enabled (never expose tucked-away
+  // scratchpads).
   #[cfg(target_os = "windows")]
   if old_config.general.show_all_in_taskbar
     != config.value.general.show_all_in_taskbar
@@ -261,6 +291,9 @@ fn update_workspace_configs(
 
     workspace.set_default_layout(new_global_layout);
     workspace.set_default_master_ratio(new_global_ratio);
+    workspace.set_default_scrolling_column_width(
+      config.value.window_behavior.scrolling_column_width,
+    );
     let tb = &config.value.window_effects.tab_bar;
     workspace.set_tab_bar_metrics(tb.enabled, tb.height_px, tb.gap_px);
 
@@ -311,6 +344,9 @@ fn update_workspace_configs(
             }
             TilingLayout::Manual
             | TilingLayout::Dwindle
+            | TilingLayout::CenteredMaster
+            | TilingLayout::Grid
+            | TilingLayout::Scrolling
             | TilingLayout::Tabbed
             | TilingLayout::Monocle => {}
           }
@@ -433,14 +469,24 @@ fn update_window_effects(
     {
       let _ = native.set_title_bar_visibility(true);
       window.set_is_title_bar_hidden(false);
-      let _ = state.emit_event_lazy(&SubscribableEvent::WindowUpdated, || {
-        Ok(WmEvent::WindowUpdated {
-          updated_window: window.to_dto()?,
-        })
-      });
+      let _ =
+        state.emit_event_lazy(&SubscribableEvent::WindowUpdated, || {
+          Ok(WmEvent::WindowUpdated {
+            updated_window: window.to_dto()?,
+          })
+        });
     }
     if reset_transparency {
+      let prev_layered = native.is_wm_layered();
       let _ = native.set_transparency(&OpacityValue::from_alpha(u8::MAX));
+      if native.is_wm_layered() != prev_layered {
+        let _ =
+          state.emit_event_lazy(&SubscribableEvent::WindowUpdated, || {
+            Ok(WmEvent::WindowUpdated {
+              updated_window: window.to_dto()?,
+            })
+          });
+      }
     }
   }
 

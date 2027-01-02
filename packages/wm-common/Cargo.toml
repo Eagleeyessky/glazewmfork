@@ -9,9 +9,14 @@ path = "src/lib.rs"
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
+home = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
+serde_yaml = "0.9"
 tracing = { workspace = true }
 uuid = { workspace = true }
 
 wm-platform = { path = "../wm-platform" }
+
+[lints]
+workspace = true

@@ -164,7 +164,8 @@ fn check_is_manageable(
 
     if !is_flow_launcher {
       // Reject Windows shell/desktop/taskbar/XAML overlay classes that
-      // must never be tiled (including when discovered via focus fallback).
+      // must never be tiled (including when discovered via focus
+      // fallback).
       if is_ignored_shell_class(&native_properties.class_name) {
         return Ok(None);
       }
@@ -417,7 +418,8 @@ fn window_state_to_create(
 ///   - `TilingLayout::Dwindle`: Split the focused tiling window along its
 ///     longer axis (creating a nested split container when needed).
 ///   - `TilingLayout::MasterStack`: Keep the first pane as master and
-///     place additional windows into a perpendicular stack split at index 1.
+///     place additional windows into a perpendicular stack split at index
+///     1.
 ///
 /// Returns tuple of (parent container, insertion index).
 fn insertion_target(
@@ -482,7 +484,12 @@ pub(crate) fn layout_insertion_target(
         Ok((workspace.clone().into(), workspace.child_count()))
       }
     }
-    TilingLayout::Manual | TilingLayout::Monocle | TilingLayout::Tabbed => {
+    TilingLayout::Manual
+    | TilingLayout::CenteredMaster
+    | TilingLayout::Grid
+    | TilingLayout::Scrolling
+    | TilingLayout::Monocle
+    | TilingLayout::Tabbed => {
       let sibling = focused_container
         .filter(|c| c.is_tiling_window())
         .cloned()
@@ -518,7 +525,8 @@ fn dwindle_insertion_target(
 
   if let Ok(dir_parent) = parent.as_direction_container() {
     if dir_parent.tiling_direction() != preferred_dir {
-      if dir_parent.is_workspace() && dir_parent.tiling_children().count() == 1
+      if dir_parent.is_workspace()
+        && dir_parent.tiling_children().count() == 1
       {
         dir_parent.set_tiling_direction(preferred_dir);
         return Ok((parent, sibling.index() + 1));
@@ -573,7 +581,8 @@ mod tests {
 
   #[test]
   fn dwindle_splits_longer_axis_into_nested_split_container() {
-    // 1920x1080 workspace horizontally tiled with two tall panes (960x1080 each).
+    // 1920x1080 workspace horizontally tiled with two tall panes (960x1080
+    // each).
     let w1 = TilingWindow::mock().tiling_size(0.5).call();
     let w2 = TilingWindow::mock().tiling_size(0.5).call();
 
@@ -592,7 +601,8 @@ mod tests {
       dwindle_insertion_target(&w2.clone().into(), &GapsConfig::default())
         .unwrap();
 
-    let split = parent.as_split().expect("expected nested split container");
+    let split =
+      parent.as_split().expect("expected nested split container");
     assert_eq!(split.tiling_direction(), TilingDirection::Vertical);
     assert_eq!(idx, 1);
     assert_eq!(split.children()[0].id(), w2.id());
@@ -605,7 +615,10 @@ mod tests {
 
     let ws = Workspace::mock()
       .tiling_direction(TilingDirection::Horizontal)
-      .tiling_containers(vec![master.clone().into(), stack1.clone().into()])
+      .tiling_containers(vec![
+        master.clone().into(),
+        stack1.clone().into(),
+      ])
       .call();
     let _monitor = Monitor::mock().workspaces(vec![ws.clone()]).call();
 

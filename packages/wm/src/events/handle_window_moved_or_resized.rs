@@ -8,20 +8,21 @@ use wm_common::{
   try_warn, ActiveDrag, ActiveDragOperation, DisplayState,
   FloatingStateConfig, FullscreenStateConfig, HideMethod, WindowState,
 };
-#[cfg(target_os = "windows")]
-use wm_platform::{NativeWindowWindowsExt, OverlayStyle};
 #[cfg(target_os = "macos")]
 use wm_platform::{LengthValue, MouseButton, RectDelta};
 use wm_platform::{NativeWindow, Rect, WindowId};
+#[cfg(target_os = "windows")]
+use wm_platform::{NativeWindowWindowsExt, OverlayStyle};
 
+#[cfg(target_os = "windows")]
+use crate::commands::general::{
+  animate_drag_preview, clear_drag_preview_animation,
+  has_active_animation_track, is_matching_finished_anim_echo,
+};
 use crate::{
   commands::{
     container::{flatten_split_container, move_container_within_tree},
-    general::{
-      animate_drag_preview, cancel_window_animation,
-      clear_border_overlay_follower, clear_drag_preview_animation,
-      has_active_animation_track, is_matching_finished_anim_echo,
-    },
+    general::{cancel_window_animation, clear_border_overlay_follower},
     window::update_window_state,
   },
   events::handle_window_moved_or_resized_end,
@@ -48,9 +49,9 @@ pub fn handle_window_moved_or_resized(
   if let Some(window) = found_window {
     // Ignore OS `EVENT_OBJECT_LOCATIONCHANGE` echoes while a manual
     // modifier + mouse drag/resize owns this window, OR while GlazeWM's
-    // own DWM animation worker is stepping this window (prevents clobbering
-    // floating placements, `Spring` overshoot false-fullscreen triggers,
-    // and hundreds of wasted DWM syscalls/sec).
+    // own DWM animation worker is stepping this window (prevents
+    // clobbering floating placements, `Spring` overshoot false-fullscreen
+    // triggers, and hundreds of wasted DWM syscalls/sec).
     #[cfg(target_os = "windows")]
     if state
       .active_mouse_control
@@ -63,11 +64,12 @@ pub fn handle_window_moved_or_resized(
       return Ok(());
     }
 
-    // Ignore events for minimized windows BEFORE mutating `properties.frame`
-    // or `shadow_borders` (Windows frequently emits `LOCATIONCHANGE` to
-    // `(-32000, -32000)` before `EVENT_SYSTEM_MINIMIZESTART`, which would
-    // otherwise clobber cached bounds/shadow borders and trigger a redraw
-    // that immediately un-minimizes the window!).
+    // Ignore events for minimized windows BEFORE mutating
+    // `properties.frame` or `shadow_borders` (Windows frequently emits
+    // `LOCATIONCHANGE` to `(-32000, -32000)` before
+    // `EVENT_SYSTEM_MINIMIZESTART`, which would otherwise clobber cached
+    // bounds/shadow borders and trigger a redraw that immediately
+    // un-minimizes the window!).
     if window.active_drag().is_none()
       && try_warn!(window.native().is_minimized())
     {
@@ -85,7 +87,10 @@ pub fn handle_window_moved_or_resized(
     #[cfg(target_os = "windows")]
     if !is_interactive_start
       && !is_interactive_end
-      && is_matching_finished_anim_echo(window.native().id(), &frame_position)
+      && is_matching_finished_anim_echo(
+        window.native().id(),
+        &frame_position,
+      )
     {
       window.update_native_properties(|properties| {
         properties.frame = frame_position;
@@ -148,21 +153,33 @@ pub fn handle_window_moved_or_resized(
       // borders re-sync onto the real clamped DWM frame.
       #[cfg(target_os = "windows")]
       if window.state() == WindowState::Tiling
-        && ((config.value.window_effects.focused_window.border.use_overlay
+        && ((config
+          .value
+          .window_effects
+          .focused_window
+          .border
+          .use_overlay
           && config
             .value
             .window_effects
             .focused_window
             .border
             .track_native_frame)
-          || (config.value.window_effects.other_windows.border.use_overlay
+          || (config
+            .value
+            .window_effects
+            .other_windows
+            .border
+            .use_overlay
             && config
               .value
               .window_effects
               .other_windows
               .border
               .track_native_frame))
-        && window.to_rect().is_ok_and(|expected| expected != frame_position)
+        && window
+          .to_rect()
+          .is_ok_and(|expected| expected != frame_position)
       {
         state.pending_sync.queue_focused_effect_update();
       }
@@ -486,9 +503,15 @@ pub fn handle_window_moved_or_resized(
         }
 
         // Always re-sync frame-tracked custom overlay borders when an app
-        // self-adjusts its frame (e.g. enforcing minimum size constraints).
+        // self-adjusts its frame (e.g. enforcing minimum size
+        // constraints).
         #[cfg(target_os = "windows")]
-        if config.value.window_effects.focused_window.border.use_overlay
+        if config
+          .value
+          .window_effects
+          .focused_window
+          .border
+          .use_overlay
           || config.value.window_effects.other_windows.border.use_overlay
         {
           state.pending_sync.queue_focused_effect_update();
@@ -884,8 +907,8 @@ mod tests {
       &mut guard, id, &expected, &rogue, t0,
     ));
 
-    // If the app strictly clamps to the EXACT same rect (WM_GETMINMAXINFO),
-    // stop immediately instead of looping.
+    // If the app strictly clamps to the EXACT same rect
+    // (WM_GETMINMAXINFO), stop immediately instead of looping.
     assert!(!should_retile_drifted_window(
       &mut guard,
       id,

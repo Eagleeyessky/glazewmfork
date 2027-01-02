@@ -8,10 +8,13 @@ use wm_platform::Direction;
 use super::set_focused_descendant;
 use crate::{
   models::{Container, TilingContainer},
-  traits::{CommonGetters, TilingDirectionGetters, WindowGetters},
+  traits::{
+    CommonGetters, PositionGetters, TilingDirectionGetters, WindowGetters,
+  },
   wm_state::WmState,
 };
 
+#[allow(clippy::too_many_lines)]
 pub fn focus_in_direction(
   origin_container: &Container,
   direction: &Direction,
@@ -61,6 +64,69 @@ pub fn focus_in_direction(
             .queue_focus_change()
             .queue_cursor_jump()
             .queue_workspace_to_reorder(workspace);
+          return Ok(());
+        }
+
+        return Ok(());
+      }
+
+      // In Scrolling layout, Left/Right steps along the horizontal strip
+      // and redraws the workspace so the focused column glides into view;
+      // Up/Down or strip edges escape cleanly to adjacent monitors.
+      if let Some(workspace) = origin_container
+        .workspace()
+        .filter(crate::models::Workspace::is_scrolling)
+      {
+        if matches!(direction, Direction::Left | Direction::Right) {
+          if let Some(target) = monocle_focus_target(
+            origin_container,
+            &workspace,
+            direction,
+            false,
+          ) {
+            set_focused_descendant(&target, None);
+            state
+              .pending_sync
+              .queue_focus_change()
+              .queue_cursor_jump()
+              .queue_container_to_redraw(workspace);
+            return Ok(());
+          }
+        }
+
+        if let Some(target) =
+          workspace_focus_target(origin_container, direction, state)?
+        {
+          set_focused_descendant(&target, None);
+          state.pending_sync.queue_focus_change().queue_cursor_jump();
+          return Ok(());
+        }
+
+        return Ok(());
+      }
+
+      // In CenteredMaster or Grid layout, pick the nearest visually
+      // adjacent tiling window using 2D screen geometry rather than the
+      // preserved underlying split tree.
+      if let Some(workspace) = origin_container
+        .workspace()
+        .filter(|ws| ws.is_centered_master() || ws.is_grid())
+      {
+        if let Some(target) = geometric_tiling_focus_target(
+          origin_container,
+          &workspace,
+          direction,
+        ) {
+          set_focused_descendant(&target, None);
+          state.pending_sync.queue_focus_change().queue_cursor_jump();
+          return Ok(());
+        }
+
+        if let Some(target) =
+          workspace_focus_target(origin_container, direction, state)?
+        {
+          set_focused_descendant(&target, None);
+          state.pending_sync.queue_focus_change().queue_cursor_jump();
           return Ok(());
         }
 
@@ -140,6 +206,47 @@ pub(crate) fn monocle_focus_target(
   };
 
   tiling_windows.get(next_idx).cloned()
+}
+
+/// Finds the visually nearest tiling window in `direction` on computed 2D
+/// layouts (`CenteredMaster`, `Grid`) using exact on-screen tile centers.
+pub(crate) fn geometric_tiling_focus_target(
+  origin_container: &Container,
+  workspace: &crate::models::Workspace,
+  direction: &Direction,
+) -> Option<Container> {
+  let origin_rect = origin_container.to_rect().ok()?;
+  let origin_x =
+    f64::from(origin_rect.x()) + f64::from(origin_rect.width()) * 0.5;
+  let origin_y =
+    f64::from(origin_rect.y()) + f64::from(origin_rect.height()) * 0.5;
+
+  workspace
+    .tiling_windows_in_order()
+    .into_iter()
+    .filter(|w| w.id() != origin_container.id())
+    .filter_map(|candidate| {
+      let rect = candidate.to_rect().ok()?;
+      let cand_x = f64::from(rect.x()) + f64::from(rect.width()) * 0.5;
+      let cand_y = f64::from(rect.y()) + f64::from(rect.height()) * 0.5;
+      let delta_x = cand_x - origin_x;
+      let delta_y = cand_y - origin_y;
+
+      let (primary, secondary) = match direction {
+        Direction::Left if delta_x < -1.0 => (-delta_x, delta_y.abs()),
+        Direction::Right if delta_x > 1.0 => (delta_x, delta_y.abs()),
+        Direction::Up if delta_y < -1.0 => (-delta_y, delta_x.abs()),
+        Direction::Down if delta_y > 1.0 => (delta_y, delta_x.abs()),
+        _ => return None,
+      };
+
+      // Strongly prefer tiles aligned on the perpendicular axis while
+      // picking the nearest tile along the primary direction.
+      let score = primary + secondary * 2.5;
+      Some((score, Container::from(candidate)))
+    })
+    .min_by(|(a, _), (b, _)| a.total_cmp(b))
+    .map(|(_, c)| c)
 }
 
 fn floating_focus_target(
@@ -325,12 +432,17 @@ mod tests {
       f1.id()
     );
 
-    // Hidden scratchpad (`f2`) must be skipped when cycling floating focus.
+    // Hidden scratchpad (`f2`) must be skipped when cycling floating
+    // focus.
     let hidden = HashSet::from([f2.id()]);
     assert_eq!(
-      floating_focus_target(&f1.clone().into(), &Direction::Right, &hidden)
-        .unwrap()
-        .id(),
+      floating_focus_target(
+        &f1.clone().into(),
+        &Direction::Right,
+        &hidden
+      )
+      .unwrap()
+      .id(),
       f3.id()
     );
   }
@@ -353,9 +465,14 @@ mod tests {
 
     // Non-wrapping mode stops at boundaries so multi-monitor focus works.
     assert_eq!(
-      monocle_focus_target(&w1.clone().into(), &ws, &Direction::Right, false)
-        .unwrap()
-        .id(),
+      monocle_focus_target(
+        &w1.clone().into(),
+        &ws,
+        &Direction::Right,
+        false
+      )
+      .unwrap()
+      .id(),
       w2.id()
     );
     assert!(monocle_focus_target(
@@ -380,17 +497,28 @@ mod tests {
     )
     .is_none());
 
-    // Wrapping fallback cycles all tiling windows on single-monitor setups.
+    // Wrapping fallback cycles all tiling windows on single-monitor
+    // setups.
     assert_eq!(
-      monocle_focus_target(&w3.clone().into(), &ws, &Direction::Right, true)
-        .unwrap()
-        .id(),
+      monocle_focus_target(
+        &w3.clone().into(),
+        &ws,
+        &Direction::Right,
+        true
+      )
+      .unwrap()
+      .id(),
       w1.id()
     );
     assert_eq!(
-      monocle_focus_target(&w1.clone().into(), &ws, &Direction::Left, true)
-        .unwrap()
-        .id(),
+      monocle_focus_target(
+        &w1.clone().into(),
+        &ws,
+        &Direction::Left,
+        true
+      )
+      .unwrap()
+      .id(),
       w3.id()
     );
   }

@@ -143,6 +143,7 @@ impl PendingSync {
     self.needs_cursor_jump
   }
 
+  #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
   pub fn needs_tab_bar_update(&self) -> bool {
     self.needs_tab_bar_update
   }

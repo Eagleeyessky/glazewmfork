@@ -4,6 +4,7 @@ use wm_platform::Rect;
 
 use crate::{
   commands::{
+    general::clear_drag_preview_animation,
     monitor::{
       add_monitor, move_bounded_workspaces_to_new_monitor, remove_monitor,
       sort_monitors, update_monitor,
@@ -100,6 +101,16 @@ pub fn handle_display_settings_changed(
       }
     }
   }
+
+  // Abort any in-flight modifier+mouse drag/resize and hide drag preview
+  // overlays so stale monitor coordinates cannot outlive display hotplug
+  // or rotation.
+  #[cfg(target_os = "windows")]
+  {
+    state.active_mouse_control = None;
+  }
+  clear_drag_preview_animation();
+  state.drag_preview_overlay.hide();
 
   for window in state.windows() {
     // Clear any stale drag state across display reconfigurations so no

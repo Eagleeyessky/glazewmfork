@@ -69,7 +69,8 @@ pub(crate) fn update_mouse_control_targets(
   move_targets: impl IntoIterator<Item = WindowId>,
   resize_targets: impl IntoIterator<Item = WindowId>,
 ) {
-  let next_move: HashSet<isize> = move_targets.into_iter().map(|id| id.0).collect();
+  let next_move: HashSet<isize> =
+    move_targets.into_iter().map(|id| id.0).collect();
   let next_resize: HashSet<isize> =
     resize_targets.into_iter().map(|id| id.0).collect();
 
@@ -316,7 +317,8 @@ impl MouseControlsHook {
 
             // UIPI / elevated-window liveness check: verify the real
             // physical button state (accounting for `SM_SWAPBUTTON` on
-            // left-handed mice!) so a drag can never stick or falsely abort.
+            // left-handed mice!) so a drag can never stick or falsely
+            // abort.
             let buttons_swapped =
               unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
             let still_held = match active {
@@ -416,11 +418,9 @@ impl MouseControlsHook {
         WM_LBUTTONUP => {
           if active == BUTTON_LEFT {
             shared.active_button.store(BUTTON_NONE, Ordering::SeqCst);
-            let _ = shared
-              .event_tx
-              .send(MouseControlEvent::DragEnd {
-                position: Some(pos),
-              });
+            let _ = shared.event_tx.send(MouseControlEvent::DragEnd {
+              position: Some(pos),
+            });
             return true;
           }
           let prev = shared
@@ -431,11 +431,9 @@ impl MouseControlsHook {
         WM_RBUTTONUP => {
           if active == BUTTON_RIGHT {
             shared.active_button.store(BUTTON_NONE, Ordering::SeqCst);
-            let _ = shared
-              .event_tx
-              .send(MouseControlEvent::DragEnd {
-                position: Some(pos),
-              });
+            let _ = shared.event_tx.send(MouseControlEvent::DragEnd {
+              position: Some(pos),
+            });
             return true;
           }
           let prev = shared

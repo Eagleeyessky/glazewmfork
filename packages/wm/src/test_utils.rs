@@ -257,6 +257,7 @@ impl Workspace {
       keep_alive: false,
       layout: None,
       master_ratio: None,
+      scrolling_column_width: None,
       default_tiling_direction: None,
       gaps: None,
     };

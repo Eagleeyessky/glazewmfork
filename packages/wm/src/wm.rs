@@ -92,6 +92,7 @@ impl WindowManager {
           .active_keybinding_configs(
             &self.state.binding_modes,
             self.state.is_paused,
+            self.state.is_passthrough_active,
           )
           .find(|kb_config| {
             kb_config.bindings.contains(&keybinding_event.0)
@@ -628,22 +629,23 @@ impl WindowManager {
         Ok(window) => {
           let visible = *visibility == TitleBarVisibility::Shown;
           let native_id = window.native().id();
-          _ = window.native().set_title_bar_visibility(visible);
-          if visible {
-            state.title_bar_hidden_windows.remove(&native_id);
-          } else {
-            state.title_bar_hidden_windows.insert(native_id);
-          }
-          window.set_is_title_bar_hidden(!visible);
-          state
-            .window_effect_overrides
-            .entry(native_id)
-            .or_default()
-            .title_bar_visible = Some(visible);
-          if let Ok(dto) = window.to_dto() {
-            state.emit_event(WmEvent::WindowUpdated {
-              updated_window: dto,
-            });
+          if window.native().set_title_bar_visibility(visible).is_ok() {
+            if visible {
+              state.title_bar_hidden_windows.remove(&native_id);
+            } else {
+              state.title_bar_hidden_windows.insert(native_id);
+            }
+            window.set_is_title_bar_hidden(!visible);
+            state
+              .window_effect_overrides
+              .entry(native_id)
+              .or_default()
+              .title_bar_visible = Some(visible);
+            if let Ok(dto) = window.to_dto() {
+              state.emit_event(WmEvent::WindowUpdated {
+                updated_window: dto,
+              });
+            }
           }
           Ok(())
         }
@@ -656,6 +658,7 @@ impl WindowManager {
           #[cfg(target_os = "windows")]
           Ok(window) => {
             let native_id = window.native().id();
+            let prev_layered = window.native().is_wm_layered();
 
             if let Some(opacity) = &args.opacity {
               if window.native().set_transparency(opacity).is_ok() {
@@ -668,10 +671,7 @@ impl WindowManager {
             }
 
             if let Some(opacity_delta) = &args.opacity_delta {
-              if window
-                .native()
-                .adjust_transparency(opacity_delta)
-                .is_ok()
+              if window.native().adjust_transparency(opacity_delta).is_ok()
               {
                 if let Ok(actual_opacity) = window.native().opacity() {
                   state
@@ -680,6 +680,14 @@ impl WindowManager {
                     .or_default()
                     .transparency = Some(actual_opacity);
                 }
+              }
+            }
+
+            if window.native().is_wm_layered() != prev_layered {
+              if let Ok(dto) = window.to_dto() {
+                state.emit_event(WmEvent::WindowUpdated {
+                  updated_window: dto,
+                });
               }
             }
 
@@ -862,6 +870,12 @@ impl WindowManager {
         Ok(())
       }
       InvokeCommand::WmReloadConfig => reload_config(state, config),
+      InvokeCommand::WmToggleGameMode => {
+        state.is_game_mode_manual = !state.is_game_mode_manual;
+        let focused_native = state.dispatcher.focused_window().ok();
+        state.evaluate_passthrough(focused_native.as_ref(), config);
+        Ok(())
+      }
       InvokeCommand::WmTogglePause => toggle_pause(state, config),
     }
   }
@@ -903,20 +917,53 @@ impl WindowManager {
 }
 
 /// Joins pre-tokenized `shell-exec` arguments back into a command line,
-/// re-quoting arguments that contain whitespace so paths and quoted flags
-/// (e.g. `"C:\Program Files\App\app.exe" --title "my term"`) stay intact.
+/// re-quoting arguments that contain whitespace or quotes using Windows
+/// `CommandLineToArgvW` backslash-escaping rules so paths ending in `\`
+/// (e.g. `"C:\Program Files\"`) and quoted flags stay intact.
 pub(crate) fn join_shell_args(args: &[String]) -> String {
   args
     .iter()
-    .map(|arg| {
-      if arg.is_empty() || arg.chars().any(char::is_whitespace) {
-        format!("\"{}\"", arg.replace('"', "\\\""))
-      } else {
-        arg.clone()
-      }
-    })
+    .map(|arg| quote_windows_arg(arg))
     .collect::<Vec<_>>()
     .join(" ")
+}
+
+/// Quotes a single argument according to Windows `CommandLineToArgvW`
+/// rules, doubling backslashes that immediately precede a quote or the
+/// closing delimiter.
+fn quote_windows_arg(arg: &str) -> String {
+  if !arg.is_empty() && !arg.chars().any(|c| c.is_whitespace() || c == '"')
+  {
+    return arg.to_string();
+  }
+
+  let mut out = String::with_capacity(arg.len() + 2);
+  out.push('"');
+  let mut pending_backslashes = 0usize;
+  for ch in arg.chars() {
+    match ch {
+      '\\' => pending_backslashes += 1,
+      '"' => {
+        for _ in 0..=(pending_backslashes * 2) {
+          out.push('\\');
+        }
+        out.push('"');
+        pending_backslashes = 0;
+      }
+      _ => {
+        for _ in 0..pending_backslashes {
+          out.push('\\');
+        }
+        pending_backslashes = 0;
+        out.push(ch);
+      }
+    }
+  }
+  for _ in 0..(pending_backslashes * 2) {
+    out.push('\\');
+  }
+  out.push('"');
+  out
 }
 
 #[cfg(test)]
@@ -933,6 +980,20 @@ mod tests {
     assert_eq!(
       join_shell_args(&args),
       r#""C:\Program Files\App\app.exe" --title "my term""#
+    );
+  }
+
+  #[test]
+  fn join_shell_args_escapes_trailing_backslashes_and_embedded_quotes() {
+    let args = vec![
+      r"C:\Program Files\".to_string(),
+      r#"say "hi""#.to_string(),
+      r#"a\"b"#.to_string(),
+      String::new(),
+    ];
+    assert_eq!(
+      join_shell_args(&args),
+      r#""C:\Program Files\\" "say \"hi\"" "a\\\"b" """#
     );
   }
 }

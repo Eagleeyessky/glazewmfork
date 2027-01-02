@@ -62,13 +62,10 @@ pub fn activate_workspace(
       }
     });
 
-  let effective_gaps = workspace_config
-    .gaps
-    .as_ref()
-    .map_or_else(
-      || config.value.gaps.clone(),
-      |ov| ov.resolve(&config.value.gaps),
-    );
+  let effective_gaps = workspace_config.gaps.as_ref().map_or_else(
+    || config.value.gaps.clone(),
+    |ov| ov.resolve(&config.value.gaps),
+  );
 
   let workspace = Workspace::new(
     workspace_config.clone(),
@@ -78,6 +75,9 @@ pub fn activate_workspace(
   workspace.set_default_layout(config.value.window_behavior.layout);
   workspace
     .set_default_master_ratio(config.value.window_behavior.master_ratio);
+  workspace.set_default_scrolling_column_width(
+    config.value.window_behavior.scrolling_column_width,
+  );
   let tb = &config.value.window_effects.tab_bar;
   workspace.set_tab_bar_metrics(tb.enabled, tb.height_px, tb.gap_px);
 

@@ -1,13 +1,13 @@
 use anyhow::Context;
 use tracing::info;
 #[cfg(target_os = "windows")]
-use wm_common::{HideMethod, WindowState};
+use wm_common::WindowState;
 use wm_common::{
-  DisplayState, SubscribableEvent, WindowRuleEvent, WmEvent,
+  DisplayState, HideMethod, SubscribableEvent, WindowRuleEvent, WmEvent,
 };
+use wm_platform::NativeWindow;
 #[cfg(target_os = "windows")]
 use wm_platform::{MouseButton, NativeWindowWindowsExt};
-use wm_platform::NativeWindow;
 
 #[cfg(target_os = "windows")]
 use crate::commands::{
@@ -34,6 +34,10 @@ pub fn handle_window_focused(
   let found_window = state.window_from_native(native_window);
   let focused_container =
     state.focused_container().context("No focused container.")?;
+
+  // Re-evaluate automatic Game Mode / per-app keybinding passthrough on
+  // every focus change (including ignored games, RDP, and VM windows).
+  state.evaluate_passthrough(Some(native_window), config);
 
   // Update the focus sync state. If the OS focused window is not same as
   // the WM's focused container, then the focus is not synced.
@@ -94,18 +98,20 @@ pub fn handle_window_focused(
       tracing::info!(
         "Clearing stale active drag after focus change: {dragged}"
       );
-      let was_from_floating = dragged
-        .active_drag()
-        .is_some_and(|d| d.is_from_floating);
+      let was_from_floating =
+        dragged.active_drag().is_some_and(|d| d.is_from_floating);
       dragged.set_active_drag(None);
       clear_drag_preview_animation();
       state.drag_preview_overlay.hide();
       if !was_from_floating
         && matches!(dragged.state(), WindowState::Floating(_))
       {
-        if let Err(err) =
-          update_window_state(dragged.clone(), WindowState::Tiling, state, config)
-        {
+        if let Err(err) = update_window_state(
+          dragged.clone(),
+          WindowState::Tiling,
+          state,
+          config,
+        ) {
           tracing::warn!("Failed to re-tile stale dragged window: {err}");
           state.pending_sync.queue_container_to_redraw(dragged);
         }
@@ -189,6 +195,11 @@ pub fn handle_window_focused(
 
     let updated_workspace = window.workspace().context("No workspace")?;
     state.is_focus_synced = true;
+    if window.is_tiling_window() && updated_workspace.is_scrolling() {
+      state
+        .pending_sync
+        .queue_container_to_redraw(updated_workspace.clone());
+    }
     state
       .pending_sync
       .queue_workspace_to_reorder(updated_workspace);

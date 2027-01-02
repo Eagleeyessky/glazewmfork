@@ -42,6 +42,7 @@ impl MouseControlModifiers {
 /// Returns `true` iff the pressed modifier bitmask matches `required`
 /// **exactly** (rejecting extra modifiers such as `AltGr` = `Ctrl+Alt`
 /// when only `Alt` is required).
+#[cfg(any(target_os = "windows", test))]
 #[must_use]
 pub(crate) const fn modifiers_match_exact(
   required: u8,
@@ -84,9 +85,9 @@ pub enum MouseControlEvent {
 
   /// Intercepted drag or resize button was released or cancelled.
   ///
-  /// Carries the exact release cursor position when triggered by an actual
-  /// button-up event so fast releases do not lose the final throttled
-  /// cursor delta.
+  /// Carries the exact release cursor position when triggered by an
+  /// actual button-up event so fast releases do not lose the final
+  /// throttled cursor delta.
   DragEnd { position: Option<Point> },
 }
 
@@ -203,11 +204,15 @@ mod tests {
   #[test]
   fn physical_mouse_vk_respects_left_handed_button_swap() {
     // Standard right-handed mouse (`SM_SWAPBUTTON == 0`).
-    assert_eq!(physical_mouse_vk(false, false), 0x01); // logical left -> VK_LBUTTON
-    assert_eq!(physical_mouse_vk(true, false), 0x02); // logical right -> VK_RBUTTON
+    assert_eq!(physical_mouse_vk(false, false), 0x01); // logical left ->
+                                                       // VK_LBUTTON
+    assert_eq!(physical_mouse_vk(true, false), 0x02); // logical right ->
+                                                      // VK_RBUTTON
 
     // Left-handed swapped mouse (`SM_SWAPBUTTON != 0`).
-    assert_eq!(physical_mouse_vk(false, true), 0x02); // logical left -> VK_RBUTTON
-    assert_eq!(physical_mouse_vk(true, true), 0x01); // logical right -> VK_LBUTTON
+    assert_eq!(physical_mouse_vk(false, true), 0x02); // logical left ->
+                                                      // VK_RBUTTON
+    assert_eq!(physical_mouse_vk(true, true), 0x01); // logical right ->
+                                                     // VK_LBUTTON
   }
 }

@@ -7,6 +7,10 @@ pub fn resize_tiling_container(
   container_to_resize: &TilingContainer,
   target_size: f32,
 ) {
+  if !target_size.is_finite() {
+    return;
+  }
+
   let tiling_siblings =
     container_to_resize.tiling_siblings().collect::<Vec<_>>();
 
@@ -80,6 +84,23 @@ mod tests {
 
     assert!(w1.tiling_size().is_finite());
     assert!(w2.tiling_size().is_finite());
+    assert!((w1.tiling_size() - 0.5).abs() < 1e-5);
+    assert!((w2.tiling_size() - 0.5).abs() < 1e-5);
+  }
+
+  #[test]
+  fn resize_ignores_non_finite_target_size() {
+    let w1 = TilingWindow::mock().call();
+    let w2 = TilingWindow::mock().call();
+    let ws = Workspace::mock()
+      .tiling_containers(vec![w1.clone().into(), w2.clone().into()])
+      .call();
+    let _monitor = Monitor::mock().workspaces(vec![ws]).call();
+
+    resize_tiling_container(&w1.clone().into(), f32::NAN);
+    resize_tiling_container(&w1.clone().into(), f32::INFINITY);
+    resize_tiling_container(&w1.clone().into(), f32::NEG_INFINITY);
+
     assert!((w1.tiling_size() - 0.5).abs() < 1e-5);
     assert!((w2.tiling_size() - 0.5).abs() < 1e-5);
   }

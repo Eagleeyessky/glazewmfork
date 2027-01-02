@@ -9,6 +9,7 @@ use crate::{ActiveDrag, DisplayState, WindowState};
 /// Used for IPC and debug logging.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(clippy::struct_excessive_bools)]
 pub struct WindowDto {
   pub id: Uuid,
   pub parent_id: Option<Uuid>,
@@ -33,4 +34,6 @@ pub struct WindowDto {
   pub is_sticky: bool,
   #[serde(default)]
   pub is_title_bar_hidden: bool,
+  #[serde(default)]
+  pub is_wm_layered: bool,
 }

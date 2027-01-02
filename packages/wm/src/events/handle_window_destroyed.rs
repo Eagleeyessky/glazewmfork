@@ -7,7 +7,7 @@ use crate::{
     container::move_container_within_tree, window::unmanage_window,
     workspace::deactivate_workspace,
   },
-  traits::{CommonGetters, WindowGetters},
+  traits::CommonGetters,
   wm_state::WmState,
 };
 
@@ -16,9 +16,8 @@ pub fn handle_window_destroyed(
   state: &mut WmState,
 ) -> anyhow::Result<()> {
   let found_window = state
-    .windows()
-    .into_iter()
-    .find(|window| window.native().id() == native_window_id);
+    .root_container
+    .find_window_by_native_id(native_window_id);
 
   // Unmanage the window if it's currently managed.
   if let Some(window) = found_window {
@@ -29,7 +28,8 @@ pub fn handle_window_destroyed(
 
     // Destroy parent workspace if window was killed while its workspace
     // was not displayed (e.g. via task manager). Relocate any hidden
-    // scratchpads first so they are never orphaned in a detached workspace.
+    // scratchpads first so they are never orphaned in a detached
+    // workspace.
     if !workspace.config().keep_alive
       && !workspace.is_displayed()
       && !workspace

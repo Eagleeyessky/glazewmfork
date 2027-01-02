@@ -19,8 +19,8 @@ use wm_platform::{
   BackdropStyle, CornerStyle, NativeWindowWindowsExt, OpacityValue,
 };
 use wm_platform::{
-  Direction, Dispatcher, Display, NativeWindow, OverlayWindow, Point, Rect,
-  WindowId,
+  Direction, Dispatcher, Display, NativeWindow, OverlayWindow, Point,
+  Rect, WindowId,
 };
 
 use crate::{
@@ -89,6 +89,10 @@ pub struct WindowEffectOverrides {
 }
 
 #[allow(clippy::struct_excessive_bools)]
+#[cfg_attr(
+  not(target_os = "windows"),
+  allow(clippy::zero_sized_map_values)
+)]
 pub struct WmState {
   /// Root node of the container tree. Monitors are the children of the
   /// root node, followed by workspaces, then split containers/windows.
@@ -102,9 +106,9 @@ pub struct WmState {
   /// Win11, configurable width/radius/offset/gradient).
   pub border_overlay: OverlayWindow,
 
-  /// Pooled click-through layered overlays (with per-overlay epoch tokens)
-  /// for non-focused window borders when `other_windows.border.use_overlay`
-  /// is enabled.
+  /// Pooled click-through layered overlays (with per-overlay epoch
+  /// tokens) for non-focused window borders when
+  /// `other_windows.border.use_overlay` is enabled.
   pub unfocused_border_overlays:
     HashMap<WindowId, (OverlayWindow, Arc<std::sync::atomic::AtomicU64>)>,
 
@@ -126,7 +130,8 @@ pub struct WmState {
   /// into their tile without fighting `WM_GETMINMAXINFO` minimum sizes.
   pub retile_drift_guard: HashMap<WindowId, (Rect, Rect, Instant, u8)>,
 
-  /// Named dropdown scratchpad bindings (`scratchpad_name -> container_id`).
+  /// Named dropdown scratchpad bindings (`scratchpad_name ->
+  /// container_id`).
   pub scratchpads: HashMap<String, Uuid>,
 
   /// Container IDs of scratchpad windows that are currently hidden.
@@ -190,6 +195,15 @@ pub struct WmState {
   /// Whether the WM is paused.
   pub is_paused: bool,
 
+  /// Whether manual Game Mode / keybinding passthrough has been toggled
+  /// on via `wm-toggle-game-mode`.
+  pub is_game_mode_manual: bool,
+
+  /// Whether Game Mode / per-app keybinding passthrough is currently
+  /// active (either manually toggled or auto-engaged by a fullscreen game
+  /// / allowlisted passthrough process).
+  pub is_passthrough_active: bool,
+
   /// Whether the OS focused window is the same as the WM focused window.
   pub is_focus_synced: bool,
 
@@ -213,6 +227,10 @@ pub struct WmState {
 }
 
 impl WmState {
+  #[cfg_attr(
+    not(target_os = "windows"),
+    allow(clippy::zero_sized_map_values)
+  )]
   pub fn new(
     dispatcher: Dispatcher,
     event_tx: mpsc::UnboundedSender<WmEvent>,
@@ -221,7 +239,8 @@ impl WmState {
     let border_overlay = OverlayWindow::new(false, dispatcher.clone());
     // Non-topmost so `OverlayZOrder::Below(dragged_window)` places the
     // drop-zone preview cleanly underneath the window being dragged.
-    let drag_preview_overlay = OverlayWindow::new(false, dispatcher.clone());
+    let drag_preview_overlay =
+      OverlayWindow::new(false, dispatcher.clone());
 
     Self {
       root_container: RootContainer::new(),
@@ -249,6 +268,8 @@ impl WmState {
       binding_modes: Vec::new(),
       ignored_windows: Vec::new(),
       is_paused: false,
+      is_game_mode_manual: false,
+      is_passthrough_active: false,
       is_focus_synced: false,
       is_managing_window: false,
       has_initialized: false,
@@ -322,8 +343,9 @@ impl WmState {
 
     for workspace in self.workspaces() {
       workspace.set_default_layout(config.value.window_behavior.layout);
-      workspace
-        .set_default_master_ratio(config.value.window_behavior.master_ratio);
+      workspace.set_default_master_ratio(
+        config.value.window_behavior.master_ratio,
+      );
       let layout =
         workspace.effective_layout(config.value.window_behavior.layout);
 
@@ -770,7 +792,8 @@ impl WmState {
   /// Lazily constructs and emits a `WmEvent` ONLY if the WM is
   /// initialized, unpaused, AND at least one IPC subscriber is listening
   /// for `event_type` — skipping recursive `to_dto()` tree serialization
-  /// on unsubscribed hot paths (e.g. `WindowTitleChanged`, `FocusChanged`).
+  /// on unsubscribed hot paths (e.g. `WindowTitleChanged`,
+  /// `FocusChanged`).
   pub fn emit_event_lazy<F>(
     &self,
     event_type: &SubscribableEvent,
@@ -809,6 +832,70 @@ impl WmState {
         warn!("Failed to send event: {}", err);
       }
     }
+  }
+
+  /// Evaluates whether Game Mode / per-app keybinding passthrough should
+  /// be active for the currently focused native window, updating
+  /// `self.is_passthrough_active` and hiding/restoring overlays on
+  /// transitions.
+  ///
+  /// Returns `true` if `is_passthrough_active` changed state.
+  pub fn evaluate_passthrough(
+    &mut self,
+    focused_native: Option<&NativeWindow>,
+    config: &UserConfig,
+  ) -> bool {
+    let gm = &config.value.general.game_mode;
+    let next_active = if self.is_game_mode_manual {
+      true
+    } else if !gm.enabled {
+      false
+    } else {
+      let process_matched = focused_native
+        .and_then(|w| w.process_name().ok())
+        .is_some_and(|name| gm.matches_process(&name));
+
+      let fullscreen_matched = gm.auto_pause_on_fullscreen
+        && (wm_platform::is_user_notification_fullscreen()
+          || focused_native
+            .and_then(|w| self.window_from_native(w))
+            .is_some_and(|w| {
+              matches!(w.state(), wm_common::WindowState::Fullscreen(_))
+            }));
+
+      process_matched || fullscreen_matched
+    };
+
+    if next_active == self.is_passthrough_active {
+      return false;
+    }
+
+    self.is_passthrough_active = next_active;
+    tracing::info!(
+      "Game Mode / input passthrough {}.",
+      if next_active { "engaged" } else { "disengaged" }
+    );
+
+    if next_active && gm.suppress_overlays {
+      crate::commands::general::clear_border_overlay_follower();
+      crate::commands::general::clear_drag_preview_animation();
+      self.border_overlay.hide();
+      self.drag_preview_overlay.hide();
+      for (overlay, epoch) in self.unfocused_border_overlays.values() {
+        epoch.fetch_add(1, Ordering::AcqRel);
+        overlay.hide();
+      }
+      for tab_bar in self.tab_bar_overlays.values() {
+        tab_bar.hide();
+      }
+    } else if !next_active {
+      self
+        .pending_sync
+        .queue_focused_effect_update()
+        .queue_tab_bar_update();
+    }
+
+    true
   }
 
   /// Starts graceful shutdown via an MSPC channel.
@@ -960,9 +1047,8 @@ impl WmState {
           );
         }
       }
-      let _ = crate::commands::workspace::deactivate_workspace(
-        workspace, self,
-      );
+      let _ =
+        crate::commands::workspace::deactivate_workspace(workspace, self);
     }
 
     // Prune ignored windows that are no longer valid.
@@ -1027,7 +1113,8 @@ impl Drop for WmState {
         let _ = native.set_corner_style(&CornerStyle::Default);
         let _ = native.set_backdrop_style(&BackdropStyle::Auto);
         let _ = native.set_transitions_disabled(false);
-        let _ = native.set_transparency(&OpacityValue::from_alpha(u8::MAX));
+        let _ =
+          native.set_transparency(&OpacityValue::from_alpha(u8::MAX));
       }
     }
   }

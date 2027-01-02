@@ -1,6 +1,8 @@
 use anyhow::Context;
 use tracing::info;
-use wm_common::{SubscribableEvent, TilingDirection, TilingLayout, WmEvent};
+use wm_common::{
+  SubscribableEvent, TilingDirection, TilingLayout, WmEvent,
+};
 
 use crate::{
   commands::container::{
@@ -50,12 +52,16 @@ pub fn set_workspace_layout(
       balance_sizes(&workspace.clone().into(), state)?;
     }
     TilingLayout::MasterStack => {
-      workspace.set_tiling_direction(workspace.preferred_master_direction());
+      workspace
+        .set_tiling_direction(workspace.preferred_master_direction());
       reorganize_as_master_stack(workspace, config)?;
       enforce_master_ratio(workspace, config);
     }
     TilingLayout::Manual
     | TilingLayout::Dwindle
+    | TilingLayout::CenteredMaster
+    | TilingLayout::Grid
+    | TilingLayout::Scrolling
     | TilingLayout::Tabbed
     | TilingLayout::Monocle => {}
   }
@@ -145,8 +151,8 @@ pub fn toggle_tabbed(
   }
 }
 
-/// Adjusts the workspace's `master_ratio` by `delta` (clamped to
-/// `0.1..=0.9`) and redraws immediately if a master/stack split is active.
+/// Adjusts the workspace's `master_ratio` (or `scrolling_column_width` in
+/// `Scrolling` layout) by `delta` and redraws immediately.
 pub fn adjust_master_ratio(
   workspace: &Workspace,
   delta: f32,
@@ -157,11 +163,21 @@ pub fn adjust_master_ratio(
     return Ok(());
   }
 
-  let current =
-    workspace.effective_master_ratio(config.value.window_behavior.master_ratio);
-  let next = (current + delta).clamp(0.1, 0.9);
-  workspace.set_active_master_ratio(next);
-  enforce_master_ratio(workspace, config);
+  let layout =
+    workspace.effective_layout(config.value.window_behavior.layout);
+  if layout == TilingLayout::Scrolling {
+    let current = workspace.effective_scrolling_column_width(
+      config.value.window_behavior.scrolling_column_width,
+    );
+    let next = (current + delta).clamp(0.2, 1.0);
+    workspace.set_active_scrolling_column_width(next);
+  } else {
+    let current = workspace
+      .effective_master_ratio(config.value.window_behavior.master_ratio);
+    let next = (current + delta).clamp(0.1, 0.9);
+    workspace.set_active_master_ratio(next);
+    enforce_master_ratio(workspace, config);
+  }
 
   state
     .pending_sync
@@ -182,9 +198,8 @@ pub(crate) fn flatten_all_splits_in_workspace(
   workspace: &Workspace,
 ) -> anyhow::Result<()> {
   loop {
-    let split = workspace
-      .descendants()
-      .find_map(|c| c.as_split().cloned());
+    let split =
+      workspace.descendants().find_map(|c| c.as_split().cloned());
     match split {
       Some(split) => flatten_split_container(split)?,
       None => return Ok(()),
@@ -255,9 +270,9 @@ pub(crate) fn repair_master_stack_after_removal(
   workspace.set_tiling_direction(workspace.preferred_master_direction());
 
   // When the master pane was removed from a 4+ window `MasterStack`
-  // workspace, `flatten_child_split_containers` collapses the perpendicular
-  // stack split into 3+ flat siblings on the workspace. Rebuild a clean
-  // `[new_master, stack_split]` tree.
+  // workspace, `flatten_child_split_containers` collapses the
+  // perpendicular stack split into 3+ flat siblings on the workspace.
+  // Rebuild a clean `[new_master, stack_split]` tree.
   if workspace.tiling_children().count() > 2 {
     reorganize_as_master_stack_with_gaps(
       workspace,
@@ -343,10 +358,10 @@ mod tests {
   }
 
   #[test]
-  fn layout_cycle_visits_all_six_layouts_and_wraps() {
+  fn layout_cycle_visits_all_nine_layouts_and_wraps() {
     let mut cur = TilingLayout::Manual;
     let mut seen = vec![cur];
-    for _ in 0..6 {
+    for _ in 0..9 {
       cur = cur.next();
       seen.push(cur);
     }
@@ -356,7 +371,10 @@ mod tests {
         TilingLayout::Manual,
         TilingLayout::Dwindle,
         TilingLayout::MasterStack,
+        TilingLayout::CenteredMaster,
         TilingLayout::Columns,
+        TilingLayout::Grid,
+        TilingLayout::Scrolling,
         TilingLayout::Tabbed,
         TilingLayout::Monocle,
         TilingLayout::Manual,
@@ -365,8 +383,8 @@ mod tests {
   }
 
   #[test]
-  fn repair_master_stack_rebuilds_stack_split_after_master_removal_on_4_windows()
-  {
+  fn repair_master_stack_rebuilds_stack_split_after_master_removal_on_4_windows(
+  ) {
     let w1 = TilingWindow::mock().call();
     let w2 = TilingWindow::mock().call();
     let w3 = TilingWindow::mock().call();
@@ -392,7 +410,8 @@ mod tests {
     repair_master_stack_after_removal(&ws).unwrap();
 
     // Workspace axis restored to Horizontal (landscape monitor), 2 direct
-    // tiling children: `[w1 (master 0.6), Split(Vertical, [w2, w3]) (0.4)]`.
+    // tiling children: `[w1 (master 0.6), Split(Vertical, [w2, w3])
+    // (0.4)]`.
     assert_eq!(ws.tiling_direction(), TilingDirection::Horizontal);
     let children: Vec<_> = ws.tiling_children().collect();
     assert_eq!(children.len(), 2);
@@ -445,8 +464,8 @@ mod tests {
   }
 
   #[test]
-  fn repair_master_stack_flips_stack_split_perpendicular_on_portrait_rotation()
-  {
+  fn repair_master_stack_flips_stack_split_perpendicular_on_portrait_rotation(
+  ) {
     let master = TilingWindow::mock().call();
     let stack1 = TilingWindow::mock().call();
     let stack2 = TilingWindow::mock().call();
@@ -458,8 +477,9 @@ mod tests {
       .tiling_direction(TilingDirection::Horizontal)
       .tiling_containers(vec![master.into(), stack_split.clone().into()])
       .call();
-    // Portrait monitor (1080x1920): preferred master direction is Vertical,
-    // so the stack split MUST flip to Horizontal (perpendicular)!
+    // Portrait monitor (1080x1920): preferred master direction is
+    // Vertical, so the stack split MUST flip to Horizontal
+    // (perpendicular)!
     let _portrait = Monitor::mock()
       .bounds(Rect::from_xy(0, 0, 1080, 1920))
       .working_area(Rect::from_xy(0, 0, 1080, 1920))
@@ -471,7 +491,10 @@ mod tests {
 
     repair_master_stack_after_removal(&ws).unwrap();
     assert_eq!(ws.tiling_direction(), TilingDirection::Vertical);
-    assert_eq!(stack_split.tiling_direction(), TilingDirection::Horizontal);
+    assert_eq!(
+      stack_split.tiling_direction(),
+      TilingDirection::Horizontal
+    );
     assert!((stack_split.tiling_size() - 0.45).abs() < 1e-5);
   }
 

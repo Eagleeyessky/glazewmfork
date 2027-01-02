@@ -30,13 +30,7 @@ impl NativeWindow {
     }
     #[cfg(target_os = "macos")]
     {
-      #[allow(invalid_value)]
-      platform_impl::NativeWindow::new(
-        WindowId(0),
-        unsafe { std::mem::zeroed() },
-        unsafe { std::mem::zeroed() },
-      )
-      .into()
+      platform_impl::NativeWindow::mock().into()
     }
   }
 }
@@ -51,8 +45,7 @@ impl Display {
       #[cfg(target_os = "windows")]
       inner: platform_impl::Display::new(0),
       #[cfg(target_os = "macos")]
-      #[allow(invalid_value)]
-      inner: unsafe { std::mem::zeroed() },
+      inner: platform_impl::Display::mock(),
     }
   }
 }

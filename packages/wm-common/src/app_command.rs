@@ -64,6 +64,27 @@ pub enum AppCommand {
     #[clap(long = "id")]
     subscription_id: Uuid,
   },
+
+  /// Parses and semantically validates a `config.yaml` file (including
+  /// `include_rules` packs) without requiring a running WM instance.
+  ValidateConfig {
+    /// Custom path to user config file.
+    #[clap(short = 'c', long = "config", value_hint = clap::ValueHint::FilePath)]
+    config_path: Option<PathBuf>,
+  },
+
+  /// Diagnoses config validity, IPC connectivity, elevation/UIPI status,
+  /// and active feature configuration.
+  Doctor {
+    /// Custom path to user config file.
+    #[clap(short = 'c', long = "config", value_hint = clap::ValueHint::FilePath)]
+    config_path: Option<PathBuf>,
+  },
+
+  /// Inspects the currently focused window via IPC and prints
+  /// ready-to-paste `window_rules` and `game_mode.passthrough_processes`
+  /// YAML snippets.
+  InspectWindow,
 }
 
 impl AppCommand {
@@ -310,12 +331,14 @@ pub enum InvokeCommand {
   WmExit,
   WmRedraw,
   WmReloadConfig,
+  /// Toggles manual Game Mode / keybinding passthrough on or off.
+  WmToggleGameMode,
   WmTogglePause,
 }
 
-/// Splits a `GlazeWM` command string into shell-like tokens while preserving
-/// quoted substrings (`"..."` / `'...'`) and Windows paths (`C:\Program
-/// Files\...`).
+/// Splits a `GlazeWM` command string into shell-like tokens while
+/// preserving quoted substrings (`"..."` / `'...'`) and Windows paths
+/// (`C:\Program Files\...`).
 #[must_use]
 pub fn split_command_args(input: &str) -> Vec<String> {
   let mut tokens = Vec::new();
@@ -376,8 +399,8 @@ impl<'de> Deserialize<'de> for InvokeCommand {
     // config, we therefore have to prepend an additional empty argument.
     let unparsed = String::deserialize(deserializer)?;
     let parsed_tokens = split_command_args(&unparsed);
-    let unparsed_split = iter::once("")
-      .chain(parsed_tokens.iter().map(String::as_str));
+    let unparsed_split =
+      iter::once("").chain(parsed_tokens.iter().map(String::as_str));
 
     InvokeCommand::try_parse_from(unparsed_split).map_err(|err| {
       // Format the error message and remove the "error: " prefix.
@@ -556,11 +579,15 @@ mod tests {
       vec!["toggle-scratchpad", "--name", "my term"]
     );
     assert_eq!(
-      split_command_args(r#"shell-exec "C:\Program Files\App\app.exe" --flag"#),
+      split_command_args(
+        r#"shell-exec "C:\Program Files\App\app.exe" --flag"#
+      ),
       vec!["shell-exec", r"C:\Program Files\App\app.exe", "--flag"]
     );
     assert_eq!(
-      split_command_args("update-workspace-config --display-name '1: Dev'"),
+      split_command_args(
+        "update-workspace-config --display-name '1: Dev'"
+      ),
       vec!["update-workspace-config", "--display-name", "1: Dev"]
     );
   }

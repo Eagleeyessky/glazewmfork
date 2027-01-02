@@ -13,14 +13,15 @@ use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
   net::{TcpListener, TcpStream},
-  sync::{broadcast, mpsc, oneshot},
+  sync::{broadcast, mpsc, oneshot, Semaphore},
   task,
 };
 use tokio_tungstenite::{
-  accept_hdr_async,
+  accept_hdr_async_with_config,
   tungstenite::{
     handshake::server::{ErrorResponse, Request, Response},
     http::StatusCode,
+    protocol::WebSocketConfig,
     Message,
   },
 };
@@ -49,6 +50,19 @@ const CLIENT_REPLY_QUEUE_CAPACITY: usize = 128;
 /// Bounded outgoing subscription event queue per WebSocket connection so a
 /// stalled or suspended client/widget cannot grow WM memory unboundedly.
 const CLIENT_EVENT_QUEUE_CAPACITY: usize = 256;
+
+/// Bounded inbound command/query queue feeding the WM event loop so a
+/// misbehaving local client cannot grow WM memory unboundedly.
+const INBOUND_MESSAGE_QUEUE_CAPACITY: usize = 256;
+
+/// Maximum concurrent local WebSocket IPC connections accepted by the WM.
+const MAX_IPC_CONNECTIONS: usize = 64;
+
+/// Maximum WebSocket message payload accepted over IPC (1 MiB).
+const MAX_IPC_MESSAGE_BYTES: usize = 1024 * 1024;
+
+/// Maximum single WebSocket frame size accepted over IPC (256 KiB).
+const MAX_IPC_FRAME_BYTES: usize = 256 * 1024;
 
 /// Per-connection outbound channels separating high-priority command/query
 /// replies from bounded subscription event streams.
@@ -121,11 +135,8 @@ impl Drop for SubscriptionGuard {
 
 pub struct IpcServer {
   abort_handle: task::AbortHandle,
-  pub message_rx: mpsc::UnboundedReceiver<(
-    String,
-    ClientChannels,
-    broadcast::Sender<()>,
-  )>,
+  pub message_rx:
+    mpsc::Receiver<(String, ClientChannels, broadcast::Sender<()>)>,
   _event_rx: broadcast::Receiver<(SubscribableEvent, WmEvent)>,
   event_tx: broadcast::Sender<(SubscribableEvent, WmEvent)>,
   unsubscribe_map: UnsubscribeMap,
@@ -134,10 +145,12 @@ pub struct IpcServer {
 
 impl IpcServer {
   pub async fn start() -> anyhow::Result<Self> {
-    let (message_tx, message_rx) = mpsc::unbounded_channel();
+    let (message_tx, message_rx) =
+      mpsc::channel(INBOUND_MESSAGE_QUEUE_CAPACITY);
     let (event_tx, _event_rx) = broadcast::channel(256);
     let unsubscribe_map = Arc::new(Mutex::new(HashMap::new()));
     let subscribed_event_mask = Arc::new(AtomicU32::new(0));
+    let conn_permits = Arc::new(Semaphore::new(MAX_IPC_CONNECTIONS));
 
     let server_addr = format!("127.0.0.1:{DEFAULT_IPC_PORT}");
     let server = TcpListener::bind(server_addr.clone()).await?;
@@ -147,9 +160,19 @@ impl IpcServer {
       loop {
         match server.accept().await {
           Ok((stream, addr)) => {
+            let Ok(permit) = Arc::clone(&conn_permits).try_acquire_owned()
+            else {
+              warn!(
+                "Rejecting IPC connection from {}: max concurrent connections ({}) reached.",
+                addr, MAX_IPC_CONNECTIONS
+              );
+              drop(stream);
+              continue;
+            };
             let message_tx = message_tx.clone();
 
             task::spawn(async move {
+              let _permit = permit;
               if let Err(err) =
                 Self::handle_connection(stream, addr, message_tx).await
               {
@@ -189,7 +212,7 @@ impl IpcServer {
   async fn handle_connection(
     stream: TcpStream,
     addr: SocketAddr,
-    message_tx: mpsc::UnboundedSender<(
+    message_tx: mpsc::Sender<(
       String,
       ClientChannels,
       broadcast::Sender<()>,
@@ -197,8 +220,12 @@ impl IpcServer {
   ) -> anyhow::Result<()> {
     info!("Incoming IPC connection from: {}.", addr);
 
+    let ws_config = WebSocketConfig::default()
+      .max_message_size(Some(MAX_IPC_MESSAGE_BYTES))
+      .max_frame_size(Some(MAX_IPC_FRAME_BYTES));
+
     #[allow(clippy::result_large_err)]
-    let ws_stream = accept_hdr_async(
+    let ws_stream = accept_hdr_async_with_config(
       stream,
       |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
         let origin = req
@@ -220,6 +247,7 @@ impl IpcServer {
           Err(err)
         }
       },
+      Some(ws_config),
     )
     .await
     .context("Error during websocket handshake.")?;
@@ -246,11 +274,13 @@ impl IpcServer {
             match message {
               Some(Ok(message)) => {
                 if message.is_text() || message.is_binary() {
-                  message_tx.send((
-                    message.to_text()?.to_string(),
-                    channels.clone(),
-                    disconnection_tx.clone(),
-                  ))?;
+                  message_tx
+                    .send((
+                      message.to_text()?.to_string(),
+                      channels.clone(),
+                      disconnection_tx.clone(),
+                    ))
+                    .await?;
                 }
               }
               Some(Err(err)) => bail!("WebSocket error: {}", err),
@@ -381,7 +411,8 @@ impl IpcServer {
             if seen.contains(name) {
               continue;
             }
-            let is_hidden = wm.state.hidden_scratchpads.contains(&window_id);
+            let is_hidden =
+              wm.state.hidden_scratchpads.contains(&window_id);
             let workspace_name = wm
               .state
               .container_by_id(window_id)
@@ -560,7 +591,10 @@ impl IpcServer {
 
         ClientResponseData::EventUnsubscribe
       }
-      AppCommand::Start { .. } => bail!("Unsupported IPC command."),
+      AppCommand::Start { .. }
+      | AppCommand::ValidateConfig { .. }
+      | AppCommand::Doctor { .. }
+      | AppCommand::InspectWindow => bail!("Unsupported IPC command."),
     };
 
     Ok(response_data)
@@ -699,7 +733,8 @@ pub(crate) fn is_allowed_ipc_origin(origin: Option<&str>) -> bool {
     return false;
   };
 
-  // Strip optional path/query if present (browsers omit them, guard anyway).
+  // Strip optional path/query if present (browsers omit them, guard
+  // anyway).
   let host_port = authority.split('/').next().unwrap_or("");
   if host_port.starts_with("[::1]") {
     return host_port == "[::1]"
@@ -743,8 +778,8 @@ mod tests {
   }
 
   #[test]
-  fn subscribable_event_bits_are_unique_powers_of_two_and_all_is_full_mask()
-  {
+  fn subscribable_event_bits_are_unique_powers_of_two_and_all_is_full_mask(
+  ) {
     use wm_common::SubscribableEvent;
 
     use super::subscribable_event_bit;

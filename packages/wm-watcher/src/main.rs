@@ -14,7 +14,6 @@ use wm_common::{
 use wm_ipc_client::IpcClient;
 use wm_platform::{
   BackdropStyle, CornerStyle, NativeWindow, NativeWindowWindowsExt,
-  OpacityValue,
 };
 
 #[tokio::main]
@@ -40,10 +39,9 @@ async fn main() -> anyhow::Result<()> {
     match connected {
       Some(c) => c,
       None => {
-        return Err(
-          last_err
-            .unwrap_or_else(|| anyhow::anyhow!("Failed to connect to IPC.")),
-        );
+        return Err(last_err.unwrap_or_else(|| {
+          anyhow::anyhow!("Failed to connect to IPC.")
+        }));
       }
     }
   };
@@ -55,20 +53,26 @@ async fn main() -> anyhow::Result<()> {
 
   let mut managed_handles = HashSet::new();
   let mut title_bar_hidden_handles = HashSet::new();
+  let mut wm_layered_handles = HashSet::new();
 
   for window in query_initial_windows(&mut client).await? {
     managed_handles.insert(window.handle);
     if window.is_title_bar_hidden {
       title_bar_hidden_handles.insert(window.handle);
     }
+    if window.is_wm_layered {
+      wm_layered_handles.insert(window.handle);
+    }
   }
 
-  // Update window handles and hidden-title-bar tracking on live events.
+  // Update window handles, hidden-title-bar, and WM-layered tracking on
+  // live events.
   let subscribe_res = watch_managed_handles(
     &mut client,
     &sub_data,
     &mut managed_handles,
     &mut title_bar_hidden_handles,
+    &mut wm_layered_handles,
   )
   .await;
 
@@ -103,8 +107,9 @@ async fn main() -> anyhow::Result<()> {
         let _ = window.set_corner_style(&CornerStyle::Default);
         let _ = window.set_backdrop_style(&BackdropStyle::Auto);
         let _ = window.set_transitions_disabled(false);
-        let _ =
-          window.set_transparency(&OpacityValue::from_alpha(u8::MAX));
+        let _ = window.restore_transparency_and_layered(
+          wm_layered_handles.contains(&handle),
+        );
       }
     }
   }
@@ -168,6 +173,7 @@ async fn watch_managed_handles(
   sub_data: &EventSubscribeData,
   handles: &mut HashSet<isize>,
   title_bar_hidden_handles: &mut HashSet<isize>,
+  wm_layered_handles: &mut HashSet<isize>,
 ) -> anyhow::Result<()> {
   loop {
     let event_data = client
@@ -185,6 +191,11 @@ async fn watch_managed_handles(
           } else {
             title_bar_hidden_handles.remove(&window.handle);
           }
+          if window.is_wm_layered {
+            wm_layered_handles.insert(window.handle);
+          } else {
+            wm_layered_handles.remove(&window.handle);
+          }
         }
       }
       Some(WmEvent::WindowUpdated { updated_window }) => {
@@ -195,6 +206,11 @@ async fn watch_managed_handles(
           } else {
             title_bar_hidden_handles.remove(&window.handle);
           }
+          if window.is_wm_layered {
+            wm_layered_handles.insert(window.handle);
+          } else {
+            wm_layered_handles.remove(&window.handle);
+          }
         }
       }
       Some(WmEvent::WindowUnmanaged {
@@ -203,6 +219,7 @@ async fn watch_managed_handles(
         tracing::info!("Watcher removed handle: {}.", unmanaged_handle);
         handles.remove(&unmanaged_handle);
         title_bar_hidden_handles.remove(&unmanaged_handle);
+        wm_layered_handles.remove(&unmanaged_handle);
       }
       Some(WmEvent::ApplicationExiting) => {
         return Ok(());

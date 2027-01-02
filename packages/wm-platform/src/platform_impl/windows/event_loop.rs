@@ -32,8 +32,9 @@ const WM_DISPATCH_ASYNC: u32 = WM_APP + 1;
 /// Private message ID for draining a synchronous dispatch closure.
 const WM_DISPATCH_SYNC: u32 = WM_APP + 2;
 
-/// Shared queue of asynchronous dispatch closures.
-type AsyncQueue = Arc<Mutex<VecDeque<Box<DispatchFn>>>>;
+/// Shared queue of asynchronous dispatch closures keyed by monotonic task
+/// ID.
+type AsyncQueue = Arc<Mutex<VecDeque<(usize, Box<DispatchFn>)>>>;
 
 /// Shared map of synchronous dispatch closure pointers keyed by opaque
 /// tokens.
@@ -80,12 +81,13 @@ impl EventLoopSource {
   where
     F: FnOnce() + Send + 'static,
   {
+    let task_id = self.next_sync_token.fetch_add(1, Ordering::Relaxed);
     {
       let mut queue = self
         .async_queue
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-      queue.push_back(Box::new(dispatch_fn));
+      queue.push_back((task_id, Box::new(dispatch_fn)));
     }
 
     let post_res = unsafe {
@@ -100,12 +102,15 @@ impl EventLoopSource {
     if post_res.is_ok() {
       Ok(())
     } else {
-      // Drop the queued closure if posting fails.
+      // Remove only our exact queued closure if posting fails so
+      // concurrent callers' closures are never dropped.
       let mut queue = self
         .async_queue
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-      let _ = queue.pop_back();
+      if let Some(pos) = queue.iter().position(|(id, _)| *id == task_id) {
+        let _ = queue.remove(pos);
+      }
       Err(crate::Error::WindowMessage(
         "Failed to post message".to_string(),
       ))
@@ -266,7 +271,8 @@ impl EventLoop {
     tracing::info!("Starting event loop.");
     let mut msg = MSG::default();
 
-    // Start the message loop. Blocks until `WM_QUIT` (`0`) or error (`-1`).
+    // Start the message loop. Blocks until `WM_QUIT` (`0`) or error
+    // (`-1`).
     loop {
       let res = unsafe { GetMessageW(&raw mut msg, None, 0, 0) };
       if res.0 > 0 {
@@ -372,6 +378,7 @@ impl EventLoop {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop_front()
+            .map(|(_, dispatch_fn)| dispatch_fn)
         })
       });
       if let Some(dispatch_fn) = maybe_fn {

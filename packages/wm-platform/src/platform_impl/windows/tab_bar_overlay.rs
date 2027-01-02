@@ -11,7 +11,9 @@ use tokio::sync::mpsc;
 use windows::{
   core::{w, PCWSTR},
   Win32::{
-    Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
+    Foundation::{
+      COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    },
     Graphics::Gdi::{
       CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC,
       DeleteObject, DrawTextW, SelectObject, SetBkMode, SetTextColor,
@@ -31,9 +33,9 @@ use windows::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindow,
         LoadCursorW, RegisterClassW, SetCursor, SetWindowPos, ShowWindow,
         UpdateLayeredWindow, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOP,
-        HWND_TOPMOST, IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-        ULW_ALPHA, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+        HWND_TOPMOST, IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA,
+        WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
         WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_POPUP,
       },
@@ -53,15 +55,17 @@ use crate::{
 /// Win32 `WM_MOUSELEAVE` message constant (`0x02A3`).
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
-/// Global tab-bar click event sender installed by `subscribe_tab_bar_clicks`.
-fn tab_click_sender() -> &'static Mutex<Option<mpsc::UnboundedSender<WindowId>>>
-{
+/// Global tab-bar click event sender installed by
+/// `subscribe_tab_bar_clicks`.
+fn tab_click_sender(
+) -> &'static Mutex<Option<mpsc::UnboundedSender<WindowId>>> {
   static SENDER: OnceLock<Mutex<Option<mpsc::UnboundedSender<WindowId>>>> =
     OnceLock::new();
   SENDER.get_or_init(|| Mutex::new(None))
 }
 
-pub(crate) fn subscribe_tab_bar_clicks() -> mpsc::UnboundedReceiver<WindowId> {
+pub(crate) fn subscribe_tab_bar_clicks(
+) -> mpsc::UnboundedReceiver<WindowId> {
   let (tx, rx) = mpsc::unbounded_channel();
   *tab_click_sender()
     .lock()
@@ -78,7 +82,8 @@ fn emit_tab_click(window_id: WindowId) {
   }
 }
 
-/// Reusable 32-bit top-down BGRA DIB owned by the dedicated overlay thread.
+/// Reusable 32-bit top-down BGRA DIB owned by the dedicated overlay
+/// thread.
 struct TabDib {
   mem_dc: isize,
   hbitmap: isize,
@@ -98,7 +103,8 @@ impl TabDib {
     {
       return None;
     }
-    let cap_w = (width.saturating_add(127) & !127).clamp(128, Self::MAX_DIM);
+    let cap_w =
+      (width.saturating_add(127) & !127).clamp(128, Self::MAX_DIM);
     let cap_h = (height.saturating_add(31) & !31).clamp(32, Self::MAX_DIM);
 
     let mem_dc = unsafe { CreateCompatibleDC(None) };
@@ -157,11 +163,23 @@ impl TabDib {
   }
 
   fn release(self) {
-    unsafe {
-      let mem_dc = HDC(self.mem_dc);
-      SelectObject(mem_dc, HGDIOBJ(self.prev_obj));
-      let _ = DeleteObject(HBITMAP(self.hbitmap));
-      let _ = DeleteDC(mem_dc);
+    drop(self);
+  }
+}
+
+impl Drop for TabDib {
+  fn drop(&mut self) {
+    if self.mem_dc != 0 {
+      unsafe {
+        let mem_dc = HDC(self.mem_dc);
+        SelectObject(mem_dc, HGDIOBJ(self.prev_obj));
+        let _ = DeleteObject(HBITMAP(self.hbitmap));
+        let _ = DeleteDC(mem_dc);
+      }
+      self.mem_dc = 0;
+      self.hbitmap = 0;
+      self.prev_obj = 0;
+      self.bits = 0;
     }
   }
 }
@@ -175,14 +193,15 @@ enum PendingTabOp {
     anchor: Option<WindowId>,
   },
   /// Lightweight z-order verification without re-rasterizing (recovers
-  /// cleanly if clicking the active window or a floating window buried the
-  /// tab bar).
+  /// cleanly if clicking the active window or a floating window buried
+  /// the tab bar).
   VerifyZOrder(Option<WindowId>),
   Hide,
 }
 
 /// Cached GDI `HFONT` pair (`normal`, `semibold`) owned by the dedicated
-/// overlay thread so hover/title renders never invoke `CreateFontW` per frame.
+/// overlay thread so hover/title renders never invoke `CreateFontW` per
+/// frame.
 struct CachedTabFonts {
   family: String,
   size_px: u32,
@@ -196,8 +215,10 @@ impl CachedTabFonts {
     let mut font_wide: Vec<u16> =
       family.encode_utf16().chain(std::iter::once(0)).collect();
     if font_wide.len() <= 1 {
-      font_wide =
-        "Segoe UI".encode_utf16().chain(std::iter::once(0)).collect();
+      font_wide = "Segoe UI"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     }
     let font_h = -(size_px.clamp(9, 40) as i32);
 
@@ -247,12 +268,20 @@ impl CachedTabFonts {
   }
 
   fn release(self) {
+    drop(self);
+  }
+}
+
+impl Drop for CachedTabFonts {
+  fn drop(&mut self) {
     unsafe {
       if self.normal != 0 {
         let _ = DeleteObject(HGDIOBJ(self.normal));
+        self.normal = 0;
       }
       if self.bold != 0 {
         let _ = DeleteObject(HGDIOBJ(self.bold));
+        self.bold = 0;
       }
     }
   }
@@ -312,7 +341,10 @@ impl Drop for TabBarInner {
       (h, wk.dib.take(), wk.text_dib.take(), wk.fonts.take())
     };
 
-    if raw_hwnd != 0 || dib.is_some() || text_dib.is_some() || fonts.is_some()
+    if raw_hwnd != 0
+      || dib.is_some()
+      || text_dib.is_some()
+      || fonts.is_some()
     {
       let _ = post_on_overlay_thread(move || {
         if raw_hwnd != 0 {
@@ -430,7 +462,10 @@ impl TabBarOverlay {
       if !post_on_overlay_thread(move || {
         drain_pending_tab_ops(&inner);
       }) {
-        self.inner.dispatch_scheduled.store(false, Ordering::Release);
+        self
+          .inner
+          .dispatch_scheduled
+          .store(false, Ordering::Release);
       }
     }
   }
@@ -524,10 +559,7 @@ fn apply_tab_op(inner: &Arc<TabBarInner>, op: PendingTabOp) -> bool {
       wk.rect = rect;
       wk.items = items;
       wk.style = Some(style);
-      if wk
-        .hovered_index
-        .is_some_and(|idx| idx >= wk.items.len())
-      {
+      if wk.hovered_index.is_some_and(|idx| idx >= wk.items.len()) {
         wk.hovered_index = None;
       }
 
@@ -551,7 +583,8 @@ fn apply_tab_bar_z_order(
   show_window: bool,
 ) -> bool {
   let hwnd = HWND(wk.hwnd);
-  let target_topmost = anchor.is_some_and(|id| is_hwnd_topmost(HWND(id.0)));
+  let target_topmost =
+    anchor.is_some_and(|id| is_hwnd_topmost(HWND(id.0)));
 
   if wk.current_topmost != target_topmost {
     let band = if target_topmost {
@@ -584,8 +617,8 @@ fn apply_tab_bar_z_order(
   let insert_after = if let Some(anchor_id) = anchor {
     let prev = unsafe { GetWindow(HWND(anchor_id.0), GW_HWNDPREV) };
     // Accept either directly above `anchor` (`prev == hwnd`) OR one slot
-    // above `border_overlay` (`prev_prev == hwnd`) so `tab_bar_overlay` and
-    // `border_overlay` settle cleanly without z-order ping-pong.
+    // above `border_overlay` (`prev_prev == hwnd`) so `tab_bar_overlay`
+    // and `border_overlay` settle cleanly without z-order ping-pong.
     let prev_prev = if prev.0 != 0 && prev != hwnd {
       unsafe { GetWindow(prev, GW_HWNDPREV) }
     } else {
@@ -656,7 +689,8 @@ fn render_and_commit_tab_bar(wk: &mut TabWorkerState) -> bool {
   }
 
   let pad = (h / 10).clamp(2, 5);
-  let slots = compute_tab_slots(w, h, pad, style.pill_gap.max(2), &wk.items);
+  let slots =
+    compute_tab_slots(w, h, pad, style.pill_gap.max(2), &wk.items);
   wk.slots.clone_from(&slots);
 
   let Some(dib) = wk.dib.as_ref() else {
@@ -667,7 +701,8 @@ fn render_and_commit_tab_bar(wk: &mut TabWorkerState) -> bool {
     .saturating_mul(dib.capacity.1 as usize)
     .saturating_mul(4);
 
-  // SAFETY: `dib.bits` points to `capacity.0 * capacity.1 * 4` writable bytes.
+  // SAFETY: `dib.bits` points to `capacity.0 * capacity.1 * 4` writable
+  // bytes.
   let pixels = unsafe {
     std::slice::from_raw_parts_mut(dib.bits as *mut u8, byte_len)
   };
@@ -714,15 +749,7 @@ fn render_and_commit_tab_bar(wk: &mut TabWorkerState) -> bool {
     (wk.text_dib.as_ref(), wk.fonts.as_ref())
   {
     composite_tab_titles(
-      text_dib,
-      fonts,
-      &slots,
-      &wk.items,
-      &style,
-      stride,
-      w,
-      h,
-      pixels,
+      text_dib, fonts, &slots, &wk.items, &style, stride, w, h, pixels,
     );
   }
 
@@ -811,7 +838,8 @@ fn composite_tab_titles(
     // Clear only this tab's bounding box in the scratch DIB.
     for y in ry0 as usize..ry1 as usize {
       let row = y * text_stride * 4;
-      text_pixels[row + (rx0 as usize) * 4..row + (rx1 as usize) * 4].fill(0);
+      text_pixels[row + (rx0 as usize) * 4..row + (rx1 as usize) * 4]
+        .fill(0);
     }
 
     let font = if item.is_active && !bold_font.is_invalid() {
@@ -836,7 +864,11 @@ fn composite_tab_titles(
         dc,
         &mut title_wide,
         &raw mut rc,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        DT_LEFT
+          | DT_VCENTER
+          | DT_SINGLELINE
+          | DT_END_ELLIPSIS
+          | DT_NOPREFIX,
       );
       SelectObject(dc, prev_font);
     }
@@ -902,10 +934,10 @@ unsafe extern "system" fn tab_bar_wnd_proc(
       let clicked = TAB_BAR_INSTANCES.with(|map| {
         let borrow = map.borrow();
         let inner = borrow.get(&hwnd.0).and_then(Weak::upgrade)?;
-        let wk = inner
-          .worker
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Use `try_lock` to avoid same-thread re-entrant deadlock if an
+        // external hook synchronously dispatches `WM_LBUTTONDOWN` during
+        // `apply_tab_op`'s `SetWindowPos` / `ShowWindow`.
+        let wk = inner.worker.try_lock().ok()?;
         hit_test_tab_slot(&wk.slots, x, y).map(|(_, id)| id)
       });
       if let Some(window_id) = clicked {
@@ -918,13 +950,13 @@ unsafe extern "system" fn tab_bar_wnd_proc(
       let y = hiword_i32(lparam);
       TAB_BAR_INSTANCES.with(|map| {
         let borrow = map.borrow();
-        let Some(inner) = borrow.get(&hwnd.0).and_then(Weak::upgrade) else {
+        let Some(inner) = borrow.get(&hwnd.0).and_then(Weak::upgrade)
+        else {
           return;
         };
-        let mut wk = inner
-          .worker
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(mut wk) = inner.worker.try_lock() else {
+          return;
+        };
         if !wk.tracking_mouse_leave {
           #[allow(clippy::cast_possible_truncation)]
           let mut tme = TRACKMOUSEEVENT {
@@ -937,7 +969,8 @@ unsafe extern "system" fn tab_bar_wnd_proc(
             wk.tracking_mouse_leave = true;
           }
         }
-        let next_hover = hit_test_tab_slot(&wk.slots, x, y).map(|(i, _)| i);
+        let next_hover =
+          hit_test_tab_slot(&wk.slots, x, y).map(|(i, _)| i);
         if wk.hovered_index != next_hover {
           wk.hovered_index = next_hover;
           let _ = render_and_commit_tab_bar(&mut wk);
@@ -948,13 +981,13 @@ unsafe extern "system" fn tab_bar_wnd_proc(
     WM_MOUSELEAVE => {
       TAB_BAR_INSTANCES.with(|map| {
         let borrow = map.borrow();
-        let Some(inner) = borrow.get(&hwnd.0).and_then(Weak::upgrade) else {
+        let Some(inner) = borrow.get(&hwnd.0).and_then(Weak::upgrade)
+        else {
           return;
         };
-        let mut wk = inner
-          .worker
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(mut wk) = inner.worker.try_lock() else {
+          return;
+        };
         wk.tracking_mouse_leave = false;
         if wk.hovered_index.take().is_some() {
           let _ = render_and_commit_tab_bar(&mut wk);
@@ -962,7 +995,39 @@ unsafe extern "system" fn tab_bar_wnd_proc(
       });
       LRESULT(0)
     }
+    WM_MOUSEWHEEL => {
+      #[allow(clippy::cast_possible_truncation)]
+      let hi_word = ((wparam.0 >> 16) & 0xFFFF) as u16;
+      let delta = i16::from_ne_bytes(hi_word.to_ne_bytes());
+      handle_tab_bar_wheel(hwnd, delta);
+      LRESULT(0)
+    }
     _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+  }
+}
+
+fn handle_tab_bar_wheel(hwnd: HWND, delta: i16) {
+  if delta == 0 {
+    return;
+  }
+  let next_window_id = TAB_BAR_INSTANCES.with(|map| {
+    let borrow = map.borrow();
+    let inner = borrow.get(&hwnd.0).and_then(Weak::upgrade)?;
+    let wk = inner.worker.try_lock().ok()?;
+    if wk.items.len() <= 1 {
+      return None;
+    }
+    let active_idx =
+      wk.items.iter().position(|item| item.is_active).unwrap_or(0);
+    let next_idx = if delta > 0 {
+      (active_idx + wk.items.len() - 1) % wk.items.len()
+    } else {
+      (active_idx + 1) % wk.items.len()
+    };
+    wk.items.get(next_idx).map(|item| item.id)
+  });
+  if let Some(window_id) = next_window_id {
+    emit_tab_click(window_id);
   }
 }
 

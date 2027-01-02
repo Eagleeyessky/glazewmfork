@@ -23,12 +23,13 @@ pub fn promote_master(
     return Ok(());
   };
 
-  let workspace = window.workspace().context("Window has no workspace.")?;
+  let workspace =
+    window.workspace().context("Window has no workspace.")?;
 
-  // Find the first tiling window in the workspace (the master pane).
-  let Some(master) = workspace
-    .descendants()
-    .find_map(|c| c.as_tiling_window().cloned())
+  // Find the first tiling window in the workspace in deterministic DFS
+  // pre-order (the top-left master pane).
+  let Some(master) =
+    workspace.tiling_windows_in_order().into_iter().next()
   else {
     return Ok(());
   };
@@ -64,7 +65,8 @@ pub(crate) fn swap_tiling_windows(
     return Ok(());
   }
 
-  let first_parent = first.parent().context("First window has no parent.")?;
+  let first_parent =
+    first.parent().context("First window has no parent.")?;
   let second_parent =
     second.parent().context("Second window has no parent.")?;
   let first_index = first.index();
@@ -102,7 +104,8 @@ pub(crate) fn swap_tiling_windows(
     drop(first_order);
 
     let mut second_order = second_parent.borrow_child_focus_order_mut();
-    if let Some(pos) = second_order.iter().position(|&id| id == second_id) {
+    if let Some(pos) = second_order.iter().position(|&id| id == second_id)
+    {
       second_order[pos] = first_id;
     }
     drop(second_order);
@@ -129,8 +132,8 @@ pub(crate) fn enforce_master_ratio(
   let tiling_children: Vec<TilingContainer> =
     workspace.tiling_children().collect();
   if tiling_children.len() == 2 {
-    let ratio =
-      workspace.effective_master_ratio(config.value.window_behavior.master_ratio);
+    let ratio = workspace
+      .effective_master_ratio(config.value.window_behavior.master_ratio);
     tiling_children[0].set_tiling_size(ratio);
     tiling_children[1].set_tiling_size(1.0 - ratio);
   }
@@ -151,7 +154,10 @@ mod tests {
 
     let stack = SplitContainer::mock()
       .tiling_direction(TilingDirection::Vertical)
-      .tiling_containers(vec![stack1.clone().into(), stack2.clone().into()])
+      .tiling_containers(vec![
+        stack1.clone().into(),
+        stack2.clone().into(),
+      ])
       .call();
 
     let ws = Workspace::mock()
@@ -183,5 +189,30 @@ mod tests {
       ws.descendant_focus_order().next().map(|c| c.id()),
       Some(stack2.id())
     );
+  }
+
+  #[test]
+  fn master_selection_uses_dfs_top_left_window_over_bfs_shallow_sibling() {
+    let top_left = TilingWindow::mock().call();
+    let bottom_left = TilingWindow::mock().call();
+    let right = TilingWindow::mock().call();
+
+    let left_split = SplitContainer::mock()
+      .tiling_direction(TilingDirection::Vertical)
+      .tiling_containers(vec![
+        top_left.clone().into(),
+        bottom_left.clone().into(),
+      ])
+      .call();
+
+    let ws = Workspace::mock()
+      .tiling_containers(vec![left_split.into(), right.clone().into()])
+      .call();
+    let _monitor = Monitor::mock().workspaces(vec![ws.clone()]).call();
+
+    // DFS pre-order picks `top_left` (depth 2, child 0 of split 0),
+    // whereas BFS `descendants()` would mistakenly pick `right` (depth 1).
+    let first_dfs = ws.tiling_windows_in_order().into_iter().next();
+    assert_eq!(first_dfs.map(|w| w.id()), Some(top_left.id()));
   }
 }

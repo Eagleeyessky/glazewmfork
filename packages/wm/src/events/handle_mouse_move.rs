@@ -2,17 +2,25 @@ use anyhow::Context;
 #[cfg(target_os = "macos")]
 use wm_common::try_warn;
 #[cfg(target_os = "windows")]
-use wm_common::{ActiveDrag, ActiveDragOperation, WindowState};
+use wm_common::{
+  ActiveDrag, ActiveDragOperation, SubscribableEvent, WindowState, WmEvent,
+};
 #[cfg(target_os = "windows")]
 use wm_platform::{
-  suppress_modifier_menu, NativeWindowWindowsExt, SWP_ASYNCWINDOWPOS,
-  SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-  WindowZOrder,
+  suppress_modifier_menu, NativeWindowWindowsExt, WindowZOrder,
+  SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+  SWP_NOZORDER,
 };
+use wm_platform::{MouseButton, MouseControlEvent, MouseEvent};
 #[cfg(any(target_os = "windows", test))]
 use wm_platform::{Point, Rect};
-use wm_platform::{MouseButton, MouseControlEvent, MouseEvent};
 
+#[cfg(any(target_os = "windows", test))]
+use crate::wm_state::ResizeEdge;
+use crate::{
+  commands::container::set_focused_descendant, traits::CommonGetters,
+  user_config::UserConfig, wm_state::WmState,
+};
 #[cfg(target_os = "windows")]
 use crate::{
   commands::general::{
@@ -26,12 +34,6 @@ use crate::{
 #[cfg(target_os = "macos")]
 use crate::{
   events::handle_window_moved_or_resized_end, traits::WindowGetters,
-};
-#[cfg(any(target_os = "windows", test))]
-use crate::wm_state::ResizeEdge;
-use crate::{
-  commands::container::set_focused_descendant, traits::CommonGetters,
-  user_config::UserConfig, wm_state::WmState,
 };
 
 #[allow(clippy::too_many_lines)]
@@ -171,7 +173,14 @@ pub fn handle_mouse_move(
 
 /// Handles click-swallowed Hyprland/Astur-style modifier + mouse move and
 /// resize events from `MouseControlsHook`.
-#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+#[cfg_attr(
+  not(target_os = "windows"),
+  allow(
+    unused_variables,
+    clippy::needless_pass_by_value,
+    clippy::unnecessary_wraps
+  )
+)]
 #[allow(clippy::too_many_lines)]
 pub fn handle_mouse_control(
   event: MouseControlEvent,
@@ -331,7 +340,9 @@ fn start_active_mouse_control(
     // Do not resize tiling windows inside a Monocle or Tabbed workspace,
     // where hidden splits would be distorted invisibly.
     if window.is_tiling_window()
-      && window.workspace().is_some_and(|ws| ws.is_monocle_or_tabbed())
+      && window
+        .workspace()
+        .is_some_and(|ws| ws.is_monocle_or_tabbed())
     {
       return Ok(());
     }
@@ -341,13 +352,21 @@ fn start_active_mouse_control(
   // the user releases the modifier key.
   suppress_modifier_menu();
 
-  if state
+  let focus_changed = state
     .focused_container()
-    .is_none_or(|c| c.id() != window.id())
-    || !state.is_focus_synced
-  {
+    .is_none_or(|c| c.id() != window.id());
+
+  if focus_changed || !state.is_focus_synced {
     set_focused_descendant(&window.as_container(), None);
+    state.is_focus_synced = false;
     let _ = window.native().focus();
+    if focus_changed {
+      state.emit_event_lazy(&SubscribableEvent::FocusChanged, || {
+        Ok(WmEvent::FocusChanged {
+          focused_container: window.to_dto()?,
+        })
+      })?;
+    }
   }
 
   cancel_window_animation(window.native().id());
@@ -473,9 +492,7 @@ fn compute_resized_rect(
     ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft => {
       left = (start_frame.left + dx).min(start_frame.right - min_width);
     }
-    ResizeEdge::Right
-    | ResizeEdge::TopRight
-    | ResizeEdge::BottomRight => {
+    ResizeEdge::Right | ResizeEdge::TopRight | ResizeEdge::BottomRight => {
       right = (start_frame.right + dx).max(start_frame.left + min_width);
     }
     ResizeEdge::Top | ResizeEdge::Bottom => {}
@@ -543,8 +560,14 @@ mod tests {
     let start = Rect::from_xy(100, 100, 500, 400);
 
     // Dragging top-left past opposite corner clamps at min size (150x100).
-    let clamped =
-      compute_resized_rect(&start, ResizeEdge::TopLeft, 900, 900, 150, 100);
+    let clamped = compute_resized_rect(
+      &start,
+      ResizeEdge::TopLeft,
+      900,
+      900,
+      150,
+      100,
+    );
     assert_eq!(clamped.right, 600);
     assert_eq!(clamped.bottom, 500);
     assert_eq!(clamped.width(), 150);

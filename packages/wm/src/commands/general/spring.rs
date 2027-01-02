@@ -12,9 +12,10 @@ const POS_EPSILON_PX: f64 = 0.45;
 /// Settling threshold in pixels/sec for velocity convergence.
 const VEL_EPSILON_PX_S: f64 = 12.0;
 
-/// Exact analytical 1D damped harmonic oscillator (`x'' + 2*zeta*omega*x' +
-/// omega^2*(x - target) = 0`) preserving continuous position and velocity
-/// across arbitrary framerates (60–360+ Hz) and mid-flight retargets.
+/// Exact analytical 1D damped harmonic oscillator
+/// (`x'' + 2*zeta*omega*x' + omega^2*(x - target) = 0`) preserving
+/// continuous position and velocity across arbitrary framerates
+/// (60–360+ Hz) and mid-flight retargets.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SpringAxis {
   pub pos: f64,
@@ -38,12 +39,14 @@ impl SpringAxis {
     self.target = new_target;
   }
 
-  /// Advances the oscillator analytically by `dt_secs` with natural angular
-  /// frequency `omega` (rad/s) and damping ratio `zeta` (`0 < zeta < 1`).
+  /// Advances the oscillator analytically by `dt_secs` with natural
+  /// angular frequency `omega` (rad/s) and damping ratio `zeta` (`0 < zeta
+  /// < 1`).
   ///
-  /// Because this uses the closed-form solution of the damped harmonic ODE,
-  /// it is unconditionally stable for any `dt_secs` and 100% framerate-
-  /// independent across 60 Hz, 144 Hz, 240 Hz, and 360 Hz displays.
+  /// Because this uses the closed-form solution of the damped harmonic
+  /// ODE, it is unconditionally stable for any `dt_secs` and 100%
+  /// framerate- independent across 60 Hz, 144 Hz, 240 Hz, and 360 Hz
+  /// displays.
   pub(crate) fn step(&mut self, dt_secs: f64, omega: f64, zeta: f64) {
     if dt_secs <= 0.0 || !dt_secs.is_finite() {
       return;
@@ -111,7 +114,10 @@ impl SpringRect {
       left: SpringAxis::new(f64::from(from.left), f64::from(to.left)),
       top: SpringAxis::new(f64::from(from.top), f64::from(to.top)),
       right: SpringAxis::new(f64::from(from.right), f64::from(to.right)),
-      bottom: SpringAxis::new(f64::from(from.bottom), f64::from(to.bottom)),
+      bottom: SpringAxis::new(
+        f64::from(from.bottom),
+        f64::from(to.bottom),
+      ),
       omega: Self::omega_for_duration(duration),
       zeta: SPRING_ZETA,
     }
@@ -135,7 +141,8 @@ impl SpringRect {
     self.bottom.step(dt_secs, self.omega, self.zeta);
   }
 
-  /// Snaps all four axes cleanly to their exact targets with zero velocity.
+  /// Snaps all four axes cleanly to their exact targets with zero
+  /// velocity.
   pub(crate) fn snap_to_target(&mut self) {
     for axis in [
       &mut self.left,
@@ -219,7 +226,10 @@ mod tests {
     spring.step(0.040);
     let vel_before = spring.left.vel;
     let pos_before = spring.left.pos;
-    assert!(vel_before > 1000.0, "expected positive velocity, got {vel_before}");
+    assert!(
+      vel_before > 1000.0,
+      "expected positive velocity, got {vel_before}"
+    );
 
     // Retarget mid-flight back toward `reversed_target`: velocity and
     // position must remain continuous (no reset to 0!).

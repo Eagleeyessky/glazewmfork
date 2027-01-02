@@ -251,14 +251,17 @@ impl SystemTray {
       }
       #[cfg(target_os = "windows")]
       TrayMenuId::ToggleWindowAnimations => {
-        let mut animations_enabled = animations_enabled.lock().unwrap();
+        let mut animations_enabled = animations_enabled
+          .lock()
+          .unwrap_or_else(std::sync::PoisonError::into_inner);
         dispatcher.set_window_animations_enabled(!*animations_enabled)?;
         *animations_enabled = !*animations_enabled;
         Ok(())
       }
       TrayMenuId::RunOnStartup => {
-        let mut run_on_startup_enabled =
-          run_on_startup_enabled.lock().unwrap();
+        let mut run_on_startup_enabled = run_on_startup_enabled
+          .lock()
+          .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         if *run_on_startup_enabled {
           auto_launch_instance()?.disable()?;

@@ -20,6 +20,9 @@ const fn is_managed_direction_layout(layout: TilingLayout) -> bool {
       | TilingLayout::Tabbed
       | TilingLayout::Columns
       | TilingLayout::MasterStack
+      | TilingLayout::CenteredMaster
+      | TilingLayout::Grid
+      | TilingLayout::Scrolling
   )
 }
 
@@ -52,12 +55,15 @@ pub fn toggle_tiling_direction(
     _ => return Ok(()),
   }?;
 
-  state.emit_event_lazy(&SubscribableEvent::TilingDirectionChanged, || {
-    Ok(WmEvent::TilingDirectionChanged {
-      direction_container: direction_container.to_dto()?,
-      new_tiling_direction: direction_container.tiling_direction(),
-    })
-  })?;
+  state.emit_event_lazy(
+    &SubscribableEvent::TilingDirectionChanged,
+    || {
+      Ok(WmEvent::TilingDirectionChanged {
+        direction_container: direction_container.to_dto()?,
+        new_tiling_direction: direction_container.tiling_direction(),
+      })
+    },
+  )?;
 
   Ok(())
 }

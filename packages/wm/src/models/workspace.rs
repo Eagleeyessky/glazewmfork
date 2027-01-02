@@ -35,8 +35,10 @@ struct WorkspaceInner {
   tiling_direction: TilingDirection,
   default_layout: TilingLayout,
   default_master_ratio: f32,
+  default_scrolling_column_width: f32,
   active_layout: Option<TilingLayout>,
   active_master_ratio: Option<f32>,
+  active_scrolling_column_width: Option<f32>,
   prev_layout_before_monocle: Option<TilingLayout>,
   prev_layout_before_tabbed: Option<TilingLayout>,
   tab_bar_enabled: bool,
@@ -60,8 +62,10 @@ impl Workspace {
       tiling_direction,
       default_layout: TilingLayout::Manual,
       default_master_ratio: 0.55,
+      default_scrolling_column_width: 0.5,
       active_layout: None,
       active_master_ratio: None,
+      active_scrolling_column_width: None,
       prev_layout_before_monocle: None,
       prev_layout_before_tabbed: None,
       tab_bar_enabled: true,
@@ -147,6 +151,57 @@ impl Workspace {
     }
   }
 
+  /// Updates the global default scrolling column width fraction mirrored
+  /// from `UserConfig`.
+  pub fn set_default_scrolling_column_width(&self, width: f32) {
+    if width.is_finite() {
+      self.0.borrow_mut().default_scrolling_column_width =
+        width.clamp(0.2, 1.0);
+    }
+  }
+
+  /// Sets a runtime scrolling column width override (`0.2..=1.0`) on this
+  /// workspace.
+  pub fn set_active_scrolling_column_width(&self, width: f32) {
+    if width.is_finite() {
+      self.0.borrow_mut().active_scrolling_column_width =
+        Some(width.clamp(0.2, 1.0));
+    }
+  }
+
+  /// Clears any runtime scrolling column width override so config defaults
+  /// take effect again.
+  pub fn clear_active_scrolling_column_width(&self) {
+    self.0.borrow_mut().active_scrolling_column_width = None;
+  }
+
+  /// Resolves the effective scrolling column width (`0.2..=1.0`) for
+  /// `Scrolling` layout.
+  #[must_use]
+  pub fn effective_scrolling_column_width(
+    &self,
+    global_width: f32,
+  ) -> f32 {
+    let inner = self.0.borrow();
+    let raw = inner
+      .active_scrolling_column_width
+      .or(inner.config.scrolling_column_width)
+      .unwrap_or(global_width);
+    if raw.is_finite() {
+      raw.clamp(0.2, 1.0)
+    } else {
+      0.5
+    }
+  }
+
+  /// Resolves the effective scrolling column width using this workspace's
+  /// mirrored global default.
+  #[must_use]
+  pub fn effective_scrolling_column_width_with_default(&self) -> f32 {
+    let default_width = self.0.borrow().default_scrolling_column_width;
+    self.effective_scrolling_column_width(default_width)
+  }
+
   /// Resolves the effective tiling layout for this workspace.
   #[must_use]
   pub fn effective_layout(
@@ -194,6 +249,250 @@ impl Workspace {
     self.effective_layout_with_default() == TilingLayout::Tabbed
   }
 
+  /// Whether this workspace is currently using `CenteredMaster` layout.
+  #[must_use]
+  pub fn is_centered_master(&self) -> bool {
+    self.effective_layout_with_default() == TilingLayout::CenteredMaster
+  }
+
+  /// Whether this workspace is currently using `Grid` layout.
+  #[must_use]
+  pub fn is_grid(&self) -> bool {
+    self.effective_layout_with_default() == TilingLayout::Grid
+  }
+
+  /// Whether this workspace is currently using `Scrolling` strip layout.
+  #[must_use]
+  pub fn is_scrolling(&self) -> bool {
+    self.effective_layout_with_default() == TilingLayout::Scrolling
+  }
+
+  /// Returns the inner gaps `(horizontal_px, vertical_px)` resolved for
+  /// this workspace's monitor and DPI scale.
+  pub fn inner_gaps_px(&self) -> anyhow::Result<(i32, i32)> {
+    let monitor =
+      self.monitor().context("Workspace has no parent monitor.")?;
+    let monitor_bounds = monitor.bounds();
+    let gaps_config = self.gaps_config();
+    let scale_factor = if gaps_config.scale_with_dpi {
+      monitor.scale_factor()
+    } else {
+      1.0
+    };
+    Ok((
+      gaps_config
+        .inner_gap
+        .to_px(monitor_bounds.width(), Some(scale_factor)),
+      gaps_config
+        .inner_gap
+        .to_px(monitor_bounds.height(), Some(scale_factor)),
+    ))
+  }
+
+  /// Computes the active visible column slice `[start, end)` for a
+  /// `Scrolling` workspace centered around the focused tiling window.
+  #[must_use]
+  #[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+  )]
+  fn scrolling_visible_slice(
+    &self,
+    windows: &[crate::models::TilingWindow],
+  ) -> (usize, usize) {
+    let n = windows.len();
+    if n == 0 {
+      return (0, 0);
+    }
+    let col_ratio = self.effective_scrolling_column_width_with_default();
+    let visible_cols = ((1.0 / col_ratio).round() as usize).clamp(1, n);
+
+    let focus_idx = self
+      .descendant_focus_order()
+      .find(Container::is_tiling_window)
+      .and_then(|focused| {
+        windows.iter().position(|w| w.id() == focused.id())
+      })
+      .unwrap_or(0);
+
+    let half = visible_cols / 2;
+    let start = focus_idx
+      .saturating_sub(half)
+      .min(n.saturating_sub(visible_cols));
+    (start, (start + visible_cols).min(n))
+  }
+
+  /// Returns whether tiling window `window_id` is currently inside the
+  /// visible viewport of a `Scrolling` workspace (off-viewport columns are
+  /// cloaked/hidden to prevent multi-monitor bleed-over).
+  #[must_use]
+  pub fn is_scrolling_window_visible(&self, window_id: Uuid) -> bool {
+    if !self.is_scrolling() {
+      return true;
+    }
+    let windows = self.tiling_windows_in_order();
+    let Some(idx) = windows.iter().position(|w| w.id() == window_id)
+    else {
+      return true;
+    };
+    let (start, end) = self.scrolling_visible_slice(&windows);
+    idx >= start && idx < end
+  }
+
+  /// Computes exact geometry for non-destructive workspace-computed
+  /// layouts (`Monocle`, `Tabbed`, `CenteredMaster`, `Grid`, `Scrolling`).
+  ///
+  /// Returns `Ok(None)` for tree-driven layouts (`Manual`, `Dwindle`,
+  /// `MasterStack`, `Columns`).
+  #[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::many_single_char_names,
+    clippy::too_many_lines
+  )]
+  pub fn computed_tiling_rect_for(
+    &self,
+    container_id: Uuid,
+  ) -> anyhow::Result<Option<Rect>> {
+    let layout = self.effective_layout_with_default();
+    match layout {
+      TilingLayout::Monocle => return Ok(Some(self.to_rect()?)),
+      TilingLayout::Tabbed => {
+        return Ok(Some(self.tabbed_content_rect()?));
+      }
+      TilingLayout::CenteredMaster
+      | TilingLayout::Grid
+      | TilingLayout::Scrolling => {}
+      _ => return Ok(None),
+    }
+
+    let ws = self.to_rect()?;
+    let windows = self.tiling_windows_in_order();
+    let n = windows.len();
+    let Some(idx) = windows.iter().position(|w| w.id() == container_id)
+    else {
+      // Split container inside a computed layout falls back to workspace
+      // rect.
+      return Ok(Some(ws));
+    };
+
+    if n <= 1 {
+      return Ok(Some(ws));
+    }
+
+    let (h_gap, v_gap) = self.inner_gaps_px()?;
+
+    let slice_axis = |origin: i32,
+                      total: i32,
+                      gap: i32,
+                      slot: usize,
+                      count: usize|
+     -> (i32, i32) {
+      let count_i = count.max(1) as i32;
+      let slot_i = slot as i32;
+      let avail = (total - gap * (count_i - 1)).max(count_i);
+      let start = (slot_i * avail) / count_i;
+      let end = ((slot_i + 1) * avail) / count_i;
+      (origin + start + slot_i * gap, (end - start).max(1))
+    };
+
+    let rect = match layout {
+      TilingLayout::CenteredMaster => {
+        let ratio =
+          self.effective_master_ratio_with_default().clamp(0.25, 0.85);
+        if n == 2 {
+          let avail_w = (ws.width() - h_gap).max(2);
+          let master_w = ((avail_w as f32 * ratio).round() as i32)
+            .clamp(1, avail_w - 1);
+          if idx == 0 {
+            Rect::from_xy(ws.x(), ws.y(), master_w, ws.height())
+          } else {
+            Rect::from_xy(
+              ws.x() + master_w + h_gap,
+              ws.y(),
+              avail_w - master_w,
+              ws.height(),
+            )
+          }
+        } else {
+          let avail_w = (ws.width() - 2 * h_gap).max(3);
+          let master_w = ((avail_w as f32 * ratio).round() as i32)
+            .clamp(1, avail_w - 2);
+          let side_total = avail_w - master_w;
+          let left_w = side_total / 2;
+          let right_w = side_total - left_w;
+
+          if idx == 0 {
+            Rect::from_xy(
+              ws.x() + left_w + h_gap,
+              ws.y(),
+              master_w,
+              ws.height(),
+            )
+          } else if idx % 2 == 1 {
+            // Odd indices (1, 3, 5...) populate the right vertical stack.
+            let right_count = n / 2;
+            let slot = (idx - 1) / 2;
+            let (y, h) =
+              slice_axis(ws.y(), ws.height(), v_gap, slot, right_count);
+            Rect::from_xy(
+              ws.x() + left_w + h_gap + master_w + h_gap,
+              y,
+              right_w,
+              h,
+            )
+          } else {
+            // Even indices (2, 4, 6...) populate the left vertical stack.
+            let left_count = (n - 1) / 2;
+            let slot = (idx - 2) / 2;
+            let (y, h) =
+              slice_axis(ws.y(), ws.height(), v_gap, slot, left_count);
+            Rect::from_xy(ws.x(), y, left_w, h)
+          }
+        }
+      }
+      TilingLayout::Grid => {
+        let cols = (n as f64).sqrt().ceil() as usize;
+        let rows = n.div_ceil(cols);
+        let row = idx / cols;
+        let col = idx % cols;
+        let row_cols = if row + 1 == rows {
+          n - row * cols
+        } else {
+          cols
+        };
+        let (x, w) = slice_axis(ws.x(), ws.width(), h_gap, col, row_cols);
+        let (y, h) = slice_axis(ws.y(), ws.height(), v_gap, row, rows);
+        Rect::from_xy(x, y, w, h)
+      }
+      TilingLayout::Scrolling => {
+        let (start, end) = self.scrolling_visible_slice(&windows);
+        let visible_cols = (end - start).max(1);
+        let clamped_slot = if idx < start {
+          0
+        } else if idx >= end {
+          visible_cols - 1
+        } else {
+          idx - start
+        };
+        let (x, w) = slice_axis(
+          ws.x(),
+          ws.width(),
+          h_gap,
+          clamped_slot,
+          visible_cols,
+        );
+        Rect::from_xy(x, ws.y(), w, ws.height())
+      }
+      _ => unreachable!(),
+    };
+
+    Ok(Some(rect))
+  }
+
   /// Whether this workspace uses a full-pane stacked layout (`Monocle` or
   /// `Tabbed`) where tiling windows share the workspace canvas.
   #[must_use]
@@ -209,7 +508,9 @@ impl Workspace {
   /// and `Monocle` tab ordering matches visual tree order and never
   /// spontaneously scrambles when a nested split flattens.
   #[must_use]
-  pub fn tiling_windows_in_order(&self) -> Vec<crate::models::TilingWindow> {
+  pub fn tiling_windows_in_order(
+    &self,
+  ) -> Vec<crate::models::TilingWindow> {
     fn collect_dfs(
       container: &Container,
       out: &mut Vec<crate::models::TilingWindow>,
@@ -230,7 +531,8 @@ impl Workspace {
   }
 
   /// Mirrors the configured tab bar geometry metrics so `to_rect()` can
-  /// reserve the top tab bar strip cleanly without requiring `&UserConfig`.
+  /// reserve the top tab bar strip cleanly without requiring
+  /// `&UserConfig`.
   pub fn set_tab_bar_metrics(
     &self,
     enabled: bool,
@@ -387,9 +689,9 @@ impl Workspace {
 
   /// Effective outer gaps for this workspace.
   ///
-  /// Uses `single_window_outer_gap` when the workspace has at most a single
-  /// tiling window (across all nested splits), otherwise falls back to
-  /// `outer_gap`.
+  /// Uses `single_window_outer_gap` when the workspace has at most a
+  /// single tiling window (across all nested splits), otherwise falls back
+  /// to `outer_gap`.
   pub fn outer_gaps(&self) -> RectDelta {
     let is_single_window = !self.has_multiple_tiling_windows();
 
@@ -522,14 +824,16 @@ mod tests {
   fn effective_master_ratio_guards_against_nan_and_infinity() {
     let ws = Workspace::mock().call();
     assert!((ws.effective_master_ratio(f32::NAN) - 0.55).abs() < 1e-6);
-    assert!((ws.effective_master_ratio(f32::INFINITY) - 0.55).abs() < 1e-6);
+    assert!(
+      (ws.effective_master_ratio(f32::INFINITY) - 0.55).abs() < 1e-6
+    );
     assert!((ws.effective_master_ratio(0.01) - 0.1).abs() < 1e-6);
     assert!((ws.effective_master_ratio(0.99) - 0.9).abs() < 1e-6);
   }
 
   #[test]
-  fn outer_gaps_does_not_treat_single_split_with_two_windows_as_single_window()
-  {
+  fn outer_gaps_does_not_treat_single_split_with_two_windows_as_single_window(
+  ) {
     let w1 = TilingWindow::mock().call();
     let w2 = TilingWindow::mock().call();
     let split = SplitContainer::mock()
@@ -611,5 +915,126 @@ mod tests {
       .map(|w| w.id())
       .collect();
     assert_eq!(ordered_ids, vec![w1.id(), w2.id(), w3.id()]);
+  }
+
+  #[test]
+  fn centered_master_places_slot_zero_in_center_with_flanking_stacks() {
+    let w0 = TilingWindow::mock().call();
+    let w1 = TilingWindow::mock().call();
+    let w2 = TilingWindow::mock().call();
+    let w3 = TilingWindow::mock().call();
+    let ws = Workspace::mock()
+      .tiling_containers(vec![
+        w0.clone().into(),
+        w1.clone().into(),
+        w2.clone().into(),
+        w3.clone().into(),
+      ])
+      .call();
+    let _monitor = Monitor::mock()
+      .bounds(Rect::from_xy(0, 0, 2000, 1000))
+      .working_area(Rect::from_xy(0, 0, 2000, 1000))
+      .workspaces(vec![ws.clone()])
+      .call();
+
+    ws.set_active_layout(TilingLayout::CenteredMaster);
+    ws.set_active_master_ratio(0.5);
+
+    let r0 = ws.computed_tiling_rect_for(w0.id()).unwrap().unwrap();
+    let r1 = ws.computed_tiling_rect_for(w1.id()).unwrap().unwrap();
+    let r2 = ws.computed_tiling_rect_for(w2.id()).unwrap().unwrap();
+    let r3 = ws.computed_tiling_rect_for(w3.id()).unwrap().unwrap();
+
+    // w0 is center master (500..1500), w2 is left stack (0..500 full
+    // height), w1 & w3 split the right stack (1500..2000, top/bottom
+    // halves).
+    assert_eq!(r0, Rect::from_xy(500, 0, 1000, 1000));
+    assert_eq!(r2, Rect::from_xy(0, 0, 500, 1000));
+    assert_eq!(r1, Rect::from_xy(1500, 0, 500, 500));
+    assert_eq!(r3, Rect::from_xy(1500, 500, 500, 500));
+  }
+
+  #[test]
+  fn grid_layout_expands_final_row_to_avoid_empty_corner() {
+    let w0 = TilingWindow::mock().call();
+    let w1 = TilingWindow::mock().call();
+    let w2 = TilingWindow::mock().call();
+    let ws = Workspace::mock()
+      .tiling_containers(vec![
+        w0.clone().into(),
+        w1.clone().into(),
+        w2.clone().into(),
+      ])
+      .call();
+    let _monitor = Monitor::mock()
+      .bounds(Rect::from_xy(0, 0, 1000, 800))
+      .working_area(Rect::from_xy(0, 0, 1000, 800))
+      .workspaces(vec![ws.clone()])
+      .call();
+
+    ws.set_active_layout(TilingLayout::Grid);
+
+    let r0 = ws.computed_tiling_rect_for(w0.id()).unwrap().unwrap();
+    let r1 = ws.computed_tiling_rect_for(w1.id()).unwrap().unwrap();
+    let r2 = ws.computed_tiling_rect_for(w2.id()).unwrap().unwrap();
+
+    // 3 windows -> 2 on top row (500px each), 1 full-width bottom row
+    // (1000px).
+    assert_eq!(r0, Rect::from_xy(0, 0, 500, 400));
+    assert_eq!(r1, Rect::from_xy(500, 0, 500, 400));
+    assert_eq!(r2, Rect::from_xy(0, 400, 1000, 400));
+  }
+
+  #[test]
+  fn scrolling_layout_pans_viewport_and_hides_off_viewport_columns() {
+    let w0 = TilingWindow::mock().call();
+    let w1 = TilingWindow::mock().call();
+    let w2 = TilingWindow::mock().call();
+    let w3 = TilingWindow::mock().call();
+    let ws = Workspace::mock()
+      .tiling_containers(vec![
+        w0.clone().into(),
+        w1.clone().into(),
+        w2.clone().into(),
+        w3.clone().into(),
+      ])
+      .call();
+    let _monitor = Monitor::mock()
+      .bounds(Rect::from_xy(0, 0, 1600, 900))
+      .working_area(Rect::from_xy(0, 0, 1600, 900))
+      .workspaces(vec![ws.clone()])
+      .call();
+
+    ws.set_active_layout(TilingLayout::Scrolling);
+    ws.set_active_scrolling_column_width(0.5); // 2 visible columns
+
+    // Focus w0 -> visible slice [0, 2): w0 & w1 visible; w2 & w3 hidden.
+    crate::commands::container::set_focused_descendant(
+      &w0.clone().into(),
+      None,
+    );
+    assert!(ws.is_scrolling_window_visible(w0.id()));
+    assert!(ws.is_scrolling_window_visible(w1.id()));
+    assert!(!ws.is_scrolling_window_visible(w2.id()));
+    assert!(!ws.is_scrolling_window_visible(w3.id()));
+    assert_eq!(
+      ws.computed_tiling_rect_for(w0.id()).unwrap().unwrap(),
+      Rect::from_xy(0, 0, 800, 900)
+    );
+    assert_eq!(
+      ws.computed_tiling_rect_for(w1.id()).unwrap().unwrap(),
+      Rect::from_xy(800, 0, 800, 900)
+    );
+
+    // Focus w3 -> viewport pans to [2, 4): w2 & w3 visible; w0 & w1
+    // hidden.
+    crate::commands::container::set_focused_descendant(
+      &w3.clone().into(),
+      None,
+    );
+    assert!(!ws.is_scrolling_window_visible(w0.id()));
+    assert!(!ws.is_scrolling_window_visible(w1.id()));
+    assert!(ws.is_scrolling_window_visible(w2.id()));
+    assert!(ws.is_scrolling_window_visible(w3.id()));
   }
 }

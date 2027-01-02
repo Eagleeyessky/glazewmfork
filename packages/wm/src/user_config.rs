@@ -47,7 +47,8 @@ impl UserConfig {
 
     let (config_value, config_str) = Self::read(&config_path)?;
 
-    let window_rules_by_event = Self::window_rules_by_event(&config_value);
+    let window_rules_by_event =
+      Self::window_rules_by_event(&config_value, config_path.parent());
 
     Ok(Self {
       path: config_path,
@@ -74,7 +75,10 @@ impl UserConfig {
     // similar to https://github.com/AlexanderThaller/format_serde_error
     let config_value: ParsedConfig = serde_yaml::from_str(&config_str)?;
 
-    for warning in Self::validate(&config_value) {
+    for warning in wm_common::validate_parsed_config(
+      &config_value,
+      config_path.parent(),
+    ) {
       tracing::warn!("Config validation warning: {warning}");
     }
 
@@ -83,165 +87,10 @@ impl UserConfig {
 
   /// Validates parsed configuration semantics and returns actionable
   /// warning messages (non-fatal so partial configs still start).
+  #[cfg(test)]
   #[must_use]
   pub fn validate(config: &ParsedConfig) -> Vec<String> {
-    let mut warnings = Vec::new();
-
-    if config.workspaces.is_empty() {
-      warnings.push("`workspaces` list is empty.".to_string());
-    }
-
-    let mut seen_workspaces = std::collections::HashSet::new();
-    for ws in &config.workspaces {
-      if !seen_workspaces.insert(ws.name.as_str()) {
-        warnings
-          .push(format!("Duplicate workspace name '{}' in config.", ws.name));
-      }
-      if let Some(ratio) = ws.master_ratio {
-        if !ratio.is_finite() || !(0.1..=0.9).contains(&ratio) {
-          warnings.push(format!(
-            "Workspace '{}' has `master_ratio` {ratio} outside 0.1..=0.9.",
-            ws.name
-          ));
-        }
-      }
-    }
-
-    let global_ratio = config.window_behavior.master_ratio;
-    if !global_ratio.is_finite() || !(0.1..=0.9).contains(&global_ratio) {
-      warnings.push(format!(
-        "`window_behavior.master_ratio` ({global_ratio}) is outside 0.1..=0.9."
-      ));
-    }
-
-    if config.animations.enabled && config.animations.duration_ms == 0 {
-      warnings.push(
-        "`animations.enabled` is true while `animations.duration_ms` is 0."
-          .to_string(),
-      );
-    }
-
-    if config.animations.duration_ms > 2000 {
-      warnings.push(format!(
-        "`animations.duration_ms` ({}) exceeds 2000ms and will be clamped.",
-        config.animations.duration_ms
-      ));
-    }
-
-    let focused_border = &config.window_effects.focused_window.border;
-    if focused_border.use_overlay && focused_border.width_px == 0 {
-      warnings.push(
-        "`window_effects.focused_window.border.width_px` is 0 while `use_overlay` is enabled."
-          .to_string(),
-      );
-    }
-    if !focused_border.glow_intensity.is_finite()
-      || !(0.0..=1.0).contains(&focused_border.glow_intensity)
-    {
-      warnings.push(format!(
-        "`window_effects.focused_window.border.glow_intensity` ({}) must be finite and within 0.0..=1.0.",
-        focused_border.glow_intensity
-      ));
-    }
-    if !focused_border.gradient_angle_deg.is_finite() {
-      warnings.push(
-        "`window_effects.focused_window.border.gradient_angle_deg` must be finite."
-          .to_string(),
-      );
-    }
-
-    let defined_modes: std::collections::HashSet<&str> = config
-      .binding_modes
-      .iter()
-      .map(|mode| mode.name.as_str())
-      .collect();
-
-    Self::validate_keybindings(
-      "keybindings",
-      &config.keybindings,
-      &defined_modes,
-      &mut warnings,
-    );
-    for mode in &config.binding_modes {
-      Self::validate_keybindings(
-        &format!("binding_modes['{}']", mode.name),
-        &mode.keybindings,
-        &defined_modes,
-        &mut warnings,
-      );
-    }
-
-    let mut seen_scratchpads = std::collections::HashSet::new();
-    for sp in &config.scratchpads {
-      if !seen_scratchpads.insert(sp.name.as_str()) {
-        warnings
-          .push(format!("Duplicate scratchpad name '{}' in config.", sp.name));
-      }
-      Self::validate_match_list(&sp.match_window, &mut warnings);
-    }
-
-    for rule in &config.window_rules {
-      Self::validate_match_list(&rule.match_window, &mut warnings);
-    }
-
-    warnings
-  }
-
-  fn validate_keybindings(
-    scope: &str,
-    keybindings: &[KeybindingConfig],
-    defined_modes: &std::collections::HashSet<&str>,
-    warnings: &mut Vec<String>,
-  ) {
-    let mut seen_bindings = Vec::new();
-    for kb in keybindings {
-      for binding in &kb.bindings {
-        if seen_bindings.contains(&binding) {
-          warnings.push(format!(
-            "Duplicate keybinding '{binding:?}' in {scope}."
-          ));
-        } else {
-          seen_bindings.push(binding);
-        }
-      }
-      for cmd in &kb.commands {
-        if let InvokeCommand::WmEnableBindingMode { name } = cmd {
-          if !defined_modes.contains(name.as_str()) {
-            warnings.push(format!(
-              "Keybinding in {scope} references undefined binding mode '{name}'."
-            ));
-          }
-        }
-      }
-    }
-  }
-
-  fn validate_match_list(
-    matches: &[WindowMatchConfig],
-    warnings: &mut Vec<String>,
-  ) {
-    let check = |field: &str, m: &Option<MatchType>, out: &mut Vec<String>| {
-      if let Some(match_type) = m {
-        if let Err(err) = match_type.validate_regex() {
-          out.push(format!("Invalid regex in `{field}`: {err}"));
-        }
-      }
-    };
-
-    for m in matches {
-      if m.window_process.is_none()
-        && m.window_class.is_none()
-        && m.window_title.is_none()
-      {
-        warnings.push(
-          "Empty `match` entry with no `window_process`, `window_class`, or `window_title` will match every window."
-            .to_string(),
-        );
-      }
-      check("window_process", &m.window_process, warnings);
-      check("window_class", &m.window_class, warnings);
-      check("window_title", &m.window_title, warnings);
-    }
+    wm_common::validate_parsed_config(config, None)
   }
 
   /// Initializes a new config file from the sample config resource.
@@ -264,7 +113,7 @@ impl UserConfig {
     let (config_value, config_str) = Self::read(&self.path)?;
 
     self.window_rules_by_event =
-      Self::window_rules_by_event(&config_value);
+      Self::window_rules_by_event(&config_value, self.path.parent());
     self.value = config_value;
     self.value_str = config_str;
 
@@ -275,12 +124,125 @@ impl UserConfig {
   fn default_window_rules(
     config_value: &ParsedConfig,
   ) -> Vec<WindowRuleConfig> {
-    let mut window_rules = Vec::new();
+    let match_proc = |p: &str| WindowMatchConfig {
+      window_process: Some(MatchType::Equals {
+        equals: p.to_string(),
+      }),
+      ..WindowMatchConfig::default()
+    };
+    let match_class = |c: &str| WindowMatchConfig {
+      window_class: Some(MatchType::Equals {
+        equals: c.to_string(),
+      }),
+      ..WindowMatchConfig::default()
+    };
+    let match_proc_class = |p: &str, c: &str| WindowMatchConfig {
+      window_process: Some(MatchType::Equals {
+        equals: p.to_string(),
+      }),
+      window_class: Some(MatchType::Equals {
+        equals: c.to_string(),
+      }),
+      ..WindowMatchConfig::default()
+    };
+    let match_proc_not_class_re =
+      |p: &str, not_re: &str| WindowMatchConfig {
+        window_process: Some(MatchType::Equals {
+          equals: p.to_string(),
+        }),
+        window_class: Some(MatchType::NotRegex {
+          not_regex: not_re.to_string(),
+        }),
+        ..WindowMatchConfig::default()
+      };
+    let match_proc_title_re =
+      |p: &str, title_re: &str| WindowMatchConfig {
+        window_process: Some(MatchType::Equals {
+          equals: p.to_string(),
+        }),
+        window_title: Some(MatchType::Regex {
+          regex: title_re.to_string(),
+        }),
+        ..WindowMatchConfig::default()
+      };
 
+    let mut window_rules = Vec::new();
     let floating_defaults =
       &config_value.window_behavior.state_defaults.floating;
 
-    // Default float rules.
+    // ── Built-in Float Rules (~45 curated Windows dialogs, tools &
+    // popouts) ─
+    let mut float_matches = vec![
+      // Windows system dialogs & utilities.
+      match_class("OperationStatusWindow"),
+      match_class("#32770"),
+      match_proc("CalculatorApp"),
+      match_proc("SnippingTool"),
+      match_proc("QuickAssist"),
+      match_proc("CredentialUIBroker"),
+      match_proc("msiexec"),
+      match_proc("SystemPropertiesAdvanced"),
+      match_proc("SystemPropertiesPerformance"),
+      match_proc("control"),
+      match_proc("Taskmgr"),
+      // Browser Picture-in-Picture popups (strictly anchored title).
+      WindowMatchConfig {
+        window_title: Some(MatchType::Regex {
+          regex: "^[Pp]icture[- ]in[- ][Pp]icture$".to_string(),
+        }),
+        window_class: Some(MatchType::Regex {
+          regex: "Chrome_WidgetWin_1|MozillaDialogClass".to_string(),
+        }),
+        ..WindowMatchConfig::default()
+      },
+      // JetBrains IDE modal/tool dialogs (IntelliJ, PyCharm, Rider, RustRover,
+      // CLion, GoLand, WebStorm, DataGrip, Android Studio).
+      match_class("SunAwtDialog"),
+      // Password managers & authenticator popups.
+      match_proc("1Password"),
+      match_proc("Bitwarden"),
+      match_proc("KeePassXC"),
+      match_proc("Proton Pass"),
+      // Compact utilities, archivers, screenshot & hardware monitors.
+      match_proc("Everything"),
+      match_proc("7zFM"),
+      match_proc("WinRAR"),
+      match_proc("TeraCopy"),
+      match_proc("ShareX"),
+      match_proc("Greenshot"),
+      match_proc("ScreenToGif"),
+      match_proc("flameshot"),
+      match_proc("qView"),
+      match_proc("QuickLook"),
+      match_proc("HWiNFO64"),
+      match_proc("MSIAfterburner"),
+      match_proc("RTSS"),
+      match_proc("cpuz"),
+      match_proc("GPU-Z"),
+      match_proc("DiskInfo64"),
+      match_proc("rufus"),
+      match_proc("WizTree64"),
+      // Communication call/popout mini-windows.
+      match_proc_title_re("Zoom", "^(Zoom|Settings|Meeting Controls|Select a window)"),
+      match_proc_title_re("ms-teams", "^(Meeting compact view|Call in progress)"),
+      match_proc_title_re("Discord", "^(Discord Popout|Discord Updater)"),
+      match_proc_title_re("slack", "^Huddle"),
+      // Gaming launchers & Steam secondary dialogs.
+      match_proc_title_re(
+        "steamwebhelper",
+        "^(Friends List|Steam Settings|Special Offers|Properties -|Add Non-Steam)",
+      ),
+      match_proc("EpicGamesLauncher"),
+      match_proc("Battle.net"),
+      match_proc("RiotClientUx"),
+      match_proc("EADesktop"),
+      match_proc("upc"),
+      match_proc("GalaxyClient"),
+      // Creative tool popups.
+      match_proc_title_re("blender", "^(Blender Preferences|Blender Render)"),
+    ];
+    float_matches.push(match_proc_class("explorer", "TaskManagerWindow"));
+
     window_rules.push(WindowRuleConfig {
       commands: vec![InvokeCommand::SetFloating {
         centered: Some(floating_defaults.centered),
@@ -290,170 +252,118 @@ impl UserConfig {
         width: None,
         height: None,
       }],
-      match_window: vec![
-        WindowMatchConfig {
-          window_class: Some(MatchType::Equals { equals:
-          // W10/W11 system dialog shown when moving and deleting files.
-          "OperationStatusWindow".to_string(),
-        }),
-          ..WindowMatchConfig::default()
-        },
-        WindowMatchConfig {
-          window_class: Some(MatchType::Equals { equals:
-          // W10/W11 system dialogs (e.g. File Explorer save/open dialog).
-          "#32770".to_string(),
-        }),
-          ..WindowMatchConfig::default()
-        },
-        WindowMatchConfig {
-          // Browser Picture-in-Picture popups: strictly anchored title
-          // match floated rather than ignored so normal browser/editor
-          // tabs mentioning "Picture-in-Picture" are never evicted.
-          window_title: Some(MatchType::Regex {
-            regex: "^[Pp]icture[- ]in[- ][Pp]icture$".to_string(),
-          }),
-          window_class: Some(MatchType::Regex {
-            regex: "Chrome_WidgetWin_1|MozillaDialogClass".to_string(),
-          }),
-          ..WindowMatchConfig::default()
-        },
-      ],
+      match_window: float_matches,
       on: vec![WindowRuleEvent::Manage],
       run_once: true,
     });
 
-    // Default ignore rules (built-in Windows compatibility preset).
+    // ── Built-in Ignore Rules (~60 curated OS shells, bars, overlays &
+    // splashes) ─
+    let mut ignore_matches = vec![
+      // Windows 10/11 Shell, Start Menu, Search, Widgets, IME & Lock Screen.
+      match_proc("SearchApp"),
+      match_proc("SearchHost"),
+      match_proc("ShellExperienceHost"),
+      match_proc("StartMenuExperienceHost"),
+      match_proc("ScreenClippingHost"),
+      match_proc("LockApp"),
+      match_proc("TextInputHost"),
+      match_proc("Widgets"),
+      match_proc("ShellHost"),
+      match_proc("CrossDeviceResume"),
+      match_proc("UserOOBEBroker"),
+      match_proc("CloudExperienceHostBroker"),
+      // Status bars, docks, flyouts & desktop widget engines.
+      match_proc("zebar"),
+      match_proc("yasb"),
+      match_proc("komorebi-bar"),
+      match_proc("Rainmeter"),
+      match_proc("TranslucentTB"),
+      match_proc("RoundedTB"),
+      match_proc("Windhawk"),
+      match_proc("EarTrumpet"),
+      match_proc("ModernFlyoutsHost"),
+      match_proc("FluentFlyout"),
+      match_proc("Monitorian"),
+      match_proc("Twinkle Tray"),
+      match_proc("TrafficMonitor"),
+      match_proc("Nexus"),
+      match_proc("Dock_64"),
+      match_proc("wallpaper32"),
+      match_proc("wallpaper64"),
+      match_proc("Lively"),
+      // Launchers, clipboard popups & command palettes.
+      match_proc("Flow.Launcher"),
+      match_proc("Keypirinha"),
+      match_proc("Listary"),
+      match_proc("ueli"),
+      match_proc("Raycast"),
+      match_proc("Ditto"),
+      match_proc("CopyQ"),
+      match_proc("EverythingToolbar"),
+      match_proc("AltSnap"),
+      WindowMatchConfig {
+        // PowerToys auxiliary UI processes (`Peek`, `ColorPicker`,
+        // `CropAndLock`, `PowerAccent`, `PowerLauncher`, `CommandPalette`).
+        window_process: Some(MatchType::Regex {
+          regex: r"^PowerToys\.(Peek|ColorPicker|CropAndLock|PowerAccent|PowerLauncher|CommandPalette)".to_string(),
+        }),
+        ..WindowMatchConfig::default()
+      },
+      WindowMatchConfig {
+        window_process: Some(MatchType::Equals {
+          equals: "PowerToys".to_string(),
+        }),
+        window_class: Some(MatchType::Regex {
+          regex: r"HwndWrapper\[PowerToys\.PowerAccent.*?\]".to_string(),
+        }),
+        ..WindowMatchConfig::default()
+      },
+      // Gaming & GPU overlays / capture HUDs.
+      match_proc("GameBar"),
+      match_proc("NVIDIA Share"),
+      match_proc("NVIDIA Overlay"),
+      match_proc("NVDisplay.Container"),
+      match_proc("Overwolf"),
+      match_proc("Medal"),
+      match_proc("SteelSeriesGG"),
+      match_proc("lghub_agent"),
+      // Steam toast popups & Discord/Electron Squirrel updaters.
+      match_proc_title_re("steamwebhelper", "^notificationtoasts"),
+      match_proc_title_re("Update", "^Discord Updater$"),
+      match_proc_title_re("Update", "^Updating "),
+      // Microsoft Office splash/helper windows (preserving `#32770` dialogs).
+      match_proc_not_class_re("EXCEL", "XLMAIN|#32770"),
+      match_proc_not_class_re("WINWORD", "OpusApp|#32770"),
+      match_proc_not_class_re("POWERPNT", "PPTFrameClass|#32770"),
+      match_proc_not_class_re("OUTLOOK", "rctrl_renwnd32|#32770"),
+      match_proc_not_class_re("ONENOTE", "Framework::CFrame|#32770"),
+      // IDE, engine & creative splash screens.
+      match_proc_title_re("devenv", "^Microsoft Visual Studio$"),
+      match_proc_class("Unity", "UnitySplashWindow"),
+      match_proc_class("UnrealEditor", "UnrealSplashWindow"),
+      match_proc_title_re("Resolve", "^DaVinci Resolve$"),
+    ];
+
+    // JetBrains splash screens (borderless `SunAwtWindow` splash before
+    // `SunAwtFrame` opens).
+    for jb_proc in [
+      "idea64",
+      "pycharm64",
+      "clion64",
+      "rider64",
+      "rustrover64",
+      "goland64",
+      "webstorm64",
+      "datagrip64",
+      "studio64",
+    ] {
+      ignore_matches.push(match_proc_class(jb_proc, "SunAwtWindow"));
+    }
+
     window_rules.push(WindowRuleConfig {
       commands: vec![InvokeCommand::Ignore],
-      match_window: vec![
-        WindowMatchConfig {
-          window_process: Some(MatchType::Equals {
-            equals: "SearchApp".to_string(),
-          }),
-          ..WindowMatchConfig::default()
-        },
-        WindowMatchConfig {
-          window_process: Some(MatchType::Equals {
-            equals: "SearchHost".to_string(),
-          }),
-          ..WindowMatchConfig::default()
-        },
-        WindowMatchConfig {
-          window_process: Some(MatchType::Equals {
-            equals: "ShellExperienceHost".to_string(),
-          }),
-          ..WindowMatchConfig::default()
-        },
-        WindowMatchConfig {
-          window_process: Some(MatchType::Equals {
-            // W10/11 start menu.
-            equals: "StartMenuExperienceHost".to_string(),
-          }),
-          ..WindowMatchConfig::default()
-        },
-        WindowMatchConfig {
-          window_process: Some(MatchType::Equals {
-            // W10/11 screen snipping tool.
-            equals: "ScreenClippingHost".to_string(),
-          }),
-          ..WindowMatchConfig::default()
-        },
-        WindowMatchConfig {
-          window_process: Some(MatchType::Equals {
-            // W11 lock screen.
-            equals: "LockApp".to_string(),
-          }),
-          ..WindowMatchConfig::default()
-        },
-        WindowMatchConfig {
-          window_process: Some(MatchType::Equals {
-            // Xbox Game Bar overlay.
-            equals: "GameBar".to_string(),
-          }),
-          ..WindowMatchConfig::default()
-        },
-        WindowMatchConfig {
-          window_process: Some(MatchType::Equals {
-            // Status bars: Zebar and YASB.
-            equals: "zebar".to_string(),
-          }),
-          ..WindowMatchConfig::default()
-        },
-        WindowMatchConfig {
-          window_process: Some(MatchType::Equals {
-            equals: "yasb".to_string(),
-          }),
-          ..WindowMatchConfig::default()
-        },
-        WindowMatchConfig {
-          // PowerToys auxiliary UI processes (`PowerToys.Peek.UI`,
-          // `PowerToys.ColorPickerUI`, `PowerToys.CropAndLock`,
-          // `PowerToys.PowerAccent`, `PowerToys.PowerLauncher`,
-          // `PowerToys.CommandPalette`).
-          window_process: Some(MatchType::Regex {
-            regex: r"^PowerToys\.(Peek|ColorPicker|CropAndLock|PowerAccent|PowerLauncher|CommandPalette)".to_string(),
-          }),
-          ..WindowMatchConfig::default()
-        },
-        WindowMatchConfig {
-          window_process: Some(MatchType::Equals {
-            equals: "PowerToys".to_string(),
-          }),
-          window_class: Some(MatchType::Regex {
-            regex: r"HwndWrapper\[PowerToys\.PowerAccent.*?\]".to_string(),
-          }),
-          ..WindowMatchConfig::default()
-        },
-        WindowMatchConfig {
-          // Microsoft Office splash/helper windows (non-main, preserving
-          // `#32770` Save/Open dialogs so the float rule handles them).
-          window_process: Some(MatchType::Equals {
-            equals: "EXCEL".to_string(),
-          }),
-          window_class: Some(MatchType::NotRegex {
-            not_regex: "XLMAIN|#32770".to_string(),
-          }),
-          ..WindowMatchConfig::default()
-        },
-        WindowMatchConfig {
-          window_process: Some(MatchType::Equals {
-            equals: "WINWORD".to_string(),
-          }),
-          window_class: Some(MatchType::NotRegex {
-            not_regex: "OpusApp|#32770".to_string(),
-          }),
-          ..WindowMatchConfig::default()
-        },
-        WindowMatchConfig {
-          window_process: Some(MatchType::Equals {
-            equals: "POWERPNT".to_string(),
-          }),
-          window_class: Some(MatchType::NotRegex {
-            not_regex: "PPTFrameClass|#32770".to_string(),
-          }),
-          ..WindowMatchConfig::default()
-        },
-        WindowMatchConfig {
-          // Steam notification toasts (`notificationtoasts_<N>_desktop`).
-          window_process: Some(MatchType::Equals {
-            equals: "steamwebhelper".to_string(),
-          }),
-          window_title: Some(MatchType::Regex {
-            regex: "^notificationtoasts".to_string(),
-          }),
-          ..WindowMatchConfig::default()
-        },
-        WindowMatchConfig {
-          // Discord updater splash.
-          window_process: Some(MatchType::Equals {
-            equals: "Update".to_string(),
-          }),
-          window_title: Some(MatchType::Equals {
-            equals: "Discord Updater".to_string(),
-          }),
-          ..WindowMatchConfig::default()
-        },
-      ],
+      match_window: ignore_matches,
       on: vec![WindowRuleEvent::Manage],
       run_once: true,
     });
@@ -463,20 +373,27 @@ impl UserConfig {
 
   fn window_rules_by_event(
     config_value: &ParsedConfig,
+    config_dir: Option<&std::path::Path>,
   ) -> HashMap<WindowRuleEvent, Vec<WindowRuleConfig>> {
     let mut window_rules_by_event = HashMap::new();
 
-    // Combine user-defined window rules with the built-in compatibility
-    // ruleset (unless disabled via `general.use_default_window_rules`).
-    let default_window_rules = if config_value.general.use_default_window_rules
-    {
-      Self::default_window_rules(config_value)
-    } else {
-      Vec::new()
-    };
+    // Load external YAML rule packs declared in `include_rules`.
+    let (included_rules, _) =
+      wm_common::load_included_rules(config_value, config_dir);
+
+    // Combine user-defined window rules, external `include_rules` packs,
+    // and the built-in 100+ Windows compatibility ruleset (unless disabled
+    // via `general.use_default_window_rules`).
+    let default_window_rules =
+      if config_value.general.use_default_window_rules {
+        Self::default_window_rules(config_value)
+      } else {
+        Vec::new()
+      };
     let all_window_rules = config_value
       .window_rules
       .iter()
+      .chain(included_rules.iter())
       .chain(default_window_rules.iter());
 
     for window_rule in all_window_rules {
@@ -623,15 +540,18 @@ impl UserConfig {
     });
   }
 
-  /// Keybinding configs that should be active for the current binding mode
-  /// and pause state.
+  /// Keybinding configs that should be active for the current binding
+  /// mode, pause state, and Game Mode / input passthrough state.
   ///
-  /// When paused, only the configs with `InvokeCommand::WmTogglePause` are
-  /// returned so that unpausing remains possible.
+  /// When paused, only configs with `InvokeCommand::WmTogglePause` are
+  /// returned so unpausing remains possible. When Game Mode / passthrough
+  /// is active, only `WmTogglePause` and `WmToggleGameMode` remain active
+  /// so all application/game shortcuts pass straight through.
   pub fn active_keybinding_configs(
     &self,
     binding_modes: &[wm_common::BindingModeConfig],
     is_paused: bool,
+    is_passthrough: bool,
   ) -> impl Iterator<Item = KeybindingConfig> {
     let source_configs = if let Some(first_mode) = binding_modes.first() {
       &first_mode.keybindings
@@ -644,6 +564,12 @@ impl UserConfig {
       if is_paused {
         kb.commands
           .contains(&wm_common::InvokeCommand::WmTogglePause)
+      } else if is_passthrough {
+        kb.commands
+          .contains(&wm_common::InvokeCommand::WmTogglePause)
+          || kb
+            .commands
+            .contains(&wm_common::InvokeCommand::WmToggleGameMode)
       } else {
         true
       }
@@ -690,7 +616,10 @@ mod tests {
     assert!(!parsed.window_effects.focused_window.backdrop.enabled);
     assert!(!parsed.animations.enabled);
     assert!(parsed.window_effects.drag_preview.enabled);
-    assert_eq!(parsed.window_behavior.layout, wm_common::TilingLayout::Manual);
+    assert_eq!(
+      parsed.window_behavior.layout,
+      wm_common::TilingLayout::Manual
+    );
     assert_eq!(parsed.scratchpads.len(), 0);
   }
 
@@ -736,14 +665,22 @@ scratchpads:
     let parsed: ParsedConfig = serde_yaml::from_str(yaml).unwrap();
     assert!(parsed.animations.enabled);
     assert_eq!(parsed.animations.duration_ms, 180);
-    assert_eq!(parsed.animations.easing, wm_common::AnimationEasing::Spring);
+    assert_eq!(
+      parsed.animations.easing,
+      wm_common::AnimationEasing::Spring
+    );
     assert_eq!(
       parsed.window_behavior.layout,
       wm_common::TilingLayout::MasterStack
     );
     assert!(parsed.window_effects.focused_window.border.use_overlay);
     assert_eq!(parsed.window_effects.focused_window.border.width_px, 4);
-    assert!(parsed.window_effects.focused_window.border.gradient_color.is_some());
+    assert!(parsed
+      .window_effects
+      .focused_window
+      .border
+      .gradient_color
+      .is_some());
     assert_eq!(parsed.scratchpads.len(), 2);
     assert_eq!(parsed.scratchpads[0].name, "term");
     assert_eq!(parsed.scratchpads[0].match_window.len(), 1);
@@ -805,7 +742,8 @@ scratchpads:
     assert!(warnings.iter().any(|w| w.contains("Empty `match`")));
 
     // Sample config itself must pass validation with zero warnings.
-    let sample: ParsedConfig = serde_yaml::from_str(SAMPLE_CONFIG).unwrap();
+    let sample: ParsedConfig =
+      serde_yaml::from_str(SAMPLE_CONFIG).unwrap();
     let sample_warnings = UserConfig::validate(&sample);
     assert!(
       sample_warnings.is_empty(),
@@ -888,5 +826,45 @@ scratchpads:
     // Excel `#32770` Save dialog floats and is NOT ignored.
     assert!(matches_rule(float_rule, "EXCEL", "#32770", "Save As"));
     assert!(!matches_rule(ignore_rule, "EXCEL", "#32770", "Save As"));
+
+    // v3.14 expanded ruleset: 100+ curated compatibility matches covering
+    // JetBrains dialogs/splashes, password managers, launchers, and
+    // overlays.
+    let total_matches: usize =
+      rules.iter().map(|r| r.match_window.len()).sum();
+    assert!(
+      total_matches >= 100,
+      "Expected 100+ built-in app rules, found {total_matches}"
+    );
+    assert!(matches_rule(
+      float_rule,
+      "rustrover64",
+      "SunAwtDialog",
+      "Settings"
+    ));
+    assert!(matches_rule(
+      ignore_rule,
+      "rustrover64",
+      "SunAwtWindow",
+      "splash"
+    ));
+    assert!(matches_rule(
+      float_rule,
+      "1Password",
+      "Chrome_WidgetWin_1",
+      "1Password"
+    ));
+    assert!(matches_rule(
+      ignore_rule,
+      "Flow.Launcher",
+      "HwndWrapper",
+      "Flow.Launcher"
+    ));
+    assert!(matches_rule(
+      ignore_rule,
+      "NVIDIA Overlay",
+      "CEF-OSC-WIDGET",
+      "NVIDIA"
+    ));
   }
 }

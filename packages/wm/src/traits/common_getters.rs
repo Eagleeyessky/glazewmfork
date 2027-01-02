@@ -139,9 +139,9 @@ pub trait CommonGetters {
       let next_child = {
         let order = current.borrow_child_focus_order();
         let children = current.borrow_children();
-        order.iter().find_map(|id| {
-          children.iter().find(|c| c.id() == *id).cloned()
-        })
+        order
+          .iter()
+          .find_map(|id| children.iter().find(|c| c.id() == *id).cloned())
       };
 
       current = next_child?;
@@ -175,7 +175,8 @@ pub trait CommonGetters {
       let order = node.borrow_child_focus_order();
       let children = node.borrow_children();
       for child_id in order.iter() {
-        if let Some(child) = children.iter().find(|c| c.id() == *child_id) {
+        if let Some(child) = children.iter().find(|c| c.id() == *child_id)
+        {
           if let Some(found) = dfs(child, root_id, should_skip) {
             return Some(found);
           }
@@ -235,6 +236,7 @@ pub trait CommonGetters {
 
   /// Zero-allocation check for whether any descendant window currently
   /// has an active drag.
+  #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
   fn has_active_drag_descendant(&self) -> bool {
     use crate::traits::WindowGetters;
 
@@ -552,14 +554,20 @@ mod tests {
     assert_eq!(ids, vec![f1.id(), w1.id()]);
 
     // Zero-alloc helpers must match iterator semantics identically.
-    assert_eq!(ws.first_focused_descendant().map(|c| c.id()), Some(f1.id()));
-    assert_eq!(ws.find_descendant_by_id(w1.id()).map(|c| c.id()), Some(w1.id()));
+    assert_eq!(
+      ws.first_focused_descendant().map(|c| c.id()),
+      Some(f1.id())
+    );
+    assert_eq!(
+      ws.find_descendant_by_id(w1.id()).map(|c| c.id()),
+      Some(w1.id())
+    );
     assert!(!ws.has_multiple_tiling_windows());
   }
 
   #[test]
-  fn first_focused_descendant_skipping_returns_workspace_for_sole_hidden_scratchpad()
-  {
+  fn first_focused_descendant_skipping_returns_workspace_for_sole_hidden_scratchpad(
+  ) {
     let scratch = NonTilingWindow::mock().title("term".to_string()).call();
     let ws = Workspace::mock()
       .non_tiling_windows(vec![scratch.clone()])
@@ -567,16 +575,16 @@ mod tests {
     let monitor = Monitor::mock().workspaces(vec![ws.clone()]).call();
 
     let hidden_id = scratch.id();
-    let focused = monitor
-      .first_focused_descendant_skipping(&|c| c.id() == hidden_id);
+    let focused =
+      monitor.first_focused_descendant_skipping(&|c| c.id() == hidden_id);
 
     // Must resolve to the workspace itself — NOT the hidden scratchpad!
     assert_eq!(focused.map(|c| c.id()), Some(ws.id()));
   }
 
   #[test]
-  fn first_focused_descendant_skipping_skips_hidden_scratchpad_to_visible_sibling()
-  {
+  fn first_focused_descendant_skipping_skips_hidden_scratchpad_to_visible_sibling(
+  ) {
     let visible = TilingWindow::mock().title("editor".to_string()).call();
     let scratch = NonTilingWindow::mock().title("term".to_string()).call();
     let ws = Workspace::mock()
@@ -594,22 +602,20 @@ mod tests {
     }
 
     let hidden_id = scratch.id();
-    let focused = monitor
-      .first_focused_descendant_skipping(&|c| c.id() == hidden_id);
+    let focused =
+      monitor.first_focused_descendant_skipping(&|c| c.id() == hidden_id);
     assert_eq!(focused.map(|c| c.id()), Some(visible.id()));
   }
 
   #[test]
-  fn first_focused_descendant_skipping_returns_workspace_for_sole_minimized_window()
-  {
+  fn first_focused_descendant_skipping_returns_workspace_for_sole_minimized_window(
+  ) {
     use crate::traits::WindowGetters;
 
     let min_win = NonTilingWindow::mock()
       .state(wm_common::WindowState::Minimized)
       .call();
-    let ws = Workspace::mock()
-      .non_tiling_windows(vec![min_win])
-      .call();
+    let ws = Workspace::mock().non_tiling_windows(vec![min_win]).call();
     let monitor = Monitor::mock().workspaces(vec![ws.clone()]).call();
 
     let focused = monitor.first_focused_descendant_skipping(&|c| {
