@@ -1,0 +1,83 @@
+# yaml-language-server: $schema=../schema/glazewm.schema.json
+# GlazeWM Fork v3.14 — Minimal Ultra-Fast Preset
+# Zero animations, crisp native DWM borders, instant focus & tiling.
+
+general:
+  focus_follows_cursor: false
+  toggle_workspace_on_refocus: true
+  hide_method: 'cloak'
+  disable_window_transitions: true
+  use_default_window_rules: true
+  auto_reload_config: true
+  mouse_controls:
+    enabled: true
+    modifier: 'alt'
+  game_mode:
+    enabled: true
+    auto_pause_on_fullscreen: true
+
+gaps:
+  scale_with_dpi: true
+  inner_gap: '6px'
+  outer_gap:
+    top: '6px'
+    right: '6px'
+    bottom: '6px'
+    left: '6px'
+
+animations:
+  enabled: false
+
+window_behavior:
+  initial_state: 'tiling'
+  layout: 'master_stack'
+  master_ratio: 0.55
+
+window_effects:
+  focused_window:
+    border:
+      enabled: true
+      use_overlay: false
+      hide_on_single_window: true
+      color: '#8dbcff'
+
+workspaces:
+  - name: '1'
+  - name: '2'
+  - name: '3'
+  - name: '4'
+  - name: '5'
+
+keybindings:
+  - commands: ['focus --direction left']
+    bindings: ['alt+h', 'alt+left']
+  - commands: ['focus --direction right']
+    bindings: ['alt+l', 'alt+right']
+  - commands: ['focus --direction up']
+    bindings: ['alt+k', 'alt+up']
+  - commands: ['focus --direction down']
+    bindings: ['alt+j', 'alt+down']
+  - commands: ['promote-master']
+    bindings: ['alt+enter']
+  - commands: ['cycle-layout']
+    bindings: ['alt+space']
+  - commands: ['toggle-tabbed']
+    bindings: ['alt+t']
+  - commands: ['toggle-monocle']
+    bindings: ['alt+m']
+  - commands: ['wm-toggle-game-mode']
+    bindings: ['alt+shift+g']
+  - commands: ['wm-toggle-pause']
+    bindings: ['alt+shift+p']
+  - commands: ['close']
+    bindings: ['alt+shift+q']
+  - commands: ['focus --workspace 1']
+    bindings: ['alt+1']
+  - commands: ['focus --workspace 2']
+    bindings: ['alt+2']
+  - commands: ['focus --workspace 3']
+    bindings: ['alt+3']
+  - commands: ['focus --workspace 4']
+    bindings: ['alt+4']
+  - commands: ['focus --workspace 5']
+    bindings: ['alt+5']

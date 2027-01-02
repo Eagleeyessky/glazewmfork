@@ -1,393 +1,167 @@
 <div align="center">
 
-> V3 is finally out - check out the changelog [here](https://github.com/glzr-io/GlazeWM/releases) 🔥
-
   <br>
-  <img src="./resources/assets/logo.svg" width="230" alt="GlazeWM logo" />
+  <img src="./resources/assets/logo.svg" width="210" alt="GlazeWM logo" />
   <br>
 
-# GlazeWM
+# GlazeWM Fork (`v3.14`)
 
-**A tiling window manager for Windows inspired by i3wm.**
+**A high-performance, visually modern tiling window manager for Windows (and macOS) — built in Rust.**
 
-[![Discord invite][discord-badge]][discord-link]
-[![Downloads][downloads-badge]][downloads-link]
-[![Good first issues][issues-badge]][issues-link]
+9 Built-In Layouts • Stateful Spring Physics • Animated Glow/Gradient Borders • Clickable Native Tab Bar • Hyprland Mouse Controls • Automatic Game Mode • 100+ Built-In App Rules • Zero-Lock Hot-Reload
 
-GlazeWM lets you easily organize windows and adjust their layout on the fly by using keyboard-driven commands.
+[Features](#-highlights-over-upstream-glazewm) •
+[Installation](#-installation) •
+[Layouts](#-built-in-tiling-layouts) •
+[Presets & Schema](#-curated-presets--json-schema) •
+[CLI & Diagnostics](#-cli--diagnostics) •
+[Configuration](#%EF%B8%8F-configuration-highlights)
 
-[Installation](#installation) •
-[Default keybindings](#default-keybindings) •
-[Config documentation](#config-documentation) •
-[FAQ](#faq) •
-[Contributing ↗](https://github.com/glzr-io/glazewm/blob/main/CONTRIBUTING.md)
-
-![Demo video][demo-video]
+![Demo video](./resources/assets/demo.webp)
 
 </div>
 
-### 🌟 Key features
+---
 
-- Simple YAML configuration
-- Multi-monitor support
-- Customizable rules for specific windows
-- Easy one-click installation
-- Integration with [Zebar](https://github.com/glzr-io/zebar) as a status bar
+## 🌟 Highlights Over Upstream GlazeWM
 
-## Installation
+- **9 Built-In Tiling Layouts**: `manual`, `dwindle` (BSP spiral), `master_stack`, **`centered_master`** (3-column ultrawide), `columns`, **`grid`** (balanced NxM with full-width final row), **`scrolling`** (Niri-style horizontal strip with multi-monitor cloak protection), **`tabbed`** (native clickable + scroll-wheel glassmorphic Win32 tab bar), and `monocle`.
+- **Analytical Framerate-Independent Spring Physics**: Closed-form damped harmonic oscillator across window tiling, focus-border glides, and drag previews — velocity-preserving on mid-flight retargets, 60–360 Hz smooth, and unconditionally stable across UAC/DWM stalls.
+- **Custom Multi-Window Overlay Borders & Full Win11 DWM Suite**:
+  - Configurable `width_px`, `corner_radius_px`, `offset_px`, 2-stop linear `gradient_color` + **continuous animated gradient rotation** (`gradient_rotation_speed_deg_per_sec`), Hyprland-style soft outer bloom glow (`glow_radius_px`, `glow_intensity`), and pixel-accurate `DWMWA_EXTENDED_FRAME_BOUNDS` frame tracking.
+  - State-coded borders (`floating_color`, `monocle_color`, `sticky_color`, binding-mode `border_color`), `hide_on_single_window` smart borders, plus Win11 `backdrop` (`mica`/`acrylic`/`tabbed`), `caption_color`, `text_color`, `dark_mode`, `corner_style`, `hide_title_bar`, and `transparency`.
+- **Hyprland-Style Mouse Controls**: Hold `alt` / `win` / `ctrl_alt` / `alt_shift` + **Left-Click** anywhere on a window to drag/swap (with translucent drop-zone previews) or **Right-Click** anywhere to resize from the nearest edge/corner — with a ~5 ns idle fast path and 125 Hz drag throttling safe for 1–8 kHz gaming mice.
+- **Automatic Game Mode & Per-App Input Passthrough**: Detects exclusive Direct3D/Vulkan fullscreen games (`SHQueryUserNotificationState`), fullscreen managed windows, and allowlisted processes (`mstsc`, `moonlight`, `parsec`, `vmware`, etc.) — automatically passing through hotkeys, hiding overlays, and suspending mouse hooks until you Alt+Tab away.
+- **Dropdown Scratchpads & Sticky Windows**: Named `toggle-scratchpad` / `move-to-scratchpad` windows with auto-launch, plus `toggle-sticky` pinned windows that follow across workspace switches.
+- **100+ Built-In Windows App Rules + External `include_rules` Packs**: Out-of-the-box compatibility for Windows 10/11 Shell, PowerToys, JetBrains IDEs, Adobe/Blender, Discord/Slack/Teams/Zoom, 1Password/Bitwarden, Flow Launcher/Everything/ShareX/Rainmeter/Zebar/YASB/Windhawk, Steam/Epic/Battle.net/Riot/NVIDIA overlays, and Browser Picture-in-Picture.
+- **Zero-Lock Hot-Reload, Diagnostics & Native Rust Setup Installer**: Debounced atomic-save-safe config watcher, `glazewm validate-config`, `glazewm doctor`, `glazewm inspect-window`, JSON Schema autocomplete, and a single-file Rust Windows installer with optional **Elevated (UIPI) Task Scheduler** launch.
 
-**The latest version of GlazeWM is downloadable via [releases](https://github.com/glzr-io/GlazeWM/releases).** Zebar can optionally be installed as well via a checkbox during installation.
+---
 
-GlazeWM is also available through several package managers:
+## 📦 Installation
 
-**Winget**
+### Native Windows Setup Installer (Recommended)
+Download `glazewm-v3.14.0-setup.exe` from [Releases](https://github.com/Eagleeyessky/glazewmfork/releases):
+- Gracefully exits any running `glazewm.exe` via IPC before upgrading (restoring all hidden windows cleanly).
+- Installs `glazewm.exe`, `glazewm-cli.exe` (added to User `PATH` as `glazewm`, preserving `REG_EXPAND_SZ`), `glazewm-watcher.exe`, Start Menu shortcut, and Windows Installed Apps uninstaller.
+- **Optional Elevated (Admin/UIPI) Mode**: Pass `--elevated` (or accept the prompt when running Setup as Administrator) to register a battery-safe Task Scheduler logon task so GlazeWM can tile elevated apps (Task Manager, Admin Terminal, installers) without UAC prompts.
 
-```sh
-winget install GlazeWM
+```powershell
+# Silent install with elevated UIPI Task Scheduler launch:
+.\glazewm-v3.14.0-setup.exe --silent --elevated
+
+# Silent uninstall (preserves ~/.glzr/glazewm/config.yaml):
+.\glazewm-v3.14.0-setup.exe --silent --uninstall
 ```
 
-**Chocolatey**
-
-```sh
-choco install glazewm
+### Build From Source
+```powershell
+git clone https://github.com/Eagleeyessky/glazewmfork.git
+cd glazewmfork
+cargo build --release --workspace
 ```
 
-**Scoop**
+---
 
-```sh
-scoop bucket add extras
-scoop install extras/glazewm
+## 🧩 Built-In Tiling Layouts
+
+Cycle with `cycle-layout`, switch directly with `set-layout --layout <name>`, or toggle overlays with `toggle-tabbed` / `toggle-monocle`:
+
+| Layout | Config Value | Best For |
+| :--- | :--- | :--- |
+| **Manual** | `manual` | Classic i3-style explicit horizontal/vertical splits |
+| **Dwindle** | `dwindle` | Hyprland/bspwm automatic golden-ratio spiral splits |
+| **Master-Stack** | `master_stack` | Primary pane (`master_ratio`) + perpendicular stack (`promote-master`) |
+| **Centered Master** | `centered_master` | Ultrawide 21:9/32:9 — centered master flanked by left & right stacks |
+| **Columns** | `columns` | Balanced side-by-side vertical columns |
+| **Grid** | `grid` | Balanced NxM grid with full-width final row (zero empty corner) |
+| **Scrolling** | `scrolling` | Niri-style horizontal strip (`scrolling_column_width`, auto-cloaks off-viewport columns for zero monitor bleed) |
+| **Tabbed** | `tabbed` | Workspace-wide native clickable & scroll-wheel glassmorphic tab bar |
+| **Monocle** | `monocle` | Full-workspace focus mode preserving underlying split proportions |
+
+---
+
+## 🎨 Curated Presets & JSON Schema
+
+Ready-to-use presets live in [`resources/presets/`](./resources/presets):
+- [`hyprland-preset.yaml`](./resources/presets/hyprland-preset.yaml) — Spring physics, animated gradient + glow borders, Alt+LMB/RMB mouse controls, Dwindle, scratchpad, Auto Game Mode.
+- [`ultrawide-preset.yaml`](./resources/presets/ultrawide-preset.yaml) — `centered_master`, `scrolling`, `grid`, and `tabbed` workspace presets with smart borders.
+- [`minimal-fast-preset.yaml`](./resources/presets/minimal-fast-preset.yaml) — Zero-animation, crisp native DWM border setup for maximum snappiness.
+
+Enable full autocomplete & hover docs in VS Code / JetBrains by adding this line to the top of your `config.yaml`:
+```yaml
+# yaml-language-server: $schema=https://raw.githubusercontent.com/Eagleeyessky/glazewmfork/main/resources/schema/glazewm.schema.json
 ```
 
-## Contributing
+---
 
-Help fix something that annoys you, or add a feature you've been wanting for a long time! Contributions are very welcome.
+## 🛠️ CLI & Diagnostics
 
-Local development and guidelines are available in the [contributing guide](https://github.com/glzr-io/glazewm/blob/main/CONTRIBUTING.md).
+```powershell
+# Validate config.yaml syntax, include_rules packs, regexes & semantics offline:
+glazewm validate-config
 
-## Default keybindings
+# Run full local diagnostics (config, live IPC, monitor/window counts, UIPI privilege level):
+glazewm doctor
 
-On the first launch of GlazeWM, a default configuration can optionally be generated.
+# Inspect the currently focused window & print ready-to-paste YAML float/ignore/passthrough rules:
+glazewm inspect-window
 
-Below is a cheat sheet of all available commands and their default keybindings.
-
-![Infographic](/resources/assets/cheatsheet.png)
-
-## Config documentation
-
-The [default config](https://github.com/glzr-io/glazewm/blob/main/resources/assets/sample-config.yaml) file is generated at `%userprofile%\.glzr\glazewm\config.yaml`.
-
-To use a different config file location, you can launch the GlazeWM executable with the CLI argument `--config="..."`, like so:
-
-```sh
-./glazewm.exe start --config="C:\<PATH_TO_CONFIG>\config.yaml"
+# Runtime layout & Game Mode commands:
+glazewm command set-layout --layout scrolling
+glazewm command set-layout --layout centered_master
+glazewm command toggle-tabbed
+glazewm command wm-toggle-game-mode
 ```
 
-Or pass a value for the `GLAZEWM_CONFIG_PATH` environment variable:
+---
 
-```sh
-setx GLAZEWM_CONFIG_PATH "C:\<PATH_TO_CONFIG>\config.yaml"
-```
-
-With the benefit of using a custom path being that you can choose a different name for the config file, such as `glazewm.yaml`.
-
-### Config: General
+## ⚙️ Configuration Highlights
 
 ```yaml
 general:
-  # Commands to run when the WM has started (e.g. to run a script or launch
-  # another application).
-  startup_commands: []
-
-  # Commands to run just before the WM is shutdown.
-  shutdown_commands: []
-
-  # Commands to run after the WM config has reloaded.
-  config_reload_commands: []
-
-  # Whether to automatically focus windows underneath the cursor.
-  focus_follows_cursor: false
-
-  # Whether to switch back and forth between the previously focused
-  # workspace when focusing the current workspace.
-  toggle_workspace_on_refocus: false
-
-  cursor_jump:
-    # Whether to automatically move the cursor on the specified trigger.
+  auto_reload_config: true
+  use_default_window_rules: true   # 100+ built-in Windows compatibility rules
+  mouse_controls:
     enabled: true
+    modifier: 'alt'                # alt | win | ctrl_alt | alt_shift
+  game_mode:
+    enabled: true
+    auto_pause_on_fullscreen: true # SHQueryUserNotificationState + fullscreen windows
+    suppress_overlays: true
+    suppress_focus_follows_cursor: true
+    suppress_mouse_controls: true
+    passthrough_processes: ['mstsc', 'moonlight', 'parsecd', 'vmware']
 
-    # Trigger for cursor jump:
-    # - 'monitor_focus': Jump when focus changes between monitors.
-    # - 'window_focus': Jump when focus changes between windows.
-    trigger: "monitor_focus"
-```
+animations:
+  enabled: true
+  duration_ms: 160
+  easing: 'spring'                 # linear | ease_out_cubic | ease_out_expo | spring
 
-### Config: Keybindings
+window_behavior:
+  layout: 'centered_master'        # manual | dwindle | master_stack | centered_master | columns | grid | scrolling | tabbed | monocle
+  master_ratio: 0.55
+  scrolling_column_width: 0.50
 
-The available keyboard shortcuts can be customized via the `keybindings` option. A keybinding consists of one or more key combinations and one or more commands to run when pressed.
+include_rules:
+  - './my-custom-rules.yaml'       # External YAML rule packs
 
-It's recommended to use the alt key for keybindings. The Windows key is unfortunately a pain to remap, since the OS reserves certain keybindings (e.g. `lwin+l`).
-
-```yaml
-keybindings:
-  # Command(s) to run.
-  - commands: ["focus --workspace 1"]
-
-    # Key combination(s) to trigger the keybinding.
-    bindings: ["alt+1"]
-
-  # Multiple commands can be run in a sequence (e.g. to move a window to a
-  # workspace + focus workspace).
-  - commands: ["move --workspace 1", "focus --workspace 1"]
-    bindings: ["alt+shift+1"]
-```
-
-**Full list of keys that can be used for keybindings:**
-
-<details>
-<summary>Keys list</summary>
-
-| Key                   | Description                                                               |
-| --------------------- | ------------------------------------------------------------------------- |
-| `a` - `z`             | Alphabetical letter keys                                                  |
-| `0` - `9`             | Number keys                                                               |
-| `numpad0` - `numpad9` | Numerical keypad keys                                                     |
-| `f1` - `f24`          | Function keys                                                             |
-| `shift`               | Either left or right SHIFT key                                            |
-| `lshift`              | The left SHIFT key                                                        |
-| `rshift`              | The right SHIFT key                                                       |
-| `control`             | Either left or right CTRL key                                             |
-| `lctrl`               | The left CTRL key                                                         |
-| `rctrl`               | The right CTRL key                                                        |
-| `alt`                 | Either left or right ALT key                                              |
-| `lalt`                | The left ALT key                                                          |
-| `ralt`                | The right ALT key                                                         |
-| `lwin`                | The left ⊞ Windows logo key                                               |
-| `rwin`                | The right ⊞ Windows logo key                                              |
-| `space`               | The spacebar key                                                          |
-| `escape`              | The ESCAPE key                                                            |
-| `back`                | The BACKSPACE key                                                         |
-| `tab`                 | The TAB key                                                               |
-| `enter`               | The ENTER key                                                             |
-| `left`                | The ← arrow key                                                           |
-| `right`               | The → arrow key                                                           |
-| `up`                  | The ↑ arrow key                                                           |
-| `down`                | The ↓ arrow key                                                           |
-| `num_lock`            | The NUM LOCK key                                                          |
-| `scroll_lock`         | The SCROLL LOCK key                                                       |
-| `caps_lock`           | The CAPS LOCK key                                                         |
-| `page_up`             | The PAGE UP key                                                           |
-| `page_down`           | The PAGE DOWN key                                                         |
-| `insert`              | The INSERT key                                                            |
-| `delete`              | The DELETE key                                                            |
-| `end`                 | The END key                                                               |
-| `home`                | The HOME key                                                              |
-| `print_screen`        | The PRINT SCREEN key                                                      |
-| `multiply`            | The `*` key (only on numpad)                                              |
-| `add`                 | The `+` key (only on numpad)                                              |
-| `subtract`            | The `-` key (only on numpad)                                              |
-| `decimal`             | The DEL key (only on numpad)                                              |
-| `divide`              | The `/` key (only on numpad)                                              |
-| `volume_up`           | The volume up key                                                         |
-| `volume_down`         | The volume down key                                                       |
-| `volume_mute`         | The volume mute key                                                       |
-| `media_next_track`    | The media next track key                                                  |
-| `media_prev_track`    | The media prev track key                                                  |
-| `media_stop`          | The media stop key                                                        |
-| `media_play_pause`    | The media play/pause key                                                  |
-| `oem_semicolon`       | The `;`/`:` key on a US standard keyboard (varies by keyboard)            |
-| `oem_question`        | The `/`/`?` key on a US standard keyboard (varies by keyboard)            |
-| `oem_tilde`           | The `` ` ``/`~` key on a US standard keyboard (varies by keyboard)        |
-| `oem_open_brackets`   | The `[`/`{` key on a US standard keyboard (varies by keyboard)            |
-| `oem_pipe`            | The `\`/`\|` key on a US standard keyboard (varies by keyboard)           |
-| `oem_close_brackets`  | The `]`/`}` key on a US standard keyboard (varies by keyboard)            |
-| `oem_quotes`          | The `'`/`"` key on a US standard keyboard (varies by keyboard)            |
-| `oem_8`               | The `` ` ``/`¬` key on a UK keyboard (varies by keyboard)                 |
-| `oem_102`             | The `\`/`\|` key next to left Shift on ISO keyboards (varies by keyboard) |
-| `oem_plus`            | The `=`/`+` key on a US standard keyboard (varies by keyboard)            |
-| `oem_comma`           | The `,`/`<` key on a US standard keyboard (varies by keyboard)            |
-| `oem_minus`           | The `-`/`_` key on a US standard keyboard (varies by keyboard)            |
-| `oem_period`          | The `.`/`>` key on a US standard keyboard (varies by keyboard)            |
-| `muhenkan`            | The 無変換 (non-convert) key for Japanese keyboard layouts                |
-| `henkan`              | The 変換 (convert) key for Japanese keyboard layouts                      |
-
-</details>
-
-If a key is not in the list above, it is likely still supported if you use its character in a keybinding (e.g. `alt+å` for the Norwegian Å character).
-
-> German and US international keyboards treat the right-side alt key differently. For these keyboard layouts, use `ralt+ctrl` instead of `ralt` to bind the right-side alt key.
-
-### Config: Gaps
-
-The gaps between windows can be changed via the `gaps` property in the config file. Inner and outer gaps are set separately.
-
-```yaml
-gaps:
-  # Gap between adjacent windows.
-  inner_gap: "20px"
-
-  # Gap between windows and the screen edge.
-  outer_gap:
-    top: "20px"
-    right: "20px"
-    bottom: "20px"
-    left: "20px"
-```
-
-### Config: Workspaces
-
-Workspaces need to be predefined via the `workspaces` property in the config file. A workspace is automatically assigned to each monitor on startup.
-
-```yaml
-workspaces:
-  # This is the unique ID for the workspace. It's used in keybinding
-  # commands, and is also the label shown in 3rd-party apps (e.g. Zebar) if
-  # `display_name` is not provided.
-  - name: "1"
-
-    # Optional override for the workspace label used in 3rd-party apps.
-    # Does not need to be unique.
-    display_name: "Work"
-
-    # Optionally force the workspace on a specific monitor if it exists.
-    # 0 is your leftmost screen, 1 is the next one to the right, and so on.
-    bind_to_monitor: 0
-
-    # Optionally prevent workspace from being deactivated when empty.
-    keep_alive: false
-```
-
-### Config: Window rules
-
-Commands can be run when a window is first launched. This is useful for adding window-specific behaviors like always starting a window as fullscreen or assigning to a specific workspace.
-
-Windows can be targeted by their process, class, and title. Multiple matching criteria can be used together to target a window more precisely.
-
-```yaml
-window_rules:
-  - commands: ["move --workspace 1"]
-    match:
-      # Move browsers to workspace 1.
-      - window_process: { regex: "msedge|brave|chrome" }
-
-  - commands: ["ignore"]
-    match:
-      # Ignores any Zebar windows.
-      - window_process: { equals: "zebar" }
-
-      # Ignores picture-in-picture windows for browsers.
-      # Note that *both* the title and class must match for the rule to run.
-      - window_title: { regex: "[Pp]icture.in.[Pp]icture" }
-        window_class: { regex: "Chrome_WidgetWin_1|MozillaDialogClass" }
-```
-
-### Config: Window effects
-
-Visual effects can be applied to windows via the `window_effects` option. Currently, colored borders are the only effect available with more to come in the future.
-
-> Note: Window effects are exclusive to Windows 11.
-
-```yaml
 window_effects:
-  # Visual effects to apply to the focused window.
   focused_window:
-    # Highlight the window with a colored border.
     border:
       enabled: true
-      color: "#0000ff"
-
-  # Visual effects to apply to non-focused windows.
-  other_windows:
-    border:
-      enabled: false
-      color: "#d3d3d3"
+      use_overlay: true
+      color: '#89b4fa'
+      gradient_color: '#cba6f7'
+      gradient_angle_deg: 45
+      gradient_rotation_speed_deg_per_sec: 45
+      glow_radius_px: 10
+      glow_intensity: 0.45
+      track_native_frame: true
 ```
 
-### Config: Window behavior
+---
 
-The `window_behavior` config option exists to customize the states that a window can be in (`tiling`, `floating`, `minimized`, and `fullscreen`).
+## 📄 License
 
-```yaml
-window_behavior:
-  # New windows are created in this state whenever possible.
-  # Allowed values: 'tiling', 'floating'.
-  initial_state: "tiling"
-
-  # Sets the default options for when a new window is created. This also
-  # changes the defaults for when the state change commands, like
-  # `set-floating`, are used without any flags.
-  state_defaults:
-    floating:
-      # Whether to center floating windows by default.
-      centered: true
-
-      # Whether to show floating windows as always on top.
-      shown_on_top: false
-
-    fullscreen:
-      # Maximize the window if possible. If the window doesn't have a
-      # maximize button, then it'll be made fullscreen normally instead.
-      maximized: false
-```
-
-### Config: Binding modes
-
-Binding modes are used to modify keybindings while GlazeWM is running.
-
-A binding mode can be enabled with `wm-enable-binding-mode --name <NAME>` and disabled with `wm-disable-binding-mode --name <NAME>`.
-
-```yaml
-binding_modes:
-  # When enabled, the focused window can be resized via arrow keys or HJKL.
-  - name: "resize"
-    keybindings:
-      - commands: ["resize --width -2%"]
-        bindings: ["h", "left"]
-      - commands: ["resize --width +2%"]
-        bindings: ["l", "right"]
-      - commands: ["resize --height +2%"]
-        bindings: ["k", "up"]
-      - commands: ["resize --height -2%"]
-        bindings: ["j", "down"]
-      # Press enter/escape to return to default keybindings.
-      - commands: ["wm-disable-binding-mode --name resize"]
-        bindings: ["escape", "enter"]
-```
-
-## FAQ
-
-**Q: How do I run GlazeWM on startup?**
-
-Right-click the GlazeWM icon in the system tray and select "Run on system startup".
-
-**Q: How can I create `<insert layout>`?**
-
-You can create custom layouts by changing the tiling direction with `alt+v`. This changes where the next window is placed _in relation to the current window_. If the current window's direction is horizontal, the new window will be placed to the right of it. If it is vertical, it will be placed below it. This also applies when moving windows; the tiling direction of the stationary window will affect where the moved window will be placed.
-
-Community-made scripts like [Dutch-Raptor/GAT-GWM](https://github.com/Dutch-Raptor/GAT-GWM) and [burgr033/GlazeWM-autotiling-python](https://github.com/burgr033/GlazeWM-autotiling-python) can be used to automatically change the tiling direction. Native support for automatic layouts isn't _currently_ supported.
-
-**Q: How do I create a rule for `<insert application>`?**
-
-To match a specific application, you need a command to execute and either the window's process name, title, or class name. For example, if you use Flow-Launcher and want to make the settings window float, you can do the following:
-
-```yaml
-window_rules:
-  - commands: ["set-floating"]
-    match:
-      - window_process: { equals: "Flow.Launcher" }
-        window_title: { equals: "Settings" }
-```
-
-Programs like Winlister or AutoHotkey's Window Spy can be useful for getting info about a window.
-
-**Q: How can I ignore GlazeWM's keybindings when `<insert application>` is focused?**
-
-This isn't currently supported, however, the keybinding `alt+shift+p` in the default config is used to disable all other keybindings until `alt+shift+p` is pressed again.
-
-[discord-badge]: https://img.shields.io/discord/1041662798196908052.svg?logo=discord&colorB=7289DA
-[discord-link]: https://discord.gg/ud6z3qjRvM
-[downloads-badge]: https://img.shields.io/github/downloads/glzr-io/glazewm/total?logo=github&logoColor=white
-[downloads-link]: https://github.com/glzr-io/glazewm/releases
-[issues-badge]: https://img.shields.io/badge/good_first_issues-7057ff
-[issues-link]: https://github.com/orgs/glzr-io/projects/4/views/1?sliceBy%5Bvalue%5D=good+first+issue
-[demo-video]: resources/assets/demo.webp
+Licensed under [GPL-3.0](./LICENSE.md). Based on [glzr-io/glazewm](https://github.com/glzr-io/glazewm).

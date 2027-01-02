@@ -24,7 +24,7 @@ const SMTO_ABORTIFHUNG: u32 = 0x0002;
 
 const VERSION: &str = match option_env!("GLAZEWM_SETUP_VERSION") {
   Some(v) => v,
-  None => "3.13.2",
+  None => "3.14.0",
 };
 
 const GLAZEWM_EXE: &[u8] = include_bytes!(env!("GLAZEWM_BIN_PATH"));
@@ -337,6 +337,7 @@ fn set_startup_entry(exe_path: &Path, enabled: bool) {
 fn perform_install(
   install_dir: &Path,
   enable_startup: bool,
+  elevated_startup: bool,
   create_desktop: bool,
   launch_after: bool,
 ) -> Result<(), String> {
@@ -383,7 +384,19 @@ fn perform_install(
   // Add CLI folder to User PATH & register uninstaller.
   update_user_path(&cli_dir, true);
   register_uninstall(install_dir, &uninstall_exe, &icon_path);
-  set_startup_entry(&exe_path, enable_startup);
+  if enable_startup && elevated_startup {
+    if set_elevated_scheduled_task(&exe_path, true) {
+      // Remove standard Run key so GlazeWM does not double-launch at logon.
+      set_startup_entry(&exe_path, false);
+    } else {
+      // Fall back to standard Run key if Task Scheduler registration failed
+      // (e.g. non-elevated silent run).
+      set_startup_entry(&exe_path, true);
+    }
+  } else {
+    let _ = set_elevated_scheduled_task(&exe_path, false);
+    set_startup_entry(&exe_path, enable_startup);
+  }
 
   if let Some(sm_lnk) = start_menu_shortcut_path() {
     create_shortcut(&sm_lnk, &exe_path, install_dir, &icon_path);
@@ -415,6 +428,7 @@ fn perform_uninstall(install_dir: &Path) -> Result<bool, String> {
   let cli_dir = install_dir.join("cli");
   update_user_path(&cli_dir, false);
   set_startup_entry(&install_dir.join("glazewm.exe"), false);
+  let _ = set_elevated_scheduled_task(&install_dir.join("glazewm.exe"), false);
 
   let _ = run_hidden(
     "reg.exe",
@@ -458,19 +472,72 @@ fn perform_uninstall(install_dir: &Path) -> Result<bool, String> {
   Ok(self_inside_dir)
 }
 
-/// Spawns a hidden `cmd.exe` self-cleanup using `raw_arg` (avoiding MSVC
-/// `\"` quote escaping) right before process exit so `uninstall.exe` and
-/// the empty `install_dir` are deleted cleanly without ever touching
-/// unrelated user files.
+/// Creates or removes a Windows Task Scheduler logon task (`\GlazeWM`)
+/// configured with `Highest` privileges and battery-safe settings so
+/// GlazeWM can tile elevated Admin apps (Task Manager, Admin Terminal)
+/// with zero UAC prompts.
+fn set_elevated_scheduled_task(exe_path: &Path, enable: bool) -> bool {
+  if !enable {
+    return run_hidden(
+      "schtasks.exe",
+      &["/Delete", "/TN", "GlazeWM", "/F"],
+    );
+  }
+
+  const REGISTER_SCRIPT: &str = "\
+$exe = $env:GLAZEWM_TASK_EXE; \
+if (-not $exe) { exit 1 }; \
+$action = New-ScheduledTaskAction -Execute $exe; \
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; \
+$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest; \
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew; \
+Register-ScheduledTask -TaskName 'GlazeWM' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null";
+
+  Command::new("powershell.exe")
+    .args([
+      "-NoProfile",
+      "-NonInteractive",
+      "-WindowStyle",
+      "Hidden",
+      "-Command",
+      REGISTER_SCRIPT,
+    ])
+    .env("GLAZEWM_TASK_EXE", exe_path)
+    .creation_flags(CREATE_NO_WINDOW)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .status()
+    .is_ok_and(|s| s.success())
+}
+
+/// Spawns a hidden PowerShell self-cleanup right before process exit so
+/// `uninstall.exe` and the empty `install_dir` are deleted cleanly without
+/// interpolating paths into any command line (immune to `&`, `|`, `^`, `%`,
+/// quotes, or Unicode in `install_dir`) and without ever touching unrelated
+/// user files (`Directory::Delete(..., $false)` is strictly non-recursive).
 fn schedule_self_cleanup(install_dir: &Path) {
   let uninstall_exe = install_dir.join("uninstall.exe");
-  let raw = format!(
-    "/C ping 127.0.0.1 -n 3 > NUL & del /F /Q \"{}\" & rmdir \"{}\"",
-    uninstall_exe.display(),
-    install_dir.display()
-  );
-  let _ = Command::new("cmd.exe")
-    .raw_arg(&raw)
+  const CLEANUP_SCRIPT: &str = "\
+Start-Sleep -Seconds 2; \
+if ($env:GLAZEWM_CLEANUP_EXE) { \
+  Remove-Item -LiteralPath $env:GLAZEWM_CLEANUP_EXE -Force -ErrorAction SilentlyContinue \
+}; \
+if ($env:GLAZEWM_CLEANUP_DIR) { \
+  try { [System.IO.Directory]::Delete($env:GLAZEWM_CLEANUP_DIR, $false) } catch {} \
+}";
+
+  let _ = Command::new("powershell.exe")
+    .args([
+      "-NoProfile",
+      "-NonInteractive",
+      "-WindowStyle",
+      "Hidden",
+      "-Command",
+      CLEANUP_SCRIPT,
+    ])
+    .env("GLAZEWM_CLEANUP_EXE", &uninstall_exe)
+    .env("GLAZEWM_CLEANUP_DIR", install_dir)
     .creation_flags(CREATE_NO_WINDOW)
     .stdin(Stdio::null())
     .stdout(Stdio::null())
@@ -484,6 +551,7 @@ fn main() {
   let mut silent = false;
   let mut uninstall = false;
   let mut no_startup = false;
+  let mut elevated = false;
   let mut desktop_shortcut = false;
   let mut no_launch = false;
   let mut custom_dir: Option<PathBuf> = None;
@@ -494,6 +562,7 @@ fn main() {
       "--silent" | "/S" | "/s" => silent = true,
       "--uninstall" | "/U" | "/u" => uninstall = true,
       "--no-startup" => no_startup = true,
+      "--elevated" => elevated = true,
       "--desktop-shortcut" => desktop_shortcut = true,
       "--no-launch" => no_launch = true,
       "--dir" if i + 1 < args.len() => {
@@ -575,8 +644,8 @@ fn main() {
     return;
   }
 
-  let (enable_startup, create_desktop, launch_after) = if silent {
-    (!no_startup, desktop_shortcut, !no_launch)
+  let (enable_startup, elevated_startup, create_desktop, launch_after) = if silent {
+    (!no_startup, elevated, desktop_shortcut, !no_launch)
   } else {
     let welcome = format!(
       "Install GlazeWM v{VERSION}?\n\n\
@@ -602,10 +671,27 @@ fn main() {
         MB_YESNO | MB_ICONQUESTION,
       ) == IDYES;
 
-    (startup, desktop_shortcut, !no_launch)
+    let run_elevated = startup
+      && (elevated
+        || msg_box(
+          &title,
+          "Launch GlazeWM with highest privileges (Admin/UIPI) via Task Scheduler?\n\n\
+           Recommended if you want GlazeWM to tile elevated apps (Task Manager,\n\
+           Admin Terminal, installers) without UAC prompts.\n\n\
+           (Requires running this installer as Administrator to register the task.)",
+          MB_YESNO | MB_ICONQUESTION,
+        ) == IDYES);
+
+    (startup, run_elevated, desktop_shortcut, !no_launch)
   };
 
-  match perform_install(&install_dir, enable_startup, create_desktop, launch_after) {
+  match perform_install(
+    &install_dir,
+    enable_startup,
+    elevated_startup,
+    create_desktop,
+    launch_after,
+  ) {
     Ok(()) => {
       if !silent {
         let done = format!(

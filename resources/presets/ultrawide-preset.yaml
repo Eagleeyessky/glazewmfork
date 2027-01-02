@@ -1,0 +1,113 @@
+# yaml-language-server: $schema=../schema/glazewm.schema.json
+# GlazeWM Fork v3.14 — Ultrawide (21:9 & 32:9) Productivity Preset
+# Features: CenteredMaster 3-column default, Niri-style Scrolling strip,
+# balanced Grid, clickable Tabbed layout, smart borders, and Spring physics.
+
+general:
+  toggle_workspace_on_refocus: true
+  hide_method: 'cloak'
+  disable_window_transitions: true
+  use_default_window_rules: true
+  auto_reload_config: true
+  mouse_controls:
+    enabled: true
+    modifier: 'alt'
+  game_mode:
+    enabled: true
+    auto_pause_on_fullscreen: true
+
+gaps:
+  scale_with_dpi: true
+  inner_gap: '12px'
+  outer_gap:
+    top: '12px'
+    right: '16px'
+    bottom: '12px'
+    left: '16px'
+
+animations:
+  enabled: true
+  duration_ms: 150
+  easing: 'spring'
+
+window_behavior:
+  initial_state: 'tiling'
+  layout: 'centered_master'
+  master_ratio: 0.50
+  scrolling_column_width: 0.34
+
+window_effects:
+  focused_window:
+    border:
+      enabled: true
+      use_overlay: true
+      hide_on_single_window: true
+      color: '#74c7ec'
+      gradient_color: '#94e2d5'
+      width_px: 3
+      corner_radius_px: 8
+      glow_radius_px: 6
+      glow_intensity: 0.35
+      track_native_frame: true
+
+workspaces:
+  - name: '1'
+    display_name: 'Code'
+    layout: 'centered_master'
+    master_ratio: 0.52
+  - name: '2'
+    display_name: 'Web'
+    layout: 'scrolling'
+    scrolling_column_width: 0.50
+  - name: '3'
+    display_name: 'Comms'
+    layout: 'grid'
+  - name: '4'
+    display_name: 'Docs'
+    layout: 'tabbed'
+  - name: '5'
+    display_name: 'Media'
+
+keybindings:
+  - commands: ['focus --direction left']
+    bindings: ['alt+h', 'alt+left']
+  - commands: ['focus --direction right']
+    bindings: ['alt+l', 'alt+right']
+  - commands: ['focus --direction up']
+    bindings: ['alt+k', 'alt+up']
+  - commands: ['focus --direction down']
+    bindings: ['alt+j', 'alt+down']
+  - commands: ['promote-master']
+    bindings: ['alt+enter']
+  - commands: ['adjust-master-ratio --delta -0.05']
+    bindings: ['alt+minus']
+  - commands: ['adjust-master-ratio --delta +0.05']
+    bindings: ['alt+equal']
+  - commands: ['set-layout --layout centered_master']
+    bindings: ['alt+ctrl+1']
+  - commands: ['set-layout --layout scrolling']
+    bindings: ['alt+ctrl+2']
+  - commands: ['set-layout --layout grid']
+    bindings: ['alt+ctrl+3']
+  - commands: ['toggle-tabbed']
+    bindings: ['alt+t']
+  - commands: ['toggle-monocle']
+    bindings: ['alt+m']
+  - commands: ['cycle-layout']
+    bindings: ['alt+space']
+  - commands: ['wm-toggle-game-mode']
+    bindings: ['alt+shift+g']
+  - commands: ['wm-toggle-pause']
+    bindings: ['alt+shift+p']
+  - commands: ['close']
+    bindings: ['alt+shift+q']
+  - commands: ['focus --workspace 1']
+    bindings: ['alt+1']
+  - commands: ['focus --workspace 2']
+    bindings: ['alt+2']
+  - commands: ['focus --workspace 3']
+    bindings: ['alt+3']
+  - commands: ['focus --workspace 4']
+    bindings: ['alt+4']
+  - commands: ['focus --workspace 5']
+    bindings: ['alt+5']

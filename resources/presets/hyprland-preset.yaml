@@ -1,0 +1,158 @@
+# yaml-language-server: $schema=../schema/glazewm.schema.json
+# GlazeWM Fork v3.14 — Hyprland-Inspired Showcase Preset
+# Features: Spring physics, animated 2-stop gradient + soft outer glow borders,
+# Hyprland Alt+LMB/RMB anywhere drag/resize, Dwindle spiral, Auto Game Mode,
+# and a dropdown terminal scratchpad.
+
+general:
+  focus_follows_cursor: false
+  toggle_workspace_on_refocus: true
+  hide_method: 'cloak'
+  show_all_in_taskbar: false
+  disable_window_transitions: true
+  use_default_window_rules: true
+  auto_reload_config: true
+
+  mouse_controls:
+    enabled: true
+    modifier: 'alt'
+
+  game_mode:
+    enabled: true
+    auto_pause_on_fullscreen: true
+    suppress_overlays: true
+    suppress_focus_follows_cursor: true
+    suppress_mouse_controls: true
+    passthrough_processes:
+      - 'mstsc'
+      - 'moonlight'
+      - 'parsecd'
+      - 'vmware'
+      - 'VirtualBoxVM'
+
+gaps:
+  scale_with_dpi: true
+  inner_gap: '10px'
+  outer_gap:
+    top: '10px'
+    right: '10px'
+    bottom: '10px'
+    left: '10px'
+
+animations:
+  enabled: true
+  duration_ms: 170
+  easing: 'spring'
+  max_fps: 0
+
+window_behavior:
+  initial_state: 'tiling'
+  layout: 'dwindle'
+  master_ratio: 0.55
+  scrolling_column_width: 0.5
+
+window_effects:
+  focused_window:
+    border:
+      enabled: true
+      use_overlay: true
+      color: '#89b4fa'
+      gradient_color: '#cba6f7'
+      gradient_angle_deg: 45
+      gradient_rotation_speed_deg_per_sec: 45
+      floating_color: '#f9e2af'
+      monocle_color: '#a6e3a1'
+      sticky_color: '#f38ba8'
+      width_px: 3
+      corner_radius_px: 10
+      glow_radius_px: 10
+      glow_intensity: 0.45
+      track_native_frame: true
+    corner_style:
+      enabled: true
+      style: 'rounded'
+  other_windows:
+    border:
+      enabled: true
+      use_overlay: false
+      color: '#313244'
+    transparency:
+      enabled: true
+      opacity: '94%'
+
+scratchpads:
+  - name: 'terminal'
+    match:
+      - window_process: { equals: 'WindowsTerminal' }
+    command: 'wt'
+    width: '72%'
+    height: '62%'
+    centered: true
+    shown_on_top: true
+
+workspaces:
+  - name: '1'
+  - name: '2'
+  - name: '3'
+  - name: '4'
+  - name: '5'
+  - name: '6'
+  - name: '7'
+  - name: '8'
+  - name: '9'
+
+keybindings:
+  - commands: ['focus --direction left']
+    bindings: ['alt+h', 'alt+left']
+  - commands: ['focus --direction right']
+    bindings: ['alt+l', 'alt+right']
+  - commands: ['focus --direction up']
+    bindings: ['alt+k', 'alt+up']
+  - commands: ['focus --direction down']
+    bindings: ['alt+j', 'alt+down']
+  - commands: ['swap-window --direction left']
+    bindings: ['alt+shift+h', 'alt+shift+left']
+  - commands: ['swap-window --direction right']
+    bindings: ['alt+shift+l', 'alt+shift+right']
+  - commands: ['swap-window --direction up']
+    bindings: ['alt+shift+k', 'alt+shift+up']
+  - commands: ['swap-window --direction down']
+    bindings: ['alt+shift+j', 'alt+shift+down']
+  - commands: ['cycle-layout']
+    bindings: ['alt+space']
+  - commands: ['toggle-tabbed']
+    bindings: ['alt+t']
+  - commands: ['toggle-monocle']
+    bindings: ['alt+m']
+  - commands: ['toggle-floating --centered']
+    bindings: ['alt+shift+space']
+  - commands: ['toggle-sticky']
+    bindings: ['alt+s']
+  - commands: ['toggle-scratchpad --name terminal']
+    bindings: ['alt+grave']
+  - commands: ['wm-toggle-game-mode']
+    bindings: ['alt+shift+g']
+  - commands: ['wm-toggle-pause']
+    bindings: ['alt+shift+p']
+  - commands: ['close']
+    bindings: ['alt+shift+q']
+  - commands: ['focus --workspace 1']
+    bindings: ['alt+1']
+  - commands: ['focus --workspace 2']
+    bindings: ['alt+2']
+  - commands: ['focus --workspace 3']
+    bindings: ['alt+3']
+  - commands: ['focus --workspace 4']
+    bindings: ['alt+4']
+  - commands: ['focus --workspace 5']
+    bindings: ['alt+5']
+  - commands: ['move --workspace 1', 'focus --workspace 1']
+    bindings: ['alt+shift+1']
+  - commands: ['move --workspace 2', 'focus --workspace 2']
+    bindings: ['alt+shift+2']
+  - commands: ['move --workspace 3', 'focus --workspace 3']
+    bindings: ['alt+shift+3']
+  - commands: ['move --workspace 4', 'focus --workspace 4']
+    bindings: ['alt+shift+4']
+  - commands: ['move --workspace 5', 'focus --workspace 5']
+    bindings: ['alt+shift+5']
