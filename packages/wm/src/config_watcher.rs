@@ -44,7 +44,8 @@ impl ConfigWatcher {
   }
 
   /// Records that `content` was successfully loaded (prevents a manual
-  /// `wm-reload-config` from immediately re-triggering an automatic reload).
+  /// `wm-reload-config` from immediately re-triggering an automatic
+  /// reload).
   pub fn mark_loaded(&mut self, content: &str) {
     self.last_loaded_hash = Some(fnv1a_64(content.as_bytes()));
     self.last_failed_hash = None;
@@ -70,7 +71,8 @@ impl ConfigWatcher {
   }
 
   /// Polls the config file on disk and returns `Some(content_hash)` once a
-  /// genuinely changed, non-empty file has settled for at least `debounce`.
+  /// genuinely changed, non-empty file has settled for at least
+  /// `debounce`.
   pub fn poll(&mut self, now: Instant) -> Option<u64> {
     let meta = std::fs::metadata(&self.path).ok()?;
     let len = meta.len();
@@ -174,8 +176,8 @@ mod tests {
     watcher.mark_failed_from_disk(hash);
     assert_eq!(watcher.poll(t1 + Duration::from_millis(1500)), None);
 
-    // Subsequent valid edit triggers reload cleanly and `mark_loaded` clears
-    // pending state.
+    // Subsequent valid edit triggers reload cleanly and `mark_loaded`
+    // clears pending state.
     let fixed = "general:\n  focus_follows_cursor: false\n";
     std::fs::write(&path, fixed).unwrap();
     let t2 = t1 + Duration::from_secs(2);

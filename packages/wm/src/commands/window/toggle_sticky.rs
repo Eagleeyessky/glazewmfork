@@ -15,8 +15,8 @@ use crate::{
 };
 
 /// Pins or unpins the subject window as sticky so it automatically follows
-/// across workspace switches on its monitor (ideal for `PiP` videos, notes,
-/// or chat windows).
+/// across workspace switches on its monitor (ideal for `PiP` videos,
+/// notes, or chat windows).
 pub fn toggle_sticky(
   subject_container: &Container,
   state: &mut WmState,

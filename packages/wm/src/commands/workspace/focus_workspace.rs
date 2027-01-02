@@ -63,7 +63,8 @@ pub fn focus_workspace(
 
     // Determine focus intent *before* relocating sticky windows so an
     // unfocused sticky window (e.g. a PiP video) does not steal focus by
-    // getting pushed onto the front of `target_workspace.child_focus_order`.
+    // getting pushed onto the front of
+    // `target_workspace.child_focus_order`.
     let focused_sticky = state
       .focused_container()
       .filter(|c| state.sticky_windows.contains(&c.id()));
@@ -74,7 +75,11 @@ pub fn focus_workspace(
 
     // Relocate any sticky windows pinned on `displayed_workspace` onto
     // `target_workspace` so they stay visible across workspace switches.
-    relocate_sticky_windows(&displayed_workspace, &target_workspace, state);
+    relocate_sticky_windows(
+      &displayed_workspace,
+      &target_workspace,
+      state,
+    );
 
     // Keep focus on the sticky window only if it was already focused;
     // otherwise focus whichever visible window last had focus in

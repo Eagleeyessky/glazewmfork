@@ -111,9 +111,12 @@ pub fn unmanage_window(
   }
 
   // Refresh native tab bar if a fullscreen window closed on a `Tabbed`
-  // workspace (even if it wasn't focused) so the tab bar reappears cleanly.
+  // workspace (even if it wasn't focused) so the tab bar reappears
+  // cleanly.
   if matches!(window.state(), WindowState::Fullscreen(_))
-    && workspace.as_ref().is_some_and(crate::models::Workspace::is_tabbed)
+    && workspace
+      .as_ref()
+      .is_some_and(crate::models::Workspace::is_tabbed)
   {
     state.pending_sync.queue_tab_bar_update();
   }

@@ -47,7 +47,10 @@ fn set_tiling_window_size(
   state: &mut WmState,
 ) -> anyhow::Result<()> {
   // Preserve underlying split proportions when in Monocle or Tabbed mode.
-  if window.workspace().is_some_and(|ws| ws.is_monocle_or_tabbed()) {
+  if window
+    .workspace()
+    .is_some_and(|ws| ws.is_monocle_or_tabbed())
+  {
     return Ok(());
   }
 
@@ -108,7 +111,8 @@ fn set_tiling_window_length(
         {
           let top_children: Vec<_> = workspace.tiling_children().collect();
           if top_children.len() == 2 {
-            workspace.set_active_master_ratio(top_children[0].tiling_size());
+            workspace
+              .set_active_master_ratio(top_children[0].tiling_size());
           }
         }
       }

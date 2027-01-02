@@ -11,7 +11,9 @@ use crate::{
     workspace::{activate_workspace, repair_master_stack_after_removal},
   },
   models::{WindowContainer, WorkspaceTarget},
-  traits::{CommonGetters, PositionGetters, TilingSizeGetters, WindowGetters},
+  traits::{
+    CommonGetters, PositionGetters, TilingSizeGetters, WindowGetters,
+  },
   user_config::UserConfig,
   wm_state::WmState,
 };
@@ -94,8 +96,9 @@ pub fn move_window_to_workspace(
     // Update per-workspace gaps for tiling windows and insert according
     // to the destination workspace's active autotiling layout.
     if let WindowContainer::TilingWindow(tiling_window) = &window {
-      tiling_window
-        .set_gaps_config(target_workspace.effective_gaps(&config.value.gaps));
+      tiling_window.set_gaps_config(
+        target_workspace.effective_gaps(&config.value.gaps),
+      );
       let (target_parent, target_index) =
         layout_insertion_target(&target_workspace, None, config)?;
       move_container_within_tree(

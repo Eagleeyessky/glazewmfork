@@ -5,6 +5,10 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
 
+concurrency:
+  group: lint-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint-check:
     strategy:
@@ -38,3 +42,26 @@ jobs:
       # Clippy itself runs `cargo check`, so this will also check for compilation errors.
       - name: Check linting (clippy)
         run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Run unit tests (Windows)
+        if: matrix.platform == 'windows-latest'
+        run: cargo test --workspace -- --test-threads=1
+
+      - name: Run unit tests (macOS)
+        if: matrix.platform == 'macos-latest'
+        run: cargo test --workspace --exclude wm-watcher --exclude wm-platform -- --test-threads=1
+
+      - name: Check standalone setup installer
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP "setup_check"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          Set-Content -Path (Join-Path $tmp "dummy.bin") -Value "stub" -NoNewline
+          $env:GLAZEWM_BIN_PATH = Join-Path $tmp "dummy.bin"
+          $env:GLAZEWM_CLI_BIN_PATH = Join-Path $tmp "dummy.bin"
+          $env:GLAZEWM_WATCHER_BIN_PATH = Join-Path $tmp "dummy.bin"
+          $env:GLAZEWM_CONFIG_PATH = (Resolve-Path "resources/assets/sample-config.yaml").Path
+          $env:GLAZEWM_ICON_PATH = (Resolve-Path "resources/assets/icon.ico").Path
+          $env:GLAZEWM_SETUP_VERSION = "3.14.0"
+          rustc --edition 2021 -D warnings --crate-type bin -o (Join-Path $tmp "glazewm_setup.exe") resources/setup/glazewm_setup.rs

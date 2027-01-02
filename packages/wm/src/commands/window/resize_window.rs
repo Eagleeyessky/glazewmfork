@@ -16,7 +16,9 @@ pub fn resize_window(
   // Ignore tiling resize requests in Monocle or Tabbed layout so hidden
   // underlying split proportions are preserved cleanly.
   if window.is_tiling_window()
-    && window.workspace().is_some_and(|ws| ws.is_monocle_or_tabbed())
+    && window
+      .workspace()
+      .is_some_and(|ws| ws.is_monocle_or_tabbed())
   {
     return Ok(());
   }

@@ -39,11 +39,21 @@ pub fn move_to_scratchpad(
   let scratchpad_cfg = find_scratchpad_config(name, config).cloned();
   let floating_cfg = FloatingStateConfig {
     centered: scratchpad_cfg.as_ref().map_or(
-      config.value.window_behavior.state_defaults.floating.centered,
+      config
+        .value
+        .window_behavior
+        .state_defaults
+        .floating
+        .centered,
       |c| c.centered,
     ),
     shown_on_top: scratchpad_cfg.as_ref().map_or(
-      config.value.window_behavior.state_defaults.floating.shown_on_top,
+      config
+        .value
+        .window_behavior
+        .state_defaults
+        .floating
+        .shown_on_top,
       |c| c.shown_on_top,
     ),
   };
@@ -71,9 +81,8 @@ pub fn move_to_scratchpad(
         .container_by_id(prev_id)
         .and_then(|c| c.as_window_container().ok())
       {
-        let on_displayed_ws = prev_window
-          .workspace()
-          .is_some_and(|ws| ws.is_displayed());
+        let on_displayed_ws =
+          prev_window.workspace().is_some_and(|ws| ws.is_displayed());
         if on_displayed_ws {
           prev_window.set_display_state(DisplayState::Shown);
           #[cfg(target_os = "windows")]
@@ -105,7 +114,8 @@ pub fn move_to_scratchpad(
 }
 
 /// Toggles visibility of a named dropdown scratchpad window on the focused
-/// workspace, launching its configured command if no matching window exists.
+/// workspace, launching its configured command if no matching window
+/// exists.
 pub fn toggle_scratchpad(
   name: &str,
   state: &mut WmState,
@@ -163,11 +173,21 @@ pub fn toggle_scratchpad(
     } else {
       let floating_cfg = FloatingStateConfig {
         centered: scratchpad_cfg.as_ref().map_or(
-          config.value.window_behavior.state_defaults.floating.centered,
+          config
+            .value
+            .window_behavior
+            .state_defaults
+            .floating
+            .centered,
           |c| c.centered,
         ),
         shown_on_top: scratchpad_cfg.as_ref().map_or(
-          config.value.window_behavior.state_defaults.floating.shown_on_top,
+          config
+            .value
+            .window_behavior
+            .state_defaults
+            .floating
+            .shown_on_top,
           |c| c.shown_on_top,
         ),
       };
@@ -269,11 +289,21 @@ fn show_scratchpad_window(
   state.hidden_scratchpads.remove(&window.id());
 
   let centered = scratchpad_cfg.map_or(
-    config.value.window_behavior.state_defaults.floating.centered,
+    config
+      .value
+      .window_behavior
+      .state_defaults
+      .floating
+      .centered,
     |c| c.centered,
   );
   let shown_on_top = scratchpad_cfg.map_or(
-    config.value.window_behavior.state_defaults.floating.shown_on_top,
+    config
+      .value
+      .window_behavior
+      .state_defaults
+      .floating
+      .shown_on_top,
     |c| c.shown_on_top,
   );
 
@@ -357,11 +387,7 @@ fn find_scratchpad_config<'a>(
   name: &str,
   config: &'a UserConfig,
 ) -> Option<&'a ScratchpadConfig> {
-  config
-    .value
-    .scratchpads
-    .iter()
-    .find(|cfg| cfg.name == name)
+  config.value.scratchpads.iter().find(|cfg| cfg.name == name)
 }
 
 /// Finds an existing managed window matching a `ScratchpadConfig`'s
@@ -445,8 +471,8 @@ mod tests {
   }
 
   #[test]
-  fn find_unclaimed_matching_window_never_steals_already_claimed_scratchpad()
-  {
+  fn find_unclaimed_matching_window_never_steals_already_claimed_scratchpad(
+  ) {
     let w1: WindowContainer = TilingWindow::mock()
       .process_name("wezterm-gui".to_string())
       .title("scratch-1".to_string())
@@ -472,8 +498,7 @@ mod tests {
 
     // When both are claimed, returns `None` rather than stealing.
     claimed.insert(w2.id());
-    assert!(
-      find_unclaimed_matching_window(vec![w1, w2], &claimed, &cfg).is_none()
-    );
+    assert!(find_unclaimed_matching_window(vec![w1, w2], &claimed, &cfg)
+      .is_none());
   }
 }

@@ -9,8 +9,8 @@ use crate::{
     container::{
       enforce_master_ratio, flatten_child_split_containers,
       flatten_split_container, move_container_within_tree, promote_master,
-      resize_tiling_container, set_focused_descendant, swap_tiling_windows,
-      wrap_in_split_container,
+      resize_tiling_container, set_focused_descendant,
+      swap_tiling_windows, wrap_in_split_container,
     },
     window::layout_insertion_target,
     workspace::repair_master_stack_after_removal,
@@ -85,7 +85,8 @@ fn move_tiling_window(
   if active_layout == TilingLayout::Tabbed {
     if matches!(direction, Direction::Left | Direction::Right) {
       let tabs = workspace.tiling_windows_in_order();
-      if let Some(idx) = tabs.iter().position(|w| w.id() == window_to_move.id())
+      if let Some(idx) =
+        tabs.iter().position(|w| w.id() == window_to_move.id())
       {
         let swap_idx = match direction {
           Direction::Left if idx > 0 => Some(idx - 1),
@@ -393,8 +394,9 @@ fn move_to_workspace_in_direction(
     let focus_target = state.focus_target_after_removal(window_to_move);
 
     if let WindowContainer::TilingWindow(tiling_window) = window_to_move {
-      tiling_window
-        .set_gaps_config(target_workspace.effective_gaps(&config.value.gaps));
+      tiling_window.set_gaps_config(
+        target_workspace.effective_gaps(&config.value.gaps),
+      );
 
       let target_layout = target_workspace
         .effective_layout(config.value.window_behavior.layout);

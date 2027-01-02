@@ -113,7 +113,10 @@ mod tests {
     let stack2 = TilingWindow::mock().call();
     let stack = SplitContainer::mock()
       .tiling_direction(TilingDirection::Vertical)
-      .tiling_containers(vec![stack1.clone().into(), stack2.clone().into()])
+      .tiling_containers(vec![
+        stack1.clone().into(),
+        stack2.clone().into(),
+      ])
       .call();
 
     let ws = Workspace::mock()
@@ -125,8 +128,8 @@ mod tests {
     master.set_tiling_size(0.6);
     stack.set_tiling_size(0.4);
 
-    // Detaching `stack2` must flatten the 1-child `stack` split so `stack1`
-    // becomes a direct child of `ws` with size 0.4.
+    // Detaching `stack2` must flatten the 1-child `stack` split so
+    // `stack1` becomes a direct child of `ws` with size 0.4.
     detach_container(stack2.into()).unwrap();
 
     assert_eq!(ws.children().len(), 2);

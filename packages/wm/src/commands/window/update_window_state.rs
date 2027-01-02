@@ -66,9 +66,9 @@ fn set_tiling(
   // workspace, and the workspace is in `Manual` layout (in autotiling
   // layouts like `MasterStack`/`Dwindle`/`Columns`, always re-insert
   // cleanly according to the active layout).
-  let is_manual_layout =
-    workspace.effective_layout(config.value.window_behavior.layout)
-      == TilingLayout::Manual;
+  let is_manual_layout = workspace
+    .effective_layout(config.value.window_behavior.layout)
+    == TilingLayout::Manual;
 
   let insertion_target = if is_manual_layout {
     window.insertion_target().filter(|insertion_target| {
